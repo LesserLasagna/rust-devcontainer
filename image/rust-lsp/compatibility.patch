@@ -1,0 +1,161 @@
+--- a/tools.go
++++ b/tools.go
+@@ -97,4 +97,5 @@
+-
++
+-	readDefinitionTool := mcp.NewTool("definition",
++	readDefinitionTool := mcp.NewTool("definition",
++		mcp.WithToolAnnotation(mcp.ToolAnnotation{ReadOnlyHint: true, IdempotentHint: true}),
+-		mcp.WithDescription("Read the source code definition of a symbol (function, type, constant, etc.) from the codebase. Returns the complete implementation code where the symbol is defined."),
++		mcp.WithDescription("Read the source code definition of a symbol (function, type, constant, etc.) from the codebase. Returns the complete implementation code where the symbol is defined."),
+-		mcp.WithString("symbolName",
++		mcp.WithString("symbolName",
+@@ -121,4 +122,5 @@
+-
++
+-	findReferencesTool := mcp.NewTool("references",
++	findReferencesTool := mcp.NewTool("references",
++		mcp.WithToolAnnotation(mcp.ToolAnnotation{ReadOnlyHint: true, IdempotentHint: true}),
+-		mcp.WithDescription("Find all usages and references of a symbol throughout the codebase. Returns a list of all files and locations where the symbol appears."),
++		mcp.WithDescription("Find all usages and references of a symbol throughout the codebase. Returns a list of all files and locations where the symbol appears."),
+-		mcp.WithString("symbolName",
++		mcp.WithString("symbolName",
+@@ -145,4 +147,5 @@
+-
++
+-	getDiagnosticsTool := mcp.NewTool("diagnostics",
++	getDiagnosticsTool := mcp.NewTool("diagnostics",
++		mcp.WithToolAnnotation(mcp.ToolAnnotation{ReadOnlyHint: true, IdempotentHint: true}),
+-		mcp.WithDescription("Get diagnostic information for a specific file from the language server."),
++		mcp.WithDescription("Get diagnostic information for a specific file from the language server."),
+-		mcp.WithString("filePath",
++		mcp.WithString("filePath",
+@@ -252,4 +255,5 @@
+-
++
+-	hoverTool := mcp.NewTool("hover",
++	hoverTool := mcp.NewTool("hover",
++		mcp.WithToolAnnotation(mcp.ToolAnnotation{ReadOnlyHint: true, IdempotentHint: true}),
+-		mcp.WithDescription("Get hover information (type, documentation) for a symbol at the specified position."),
++		mcp.WithDescription("Get hover information (type, documentation) for a symbol at the specified position."),
+-		mcp.WithString("filePath",
++		mcp.WithString("filePath",
+--- a/internal/lsp/transport.go
++++ b/internal/lsp/transport.go
+@@ -8,4 +8,5 @@
+-	"io"
++	"io"
+-	"strings"
++	"strings"
++	"sync"
+-
++
+-	"github.com/isaacphi/mcp-language-server/internal/logging"
++	"github.com/isaacphi/mcp-language-server/internal/logging"
+@@ -17,6 +18,10 @@
+-var processLogger = logging.NewLogger(logging.LSPProcess)
++var processLogger = logging.NewLogger(logging.LSPProcess)
+-
++
++var writeMu sync.Mutex
++
+-// WriteMessage writes an LSP message to the given writer
++// WriteMessage writes an LSP message to the given writer
+-func WriteMessage(w io.Writer, msg *Message) error {
++func WriteMessage(w io.Writer, msg *Message) error {
++	writeMu.Lock()
++	defer writeMu.Unlock()
+-	data, err := json.Marshal(msg)
++	data, err := json.Marshal(msg)
+-	if err != nil {
++	if err != nil {
+--- a/internal/lsp/client.go
++++ b/internal/lsp/client.go
+@@ -87,4 +87,5 @@
+-	go func() {
++	go func() {
+-		scanner := bufio.NewScanner(stderr)
++		scanner := bufio.NewScanner(stderr)
++		scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+-		for scanner.Scan() {
++		for scanner.Scan() {
+-			line := scanner.Text()
++			line := scanner.Text()
+@@ -93,4 +94,5 @@
+-		if err := scanner.Err(); err != nil {
++		if err := scanner.Err(); err != nil {
+-			lspLogger.Error("Error reading LSP server stderr: %v", err)
++			lspLogger.Error("Error reading LSP server stderr: %v", err)
++			io.Copy(io.Discard, stderr)
+-		}
++		}
+-	}()
++	}()
+@@ -365,5 +367,11 @@
+-
++
+-	return c.Notify(ctx, "textDocument/didChange", params)
++	if err := c.Notify(ctx, "textDocument/didChange", params); err != nil {
++		return err
++	}
++	// This method reads a saved disk file, not an unsaved editor buffer.
++	return c.DidSave(ctx, protocol.DidSaveTextDocumentParams{
++		TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri(uri)},
++	})
+-}
++}
+-
++
+-func (c *Client) CloseFile(ctx context.Context, filepath string) error {
++func (c *Client) CloseFile(ctx context.Context, filepath string) error {
+--- a/main.go
++++ b/main.go
+@@ -10,4 +10,5 @@
+-	"path/filepath"
++	"path/filepath"
+-	"syscall"
++	"syscall"
++	"sync"
+-	"time"
++	"time"
+-
++
+@@ -20,4 +21,5 @@
+-// Create a logger for the core component
++// Create a logger for the core component
+-var coreLogger = logging.NewLogger(logging.Core)
++var coreLogger = logging.NewLogger(logging.Core)
++var cleanupOnce sync.Once
+-
++
+-type config struct {
++type config struct {
+@@ -186,5 +188,5 @@
+-	}
++	}
+-
++
+-	<-done
++	cleanup(server, done)
+-	coreLogger.Info("Server shutdown complete for PID: %d", os.Getpid())
++	coreLogger.Info("Server shutdown complete for PID: %d", os.Getpid())
+-	os.Exit(0)
++	os.Exit(0)
+@@ -192,4 +194,5 @@
+-
++
+-func cleanup(s *mcpServer, done chan struct{}) {
++func cleanup(s *mcpServer, done chan struct{}) {
++	cleanupOnce.Do(func() {
+-	coreLogger.Info("Cleanup initiated for PID: %d", os.Getpid())
++	coreLogger.Info("Cleanup initiated for PID: %d", os.Getpid())
+-
++
+@@ -243,3 +246,4 @@
+-
++
+-	coreLogger.Info("Cleanup completed for PID: %d", os.Getpid())
++	coreLogger.Info("Cleanup completed for PID: %d", os.Getpid())
+-}
++	})
++}

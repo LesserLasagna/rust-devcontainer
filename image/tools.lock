@@ -1,0 +1,50 @@
+# Pinned release binaries for the dev image: version, sha256 and where the
+# hash was checked. Sourced by install-tools.sh at build time, so this file is
+# the single place a binary tool's version moves. Container images (base,
+# linters, taplo, Go builder) are pinned by digest on the FROM lines of the
+# Dockerfile instead, as a FROM cannot read a file.
+#
+# Every hash below was compared with the release's GitHub asset digest and,
+# where upstream publishes one, its checksum file. Never edit a hash by hand
+# without downloading the artifact and checking it against upstream.
+#
+# Pin-age rule: take a release only once it is at least seven days old.
+# shellcheck shell=bash disable=SC2034
+
+# cargo-deny 0.20.2, upstream .sha256 file + GitHub digest.
+CARGO_DENY_VERSION=0.20.2
+CARGO_DENY_SHA256=9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+
+# cargo-machete 0.9.2, GitHub digest.
+CARGO_MACHETE_VERSION=0.9.2
+CARGO_MACHETE_SHA256=48200087f54c55aabcd4db4af1e25742b49846c02a1b1bfa134711945b35b2e9
+
+# cargo-llvm-cov 0.9.2, GitHub digest.
+CARGO_LLVM_COV_VERSION=0.9.2
+CARGO_LLVM_COV_SHA256=8d863ab2df1fb53d4f41052b3fa4627ac003d00c46a6388ce037d17472c504ef
+
+# cargo-nextest 0.9.152, GitHub digest.
+CARGO_NEXTEST_VERSION=0.9.152
+CARGO_NEXTEST_SHA256=521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71
+
+# typos 1.51.1, GitHub digest.
+TYPOS_VERSION=1.51.1
+TYPOS_SHA256=93c301fd4120ff076e2cc2a6d6a61cab4a4bdb81899287c0938b452e56d1f454
+
+# just 1.59.0, upstream SHA256SUMS + GitHub digest.
+JUST_VERSION=1.59.0
+JUST_SHA256=409044617b6f06517c1035e55ca38c8c856ff8b650e41bc2aa1ef82d5903a23e
+
+# cargo-hack 0.6.47, GitHub digest only (no checksum file upstream).
+# 0.6.48 was skipped: under seven days old when pinned.
+CARGO_HACK_VERSION=0.6.47
+CARGO_HACK_SHA256=9381f6449ed0d331e1089aed2a171a16368631b4c91340f3426b0e648bfd0892
+
+# cargo-semver-checks 0.52.0, GitHub digest only (no checksum file upstream).
+CARGO_SEMVER_CHECKS_VERSION=0.52.0
+CARGO_SEMVER_CHECKS_SHA256=4fc67b86b97db25d0bb8b0b0b90210cdf59289c19af5b2ab75e1f6b6c2afc771
+
+# cargo-mutants publishes no static (musl) binary, only a glibc one, so it
+# is built from source with `cargo install --locked` (Dockerfile, mutants
+# stage) at this version.
+CARGO_MUTANTS_VERSION=27.1.0
