@@ -1,0 +1,20 @@
+# A tiny strict crate the kit's self-test installs the template into. The
+# test appends template/Cargo.lints.toml to this file, so the lints proven
+# here are the ones a project copies.
+[package]
+name = "sample-crate"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+description = "A tiny strict crate that proves the gate passes."
+license = "MIT OR Apache-2.0"
+repository = "https://example.invalid/sample-crate"
+readme = "README.md"
+keywords = ["sample", "gate"]
+categories = ["development-tools"]
+publish = false
+
+[lints]
+workspace = true
+
+[workspace]
