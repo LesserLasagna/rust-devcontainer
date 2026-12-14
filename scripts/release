@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Pin a published image release into the template, prove it, and print the
+# git commands that finish the release. Commits, tags and pushes nothing.
+#
+#   scripts/release VERSION [DIGEST] [--image REPO] [--no-test]
+#
+# The release has two tags, so the template never points at itself:
+#   1. `image-vVERSION` (pushed by you) makes .github/workflows/publish.yml
+#      build and push REPO:VERSION and print its digest. The image holds no
+#      template file.
+#   2. This script writes REPO@DIGEST into template/.kit-image-digest and
+#      template/.devcontainer/compose.yaml.jinja, runs the self-test's core
+#      stage against that exact image, and prints the commit and the
+#      template tag `vVERSION` to put on it. Projects follow `vVERSION`.
+#
+# DIGEST defaults to the registry's digest of REPO:VERSION (network, and
+# `docker login ghcr.io` for a private image). REPO defaults to the image in
+# template/.kit-image-digest; the OWNER placeholder must be replaced once
+# with --image ghcr.io/<owner>/rust-devcontainer.
+set -euo pipefail
+kit=$(cd "$(dirname "$0")/.." && pwd)
+pins=$kit/template/.kit-image-digest
+compose=$kit/template/.devcontainer/compose.yaml.jinja
+
+version='' digest='' repo='' test=1
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --image)
+      repo=${2:?--image needs a repository}
+      shift 2
+      ;;
+    --no-test)
+      test=0
+      shift
+      ;;
+    -h | --help)
+      sed -n '2,22p' "$0"
+      exit 0
+      ;;
+    -*)
+      printf 'release: unknown option %s\n' "$1" >&2
+      exit 2
+      ;;
+    *)
+      if [ -z "$version" ]; then version=$1; elif [ -z "$digest" ]; then digest=$1; else
+        printf 'release: unexpected argument %s\n' "$1" >&2
+        exit 2
+      fi
+      shift
+      ;;
+  esac
+done
+
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+  printf 'usage: scripts/release X.Y.Z [sha256:DIGEST] [--image REPO] [--no-test]\n' >&2
+  exit 2
+}
+[ -n "$repo" ] || repo=$(sed -n 's/^image=//p' "$pins")
+case "$repo" in
+  *OWNER* | '')
+    printf 'release: pass --image ghcr.io/<owner>/rust-devcontainer (the template still has the placeholder)\n' >&2
+    exit 2
+    ;;
+esac
+if [ -z "$digest" ]; then
+  digest=$(docker buildx imagetools inspect "$repo:$version" --format '{{json .Manifest.Digest}}' | tr -d '"')
+fi
+[[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+  printf 'release: %s is not a sha256 digest\n' "$digest" >&2
+  exit 2
+}
+ref=$repo@$digest
+
+# The two pins, rewritten in place; anything else in either file is kept.
+sed -i -e "s|^version=.*|version=$version|" -e "s|^image=.*|image=$repo|" \
+  -e "s|^digest=.*|digest=$digest|" "$pins"
+sed -i "s|^\(  image: \${RDC_IMAGE:-\)[^}]*}|\1$ref}|" "$compose"
+grep -qF "image: \${RDC_IMAGE:-$ref}" "$compose" || {
+  printf 'release: could not write the image line in %s\n' "$compose" >&2
+  exit 1
+}
+printf 'release: pinned %s (kit %s)\n' "$ref" "$version"
+
+if [ "$test" = 1 ]; then
+  printf 'release: self-test (core) against %s...\n' "$ref"
+  RDC_IMAGE=$ref "$kit/tests/run.sh" core
+fi
+
+cat <<EOF
+
+Review, then finish the release:
+
+  git -C '$kit' add template/.kit-image-digest template/.devcontainer/compose.yaml.jinja
+  git -C '$kit' commit -m 'chore(release): pin image $version'
+  git -C '$kit' tag -a 'v$version' -m 'v$version'
+  git -C '$kit' push origin HEAD 'v$version'
+EOF

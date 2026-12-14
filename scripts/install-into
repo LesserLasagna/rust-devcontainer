@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Install the kit into a Rust project: `copier copy` of template/, in a
+# container (tools/copier), so the project gets .copier-answers.yml and can
+# later take kit releases with `copier update`.
+#
+#   scripts/install-into [--name NAME] [--vcs-ref REF] [-d KEY=VALUE]... TARGET_DIR
+#
+# NAME defaults to TARGET_DIR's name; REF to the kit's latest release tag
+# (copier's default). -d passes any other answer (msrv, coverage_min,
+# with_firewall, with_lsp); the rest take their defaults.
+#
+# An existing file is never overwritten: copier skips it, and this script
+# lists every such conflict to merge by hand. Exit status: 0 done; 3 done but
+# with conflicts left as they were; copier's own status if it failed.
+#
+# The kit is mounted at its own path, so the answers file records a source
+# path that `copier update` can use from the same host. Point _src_path at a
+# git URL instead to share projects between machines.
+set -euo pipefail
+kit=$(cd "$(dirname "$0")/.." && pwd)
+
+name=
+args=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --name)
+      name=${2:?--name needs a value}
+      shift 2
+      ;;
+    --vcs-ref)
+      args+=(--vcs-ref "${2:?--vcs-ref needs a value}")
+      shift 2
+      ;;
+    -d | --data)
+      args+=(--data "${2:?-d needs KEY=VALUE}")
+      shift 2
+      ;;
+    -h | --help)
+      sed -n '2,18p' "$0"
+      exit 0
+      ;;
+    *) break ;;
+  esac
+done
+[ "$#" -eq 1 ] || {
+  printf 'usage: scripts/install-into [--name NAME] [--vcs-ref REF] [-d KEY=VALUE]... TARGET_DIR\n' >&2
+  exit 2
+}
+mkdir -p "$1"
+target=$(cd "$1" && pwd)
+case "$target/" in
+  "$kit"/*)
+    printf 'install-into: refusing to install the kit inside itself\n' >&2
+    exit 2
+    ;;
+esac
+[ -n "$name" ] || name=$(basename "$target")
+git -C "$kit" rev-parse --verify --quiet HEAD >/dev/null || {
+  printf 'install-into: %s has no commit; copier copies from a git revision.\n' "$kit" >&2
+  exit 2
+}
+
+image=rust-devcontainer-copier:local
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+  printf 'install-into: building %s...\n' "$image" >&2
+  docker build -q -t "$image" "$kit/tools/copier" >&2
+fi
+
+# --skip: an existing file that differs stays as it is; copier prints it as
+# a conflict, then as skipped.
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+status=0
+docker run --rm -u "$(id -u):$(id -g)" --network none \
+  -v "$kit:$kit:ro" -v "$target:$target" -w "$target" "$image" \
+  copy --defaults --skip '**' --data "project_name=$name" "${args[@]}" "$kit" "$target" 2>&1 \
+  | tee "$log" || status=$?
+[ "$status" -eq 0 ] || exit "$status"
+mapfile -t conflicts < <(sed 's/\x1b\[[0-9;]*m//g' "$log" | awk '$1 == "conflict" { print $2 }')
+if [ "${#conflicts[@]}" -gt 0 ]; then
+  printf 'install-into: %d existing file(s) differ and were left as they are; merge by hand:\n' \
+    "${#conflicts[@]}" >&2
+  printf '  %s\n' "${conflicts[@]}" >&2
+  exit 3
+fi
