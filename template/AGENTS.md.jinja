@@ -1,0 +1,139 @@
+# Working in this repository
+
+Rust, built and checked in the devcontainer (`.devcontainer/`): a pinned
+toolchain, every tool the gate needs, no capabilities, no sudo. Follow this
+file over habits from other projects.
+
+## Start of every session
+
+1. Run `just preflight` inside the dev container, or
+   `scripts/in-container just preflight` from the host. It checks that rustc
+   matches `rust-toolchain.toml`, that every component and tool is present,
+   and that the workspace resolves offline.
+2. A missing tool or a mismatch is something to report, never something to
+   install. Do not run `rustup`, `cargo install`, `apt` or `pip` to fix the
+   environment; the image is the environment.
+
+## The gate
+
+One command decides whether a change is done:
+
+```sh
+just gate     # full gate; from the host: scripts/in-container just gate
+just check    # fast inner loop while editing
+```
+
+`just gate` runs, in order: `cargo fmt --check`, `taplo fmt --check`,
+`typos`, `editorconfig-checker`, `gitleaks`, `cargo clippy --workspace
+--all-targets --all-features --locked -- -D warnings`, the tests through
+`cargo-nextest` under `cargo-llvm-cov` plus `cargo test --doc`, `cargo doc`
+with `-D warnings`, `cargo deny check bans licenses sources`, `cargo
+machete`, the line-coverage floor (`GATE_COVERAGE_MIN`, default 90), then
+`shellcheck`, `actionlint` and `hadolint` when the tree has files for them.
+The git hooks, CI and you run this same command.
+
+- Report the gate green only when it printed `gate: PASSED, every step ran`.
+  `gate: INCOMPLETE` (exit 3) means a step did not run: say "gate
+  incomplete" and name the step. `just check` passing is not the gate.
+- With timing, signal or process tests, run the tests 5 to 10 times; one
+  green run proves nothing about a flake. A test nextest reports as FLAKY is
+  a bug to fix, not a pass.
+- Never weaken a check to get green: no `--no-verify`, no lowered coverage
+  floor, no new `allow` in `deny.toml`, `clippy.toml` or `Cargo.toml`
+  without the user's agreement in this session.
+- Advisories need the network: `just audit` in the devcontainer, or
+  `scripts/in-container --network just audit` from the host; CI runs them
+  weekly.
+  A network error there is "not run", never a pass.
+
+Optional, when the change calls for it: `just hack` (every feature
+combination compiles), `just semver BASELINE` (public API breakage),
+`just mutants BASE` (mutation testing of the changed lines).
+
+## Code rules the lints enforce
+
+- No `unsafe` (`unsafe_code = "forbid"`).
+- No `unwrap`, `expect`, `panic!`, `todo!`, `unimplemented!`, `dbg!`,
+  `println!` or `eprintln!` in shipping code; tests may use them
+  (`clippy.toml`). Return errors with context instead.
+- Every public item has a doc comment; a fallible public function has an
+  `# Errors` section, a panicking one a `# Panics` section.
+- To silence a lint, use `#[expect(lint_name, reason = "why")]` on the
+  smallest item, never a bare `#[allow]` and never a crate-wide one.
+- Dependencies: `cargo add` only when the user asked for the dependency or
+  agreed to it; keep `Cargo.lock` committed and the gate `--locked`. Take a
+  release only once it is at least seven days old.
+- A `TODO`, `FIXME` or `HACK` names the issue that tracks it (`TODO(#12)`).
+
+## Commits
+
+Conventional Commits (`type(scope): subject`), enforced by
+`.githooks/commit-msg`. No AI attribution of any kind: no `Co-Authored-By`
+trailer, no "Generated with" line. Turn the hooks on once per clone with
+`scripts/install-hooks`: `pre-commit` runs `just check` over exactly what is
+staged, `pre-push` runs `just gate` over each pushed tip.
+
+{% if with_lsp -%}
+## Code intelligence (LSP)
+
+The `rust-lsp` MCP server (`.mcp.json`) gives `definition`, `references`,
+`hover` and `diagnostics` from the pinned rust-analyzer. On the host it runs
+in its own container with no network and the checkout read-only; in the dev
+container it runs directly. Its `edit_file` and `rename_symbol` tools are
+denied: edit files with your normal tools.
+
+- Indexing is asynchronous. An early "not found" or an empty reference list
+  can be incomplete: retry after a few seconds before concluding.
+- Retry a `ContentModified` error; it means the index changed mid-read.
+- An empty diagnostics answer is not proof the code is clean: the gate is.
+- `diagnostics` reads files from disk; save before asking.
+- Pull the image once with `scripts/rust-lsp pull`; serving never pulls
+  or fetches. `scripts/check-rust-lsp SYMBOL FILE` is the end-to-end smoke.
+
+{% endif -%}
+## Tests that spawn processes or handle signals
+
+- **ETXTBSY ("Text file busy")**: a test that writes a fake executable and
+  then runs it flakes in a multi-threaded test binary, because another
+  thread's fork inherits the still-open write descriptor. Write the script
+  through a child process (`cp` from a source file), never with
+  `std::fs::write` on the path you execute.
+- Steer fakes with files beside the script, never with environment variables
+  shared across parallel tests; have them record their argv and assert on it.
+- Every wait has a deadline: poll with a timeout instead of blocking. nextest
+  kills a test after 2 minutes (`.config/nextest.toml`); do not raise it to
+  hide a hang.
+- `.output()` has no timeout and no pid anyone can signal: bound every
+  external command (spawn, poll `try_wait` against a deadline, kill).
+- Orphans: spawn worker children with `process_group(0)` so a terminal
+  Ctrl-C does not reach them before your own cancel logic; stop them with
+  kill, then clear the recorded pid, then wait. Never `kill` a stored raw pid
+  after the child was reaped: the number may belong to another process.
+- Check for cancellation before and after spawning a child; latch
+  "terminated" only after a signal was actually delivered.
+- A real-signal integration test starts the binary in its own session
+  (`setsid` in `pre_exec`, with a `// SAFETY:` comment where unsafe is
+  allowed) so it cannot grab the runner's terminal, waits for the fake's
+  pidfile before signalling, spaces repeated signals a few ms apart (the
+  kernel merges them), and reaps the child before reading piped stderr.
+- Forced exit (the N-th interrupt): count signals in an atomic, SIGKILL only
+  the recorded child, remove only the temporary files this run created, and
+  exit non-zero unless the job had already succeeded.
+
+## Parallel agents and worktrees
+
+- One git worktree per agent, each owning a disjoint set of files.
+- Start a branch from the base only when it does not exist yet:
+  `git checkout -B <branch> <base>` on an existing branch throws away its
+  committed work. Resume an existing branch with `git checkout <branch>`.
+- Dev containers of several worktrees share one target volume unless each
+  sets `RDC_TARGET_VOLUME`; cargo judges local crates fresh by mtime, so set
+  it per worktree when they build at once. The hooks' gate is already
+  serialized and rebuilds the workspace crates.
+- Integrate with linear cherry-picks, running the gate after each, then run
+  the full gate again and re-review the combined diff: each branch green
+  alone does not make the combination correct.
+- Before deleting an agent branch, `git cherry <base> <branch>`: account for
+  every `+` (a patch changed in conflict resolution also shows `+`).
+- Before rewriting history, keep a backup ref (`git branch backup/<name>`),
+  and prove every rewritten commit green, not only the tip.

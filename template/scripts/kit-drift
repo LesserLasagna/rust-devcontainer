@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Offline check that this project's kit pins agree with each other and with
+# the image actually running. No network: it reads files only.
+#
+#   scripts/kit-drift            (scripts/preflight.sh runs it)
+#
+# Compares:
+#   .kit-image-digest            version, image and digest the kit released
+#   .devcontainer/compose.yaml   the image reference the services run
+#   .copier-answers.yml          `_commit`, the kit release copied or updated to
+#   /etc/rust-devcontainer/version, inside the container: the kit release the
+#                                running image was built for
+#   RDC_IMAGE_REF                set by compose: `pinned`, or the RDC_IMAGE
+#                                override in use
+#
+# KIT_DRIFT=warn (default) prints each mismatch and exits 0; KIT_DRIFT=strict
+# exits 1 on any; KIT_DRIFT=off skips the check.
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 2
+
+mode=${KIT_DRIFT:-warn}
+case "$mode" in
+  off) exit 0 ;;
+  warn | strict) ;;
+  *)
+    printf 'kit-drift: KIT_DRIFT must be warn, strict or off, not %s\n' "$mode" >&2
+    exit 2
+    ;;
+esac
+
+drift=()
+say() { printf '  %-8s %s\n' "$1" "$2"; }
+
+pins=.kit-image-digest
+if [ ! -f "$pins" ]; then
+  say note 'no .kit-image-digest: this project was not installed from the kit'
+  exit 0
+fi
+value() { sed -n "s/^$1=//p" "$pins" | head -n1; }
+version=$(value version)
+image=$(value image)
+digest=$(value digest)
+pinned=$image@$digest
+
+case "$digest" in
+  sha256:*) ;;
+  *) drift+=(".kit-image-digest: digest is not a sha256 digest: $digest") ;;
+esac
+if [[ "$digest" =~ ^sha256:0{64}$ ]]; then
+  drift+=('.kit-image-digest: placeholder digest; the kit release was never pinned')
+fi
+
+# shellcheck disable=SC2016 # a literal ${RDC_IMAGE:-...} in compose.yaml
+compose_ref=$(sed -n 's/^[[:space:]]*image:[[:space:]]*\${RDC_IMAGE:-\([^}]*\)}[[:space:]]*$/\1/p' \
+  .devcontainer/compose.yaml 2>/dev/null | head -n1)
+if [ -z "$compose_ref" ]; then
+  drift+=('.devcontainer/compose.yaml: no image line with an RDC_IMAGE default found')
+elif [ "$compose_ref" != "$pinned" ]; then
+  drift+=(".devcontainer/compose.yaml runs $compose_ref, .kit-image-digest pins $pinned")
+else
+  say ok "compose.yaml image matches .kit-image-digest ($digest)"
+fi
+
+if [ -f .copier-answers.yml ]; then
+  commit=$(sed -n "s/^_commit:[[:space:]]*['\"]\{0,1\}\([^'\"]*\)['\"]\{0,1\}[[:space:]]*$/\1/p" .copier-answers.yml)
+  if [ "${commit#v}" = "$version" ]; then
+    say ok "copier answers at $commit, pins at $version"
+  else
+    drift+=("copier answers at ${commit:-no _commit}, .kit-image-digest at $version (a partial update, or an untagged kit commit)")
+  fi
+else
+  say note 'no .copier-answers.yml: copier update cannot track this project'
+fi
+
+if [ -f /etc/rust-devcontainer/version ]; then
+  running=$(cat /etc/rust-devcontainer/version)
+  if [ "$running" = "$version" ]; then
+    say ok "running image built for kit $running"
+  else
+    drift+=("running image built for kit $running, project pinned to $version (rebuild or reopen the container)")
+  fi
+  case "${RDC_IMAGE_REF:-pinned}" in
+    pinned) ;;
+    *) drift+=("running an RDC_IMAGE override ($RDC_IMAGE_REF), not the pinned image") ;;
+  esac
+else
+  say note 'not inside the kit image: the running image was not checked'
+fi
+
+[ "${#drift[@]}" -gt 0 ] || exit 0
+for line in "${drift[@]}"; do say DRIFT "$line"; done
+if [ "$mode" = strict ]; then
+  printf 'kit-drift: %d mismatch(es); KIT_DRIFT=strict fails on them.\n' "${#drift[@]}" >&2
+  exit 1
+fi
+printf 'kit-drift: %d mismatch(es) (warning only; KIT_DRIFT=strict makes them fatal).\n' "${#drift[@]}" >&2

@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# pre-commit: whitespace errors and conflict markers on the staged lines, then
+# `just check` (fmt, taplo, typos, gitleaks, clippy, tests) over exactly what
+# is staged, exported from the index.
+#
+# Install once per clone:  scripts/install-hooks
+# Skip once:               git commit --no-verify  (CI still runs the gate)
+set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=lib.sh
+. "$(git rev-parse --show-toplevel)/.githooks/lib.sh"
+
+if ! check=$(git diff --cached --check --no-ext-diff); then
+  hooks_say 'the staged lines below are shown as staged, unredacted:'
+  printf '%s\n' "$check" >&2
+  hooks_fail 'the staged lines above have whitespace errors or conflict markers.'
+fi
+
+hooks_new_tree
+git checkout-index --all --prefix="$HOOKS_TREE/"
+status=0
+hooks_gate check || status=$?
+[ "$status" -eq 0 ] || hooks_fail "just check failed on the staged tree (exit $status, output above)."

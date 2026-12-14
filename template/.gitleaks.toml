@@ -1,0 +1,5 @@
+# gitleaks: the default rules. Add an allowlist only for a reviewed false
+# positive, as narrow as gitleaks allows (one rule, one path, one pattern),
+# with the reason.
+[extend]
+useDefault = true

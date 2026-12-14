@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# pre-push: the full gate (`just gate`) over the tree of each pushed ref tip,
+# exported with git archive (not every commit below it).
+#
+# Install once per clone:  scripts/install-hooks
+# Skip once:               git push --no-verify  (CI still runs the gate)
+set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=lib.sh
+. "$(git rev-parse --show-toplevel)/.githooks/lib.sh"
+
+# Read every ref line before anything can touch stdin.
+# Each line: <local ref> <local sha> <remote ref> <remote sha>
+zero=$(git hash-object --stdin </dev/null | tr '0-9a-f' '0')
+commits=
+while read -r _local_ref local_sha _remote_ref _remote_sha; do
+  [ "$local_sha" != "$zero" ] || continue # a deletion
+  commit=$(git rev-parse --verify --quiet "$local_sha^{commit}") || continue
+  case " $commits " in
+    *" $commit "*) ;;
+    *) commits="$commits $commit" ;;
+  esac
+done
+[ -n "$commits" ] || exit 0
+
+for commit in $commits; do
+  hooks_say "gating $(git log -1 --format='%h %s' "$commit")"
+  hooks_new_tree
+  # -m: files get the current time, so cargo never takes this tree for one
+  # it built before.
+  git archive --format=tar "$commit" | tar -x -m -f - -C "$HOOKS_TREE"
+  status=0
+  hooks_gate gate </dev/null || status=$?
+  [ "$status" -eq 0 ] \
+    || hooks_fail "just gate failed on $(git log -1 --format=%h "$commit") (exit $status, output above)."
+done

@@ -1,0 +1,7 @@
+# hadolint: checked by the gate over every Dockerfile.
+ignored:
+  # Pin versions in apt-get install. The base images are pinned by digest,
+  # and Debian drops a package version from its mirror once a newer one
+  # ships, so a version pin would break the build within weeks rather than
+  # make it reproducible.
+  - DL3008

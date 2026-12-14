@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# The fast inner loop (`just check`): the gate's check mode. See scripts/gate.
+exec "$(dirname "$0")/gate" check

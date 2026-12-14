@@ -1,0 +1,49 @@
+# Opt-in egress allowlist for the dev service:
+#
+#   docker compose -f compose.yaml -f compose.firewall.yaml up -d dev
+#
+# or add this file to devcontainer.json's dockerComposeFile list.
+#
+# The firewall sidecar owns the network namespace, applies the rules as root
+# with NET_ADMIN, then stays up holding it; dev joins that namespace
+# (network_mode: service:firewall) and starts only once the rules are in
+# place (healthcheck). dev itself keeps no capability: no-new-privileges
+# blocks sudo, which is why the rules are not applied from inside dev.
+#
+# Allowed: DNS, and HTTPS to the hosts in RDC_FIREWALL_ALLOW, resolved once
+# when the sidecar starts. Everything else, IPv6 included, is dropped.
+# CDN-backed hosts (crates.io) can move to addresses not resolved at start:
+# restart the sidecar (`docker compose ... restart firewall dev`) if a fetch
+# that worked starts failing. Once `cargo fetch` has filled the cache, the
+# gate needs no network at all.
+services:
+  firewall:
+    image: rust-devcontainer-firewall:local
+    build:
+      context: firewall
+      dockerfile: Dockerfile
+    init: true
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    pids_limit: 64
+    mem_limit: 64m
+    tmpfs:
+      - /run:rw,noexec,nosuid,nodev,size=1m
+    environment:
+      RDC_FIREWALL_ALLOW: >-
+        ${RDC_FIREWALL_ALLOW:-index.crates.io static.crates.io crates.io
+        github.com static.rust-lang.org}
+    healthcheck:
+      test: ["CMD", "test", "-f", "/run/firewall-ready"]
+      interval: 2s
+      timeout: 2s
+      retries: 60
+      start_period: 60s
+
+  dev:
+    network_mode: service:firewall
+    depends_on:
+      firewall:
+        condition: service_healthy

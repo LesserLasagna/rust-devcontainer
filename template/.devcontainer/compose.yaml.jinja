@@ -1,0 +1,141 @@
+# The Rust dev stack: the kit's prebuilt image, pinned by digest, and the
+# services that run it:
+#
+#   dev       the devcontainer (devcontainer.json) and `docker compose run dev`
+#   fetch     `cargo fetch --locked` into the shared cargo cache, with network
+#   gate      `just gate`/`just check` over a read-only tree, with no network
+{%- if with_lsp %}
+#   rust-lsp  the rust-analyzer MCP server for agents, read-only, no network
+{%- endif %}
+#
+# fetch, gate{% if with_lsp %} and rust-lsp{% endif %} sit in the `tools` profile, so `up` starts only
+# dev. scripts/in-container, the git hooks{% if with_lsp %} and scripts/rust-lsp{% endif %} drive them.
+#
+# Every service drops all capabilities, cannot gain privileges, keeps
+# Docker's default seccomp profile, and has pid, memory and CPU limits
+# (RDC_* variables override them). Opt-in extras are separate override
+# files: compose.debug.yaml (ptrace and perf){% if with_firewall %} and compose.firewall.yaml
+# (egress allowlist){% endif %}.
+#
+# The image line is written by the kit's release (scripts/release) and must
+# match .kit-image-digest; scripts/kit-drift checks both. RDC_IMAGE
+# overrides it, e.g. with a local build of the kit's image/ directory.
+name: {{ project_slug }}
+
+x-image: &image
+  image: ${RDC_IMAGE:-ghcr.io/OWNER/rust-devcontainer@sha256:0000000000000000000000000000000000000000000000000000000000000000}
+  pull_policy: missing
+
+x-hardening: &hardening
+  init: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: ${RDC_PIDS_LIMIT:-4096}
+  mem_limit: ${RDC_MEM_LIMIT:-8g}
+  cpus: ${RDC_CPUS:-4}
+  # exec: tests that write fake binaries into TMPDIR must be able to run
+  # them. nosuid and nodev stay on.
+  tmpfs:
+    - /tmp:rw,exec,nosuid,nodev,size=${RDC_TMP_SIZE:-2g},mode=1777
+
+x-env: &env
+  # The image actually running, for scripts/kit-drift.
+  RDC_IMAGE_REF: ${RDC_IMAGE:-pinned}
+  GATE_COVERAGE_MIN: ${GATE_COVERAGE_MIN:-{{ coverage_min }}}
+
+services:
+  dev:
+    <<: [*image, *hardening]
+    working_dir: /workspace
+    environment:
+      <<: *env
+    volumes:
+      - type: bind
+        source: ..
+        target: /workspace
+      - cargo-home:/cache/cargo
+      - cargo-target:/cache/target
+    command: ["sleep", "infinity"]
+
+  fetch:
+    <<: [*image, *hardening]
+    profiles: [tools]
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    read_only: true
+    working_dir: /workspace
+    environment:
+      <<: *env
+      HOME: /tmp
+    volumes:
+      - type: bind
+        source: ${RDC_TREE:-..}
+        target: /workspace
+        read_only: true
+      - cargo-home:/cache/cargo
+    command: ["cargo", "fetch", "--locked"]
+
+  gate:
+    <<: [*image, *hardening]
+    profiles: [tools]
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    read_only: true
+    network_mode: none
+    working_dir: /workspace
+    environment:
+      <<: *env
+      HOME: /tmp
+      CARGO_NET_OFFLINE: "true"
+      # 1 when the tree is an export (hooks, CI): the gate then rebuilds the
+      # workspace's own crates, never trusting a build of another tree.
+      GATE_SNAPSHOT: ${GATE_SNAPSHOT:-0}
+      GATE_KEEP_GOING: ${GATE_KEEP_GOING:-0}
+      KIT_DRIFT: ${KIT_DRIFT:-warn}
+    volumes:
+      - type: bind
+        source: ${RDC_TREE:-..}
+        target: /workspace
+        read_only: true
+      - cargo-home:/cache/cargo
+      - gate-target:/cache/target
+    command: ["just", "gate"]
+{%- if with_lsp %}
+
+  rust-lsp:
+    <<: [*image, *hardening]
+    profiles: [tools]
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    read_only: true
+    network_mode: none
+    # The checkout is mounted at its host path, so the absolute paths an agent
+    # on the host passes, and the locations returned, need no translation.
+    working_dir: ${RDC_LSP_ROOT:-/workspace}
+    environment:
+      HOME: /tmp
+      CARGO_NET_OFFLINE: "true"
+      LOG_LEVEL: ERROR
+      RA_LOG: "off"
+    volumes:
+      - type: bind
+        source: ${RDC_LSP_ROOT:-..}
+        target: ${RDC_LSP_ROOT:-/workspace}
+        read_only: true
+      - cargo-home:/cache/cargo
+      - lsp-target:/cache/target
+    entrypoint: ["mcp-language-server"]
+    command: ["--workspace", "${RDC_LSP_ROOT:-/workspace}", "--lsp", "rust-analyzer"]
+{%- endif %}
+
+volumes:
+  cargo-home:
+    name: {{ project_slug }}-cargo-home
+  # Override per worktree (RDC_TARGET_VOLUME) when several dev containers of
+  # one project build at once: cargo judges a local crate fresh by mtime, and
+  # every worktree is mounted at the same /workspace.
+  cargo-target:
+    name: ${RDC_TARGET_VOLUME:-{{ project_slug }}-target}
+  gate-target:
+    name: {{ project_slug }}-gate-target
+{%- if with_lsp %}
+  lsp-target:
+    name: {{ project_slug }}-lsp-target
+{%- endif %}

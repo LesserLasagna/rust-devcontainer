@@ -1,0 +1,12 @@
+# typos: spelling in code, comments and docs. Each entry is a reviewed false
+# positive with the reason it is one.
+[default]
+extend-ignore-re = [
+  # Commit hashes and other hex in prose and test data.
+  "\\b[0-9a-f]{7,64}\\b",
+]
+
+[default.extend-words]
+
+[files]
+extend-exclude = ["Cargo.lock"]

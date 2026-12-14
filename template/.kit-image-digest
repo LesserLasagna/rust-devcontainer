@@ -1,0 +1,7 @@
+# The kit release this project is pinned to: the image's version and digest.
+# Written by the kit's scripts/release, moved by `copier update`, and checked
+# offline by scripts/kit-drift against .devcontainer/compose.yaml, the
+# copier answers and the running image. Never edit by hand.
+version=0.0.0
+image=ghcr.io/OWNER/rust-devcontainer
+digest=sha256:0000000000000000000000000000000000000000000000000000000000000000

@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Run COMMAND where the tools are.
+#
+#   scripts/in-container [--tree DIR] [--no-fetch] [--network] COMMAND...
+#   e.g. scripts/in-container just gate
+#        scripts/in-container --network just audit
+#
+# Inside the dev container (RUST_DEVCONTAINER=1): runs COMMAND here, in DIR.
+# On the host: pulls the pinned image if it is missing, runs `cargo fetch
+# --locked` in the `fetch` service (network on, tree read-only), then COMMAND
+# in the `gate` service: tree read-only, no network, no capabilities, its own
+# target volume. --network runs COMMAND in the `fetch` service instead (tree
+# read-only, network on), for the few commands that need it (`just audit`).
+# DIR defaults to this checkout; the hooks pass an export.
+set -euo pipefail
+top=$(cd "$(dirname "$0")/.." && pwd)
+
+tree=$top
+fetch=1
+service=gate
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --tree)
+      tree=$(cd "${2:?--tree needs a directory}" && pwd)
+      shift 2
+      ;;
+    --no-fetch)
+      fetch=0
+      shift
+      ;;
+    --network)
+      service=fetch
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *) break ;;
+  esac
+done
+[ "$#" -gt 0 ] || {
+  printf 'usage: scripts/in-container [--tree DIR] [--no-fetch] [--network] COMMAND...\n' >&2
+  exit 2
+}
+
+if [ "${RUST_DEVCONTAINER:-}" = 1 ]; then
+  cd "$tree"
+  exec "$@"
+fi
+
+command -v docker >/dev/null 2>&1 || {
+  printf 'in-container: docker not found; run inside the devcontainer instead.\n' >&2
+  exit 1
+}
+export HOST_UID=${HOST_UID:-$(id -u)} HOST_GID=${HOST_GID:-$(id -g)}
+export RDC_TREE=$tree
+compose=(docker compose --ansi never -f "$top/.devcontainer/compose.yaml")
+
+image=$("${compose[@]}" config --images dev | head -n1)
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+  printf 'in-container: pulling %s (first run; a private image needs docker login ghcr.io)...\n' "$image" >&2
+  "${compose[@]}" pull dev >&2
+fi
+if [ "$fetch" = 1 ] && ! "${compose[@]}" run --rm -T fetch >&2; then
+  printf 'in-container: cargo fetch --locked failed; going on with the cache as it is.\n' >&2
+fi
+exec "${compose[@]}" run --rm -T "$service" "$@"

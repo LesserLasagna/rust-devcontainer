@@ -1,0 +1,16 @@
+# Opt-in debugging and profiling for the dev service:
+#
+#   docker compose -f compose.yaml -f compose.debug.yaml up -d dev
+#
+# or add this file to devcontainer.json's dockerComposeFile list.
+#
+# SYS_PTRACE lets a debugger attach to a process it did not start; PERFMON
+# lets Docker's default seccomp profile admit perf_event_open, so `perf` and
+# flamegraphs can sample (the host's kernel.perf_event_paranoid still
+# applies). Both stay out of the default stack: an agent never needs them to
+# build, lint or test. seccomp stays at Docker's default profile even here.
+services:
+  dev:
+    cap_add:
+      - SYS_PTRACE
+      - PERFMON

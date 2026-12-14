@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Smoke test of the agent LSP (scripts/rust-lsp) through the real MCP
+# transport, with no model and no credentials, on a throwaway copy of this
+# checkout (the original sources are never edited).
+#
+#   scripts/check-rust-lsp SYMBOL FILE
+#   e.g. scripts/check-rust-lsp parse_port src/lib.rs
+#
+# Checks: the four read tools exist and are marked read-only; `definition`
+# finds SYMBOL in FILE; `hover` on it answers; a type error written into FILE
+# shows up in `diagnostics` and clears once removed; EOF on stdin stops the
+# server. Needs bash, jq and docker on the host (or runs inside the dev
+# container). Rust indexing is asynchronous: each check retries until a
+# deadline rather than trusting the first answer.
+set -euo pipefail
+top=$(cd "$(dirname "$0")/.." && pwd)
+symbol=${1:?usage: scripts/check-rust-lsp SYMBOL FILE}
+file=${2:?usage: scripts/check-rust-lsp SYMBOL FILE}
+deadline_s=${LSP_CHECK_DEADLINE:-240}
+command -v jq >/dev/null || { printf 'check-rust-lsp: jq is required\n' >&2; exit 1; }
+
+say() { printf 'check-rust-lsp: %s\n' "$*" >&2; }
+passed=()
+
+copy=$(mktemp -d "${TMPDIR:-/tmp}/rust-lsp-smoke.XXXXXX")
+log=$copy.stderr
+cleanup() {
+  if [ -n "${pid:-}" ]; then kill "$pid" 2>/dev/null || true; fi
+  rm -rf "$copy" "$log"
+}
+trap cleanup EXIT
+(cd "$top" && tar --exclude=./.git --exclude=./target --exclude=./.local -cf - .) | tar -xf - -C "$copy"
+chmod 755 "$copy"
+target=$copy/$file
+[ -f "$target" ] || { say "no such file: $file"; exit 1; }
+
+coproc LSP { "$copy/scripts/rust-lsp" serve 2>"$log"; }
+pid=$LSP_PID
+# Own copies of the pipe ends: bash drops the coproc's when it exits.
+exec {to_lsp}>&"${LSP[1]}" {from_lsp}<&"${LSP[0]}"
+next_id=0
+RESULT=
+TEXT=
+
+# Results go through globals, never $(...): a command substitution is a
+# subshell, where the request counter would not advance.
+alive() {
+  kill -0 "$pid" 2>/dev/null && return 0
+  say 'the server exited; its stderr:'
+  tail -n 20 "$log" >&2
+  exit 1
+}
+
+send() { alive; printf '%s\n' "$1" >&"$to_lsp"; }
+
+# request METHOD PARAMS_JSON: RESULT is that request's result (60s timeout).
+request() {
+  local line end=$((SECONDS + 60))
+  next_id=$((next_id + 1))
+  RESULT=
+  send "$(jq -cn --arg m "$1" --argjson p "$2" --argjson id "$next_id" \
+    '{jsonrpc: "2.0", id: $id, method: $m, params: $p}')"
+  while [ "$SECONDS" -lt "$end" ]; do
+    if ! IFS= read -r -t 5 line <&"$from_lsp"; then
+      alive
+      continue
+    fi
+    [ "$(jq -r '.id // empty' <<<"$line" 2>/dev/null)" = "$next_id" ] || continue
+    if jq -e 'has("error")' <<<"$line" >/dev/null; then
+      say "request $1 failed: $(jq -c .error <<<"$line")"
+      return 1
+    fi
+    RESULT=$(jq -c .result <<<"$line")
+    return 0
+  done
+  say "request $1 timed out"
+  return 1
+}
+
+# tool NAME ARGS_JSON: TEXT is the text of a tool call's result.
+tool() {
+  TEXT=
+  request tools/call "$(jq -cn --arg n "$1" --argjson a "$2" '{name: $n, arguments: $a}')" || return
+  TEXT=$(jq -r '[.content[]?.text] | join("\n")' <<<"$RESULT")
+}
+
+# until_tool NAME ARGS_JSON EXTENDED_REGEX: retry NAME until its text matches.
+until_tool() {
+  local end=$((SECONDS + deadline_s))
+  while [ "$SECONDS" -lt "$end" ]; do
+    tool "$1" "$2" || true
+    if grep -Eq -- "$3" <<<"$TEXT"; then return 0; fi
+    sleep 1
+  done
+  say "$1 never matched /$3/; last answer:"
+  printf '%s\n' "$TEXT" | head -n 20 >&2
+  exit 1
+}
+
+request initialize '{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"check-rust-lsp","version":"1"}}'
+send '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}'
+passed+=(mcp_initialize)
+
+request tools/list '{}'
+for name in definition references hover diagnostics; do
+  jq -e --arg n "$name" '.tools[] | select(.name == $n) | .annotations.readOnlyHint == true' <<<"$RESULT" >/dev/null \
+    || { say "tool $name missing or not read-only"; exit 1; }
+done
+passed+=(read_tools_marked_read_only)
+
+until_tool definition "$(jq -cn --arg s "$symbol" '{symbolName: $s}')" "$file"
+passed+=(definition)
+
+line=$(grep -n -m1 -E "(fn|struct|enum|trait|type|const|static) $symbol\b" "$target" | cut -d: -f1)
+[ -n "$line" ] || { say "no declaration of $symbol in $file"; exit 1; }
+column=$(($(sed -n "${line}p" "$target" | grep -bo "$symbol" | head -n1 | cut -d: -f1) + 1))
+until_tool hover "$(jq -cn --arg f "$target" --argjson l "$line" --argjson c "$column" \
+  '{filePath: $f, line: $l, column: $c}')" "$symbol"
+passed+=(hover)
+
+original=$(cat "$target")
+printf '%s\n\n/// A deliberate type error.\npub fn rust_lsp_smoke_error() -> u8 { "bad" }\n' "$original" >"$target"
+# shellcheck disable=SC2016 # a regex with backticks, not an expansion
+until_tool diagnostics "$(jq -cn --arg f "$target" '{filePath: $f}')" 'expected `?u8`?'
+passed+=(type_error_reported)
+printf '%s\n' "$original" >"$target"
+until_tool diagnostics "$(jq -cn --arg f "$target" '{filePath: $f}')" 'No diagnostics'
+passed+=(type_error_cleared)
+
+# EOF on the server's stdin: every copy of the write end must close.
+coproc_in=${LSP[1]}
+exec {to_lsp}>&- {coproc_in}>&-
+status=0
+wait "$pid" || status=$?
+pid=
+[ "$status" -eq 0 ] || { say "server exited $status after EOF"; exit 1; }
+passed+=(stdin_eof_stops_server)
+
+printf 'check-rust-lsp: PASSED %s\n' "${passed[*]}"

@@ -1,0 +1,57 @@
+// The Rust devcontainer: compose.yaml's `dev` service, running the kit's
+// image pinned by digest, hardened (no capabilities, no-new-privileges,
+// default seccomp, resource limits), with the cargo registry and the target
+// directory on named volumes off the bind mount. Opt-in extras: add
+// {% if with_firewall %}"compose.firewall.yaml" (egress allowlist) or {% endif %}"compose.debug.yaml" (ptrace, perf) to
+// dockerComposeFile.
+{
+  "name": "{{ project_slug }}",
+  "dockerComposeFile": ["compose.yaml"],
+  "service": "dev",
+  "runServices": ["dev"],
+  "workspaceFolder": "/workspace",
+  "shutdownAction": "stopCompose",
+  "containerUser": "dev",
+  "remoteUser": "dev",
+  // The published image's `dev` user is uid 1000; this maps it onto the local
+  // user's ids. The cache volumes are 1777, so they stay writable after the
+  // remap without a root step (no sudo: no-new-privileges).
+  "updateRemoteUserUID": true,
+  // Asserts the toolchain and every tool, fetches the locked dependencies,
+  // and proves the workspace resolves offline. Absent in a bare checkout.
+  "postCreateCommand": "if [ -x scripts/preflight.sh ]; then scripts/preflight.sh; else cargo fetch --locked; fi",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml",
+        "vadimcn.vscode-lldb",
+        "tekumara.typos-vscode",
+        "timonwong.shellcheck"
+      ],
+      "settings": {
+        // The toolchain's own rust-analyzer (rustup proxy), not the copy the
+        // extension bundles, so the server always matches rust-toolchain.toml.
+        "rust-analyzer.server.path": "/usr/local/cargo/bin/rust-analyzer",
+        "rust-analyzer.check.command": "clippy",
+        "rust-analyzer.check.extraArgs": ["--all-targets"],
+        "rust-analyzer.cargo.features": "all",
+        // A subdirectory of CARGO_TARGET_DIR for rust-analyzer's own checks,
+        // so they never wait on the build directory lock of a terminal build.
+        "rust-analyzer.cargo.targetDir": true,
+        "rust-analyzer.procMacro.enable": true,
+        "editor.formatOnSave": true,
+        "[rust]": {
+          "editor.defaultFormatter": "rust-lang.rust-analyzer"
+        },
+        "[toml]": {
+          "editor.defaultFormatter": "tamasfe.even-better-toml"
+        },
+        "shellcheck.executablePath": "/usr/local/bin/shellcheck",
+        // Docker's default seccomp profile refuses the personality() call
+        // lldb uses to turn ASLR off; keep ASLR on instead of failing.
+        "lldb.launch.initCommands": ["settings set target.disable-aslr false"]
+      }
+    }
+  }
+}

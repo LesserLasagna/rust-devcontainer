@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# Preflight: prove the environment can run the gate before anyone trusts it.
+#
+#   scripts/preflight.sh        (or `just preflight`)
+#
+# - rustc is exactly the channel rust-toolchain.toml pins, and every component
+#   it lists is installed (rustup does not check them with auto-install off);
+# - every tool the gate needs is on PATH, with its version printed;
+# - Cargo.lock exists, `cargo fetch --locked` succeeds, and the workspace then
+#   resolves fully offline (`cargo metadata --locked --offline`);
+# - the kit pins agree with each other and the running image
+#   (scripts/kit-drift; a warning unless KIT_DRIFT=strict).
+#
+# A missing tool is reported, never installed. Exit status 1 on any mismatch.
+# PREFLIGHT_NO_FETCH=1 skips the fetch (an offline container with a warm
+# cache); the offline check still runs.
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 2
+
+problems=0
+ok() { printf '  ok       %s\n' "$*"; }
+bad() {
+  printf '  MISSING  %s\n' "$*" >&2
+  problems=$((problems + 1))
+}
+note() { printf '  note     %s\n' "$*"; }
+
+printf 'preflight: toolchain\n'
+channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml 2>/dev/null)
+if [ -z "$channel" ]; then
+  bad 'rust-toolchain.toml with a pinned channel'
+elif ! command -v rustc >/dev/null 2>&1; then
+  bad 'rustc'
+else
+  version=$(rustc --version 2>&1)
+  case "$version" in
+    "rustc $channel "*) ok "$version (rust-toolchain.toml: $channel)" ;;
+    *) bad "rustc $channel (rust-toolchain.toml), found: $version" ;;
+  esac
+  components=$(sed -n 's/^[[:space:]]*components[[:space:]]*=[[:space:]]*\[\(.*\)\].*/\1/p' rust-toolchain.toml | tr -d '" ' | tr ',' ' ')
+  installed=$(rustup component list --installed 2>/dev/null)
+  host=$(rustc -vV | sed -n 's/^host: //p')
+  for component in $components; do
+    case "$component" in
+      llvm-tools-preview) component=llvm-tools ;;
+    esac
+    if grep -qxF -e "$component" -e "$component-$host" <<<"$installed"; then
+      ok "component $component"
+    else
+      bad "component $component (listed in rust-toolchain.toml, not installed)"
+    fi
+  done
+  sysroot=$(rustc --print sysroot)
+  if [ -d "$sysroot/lib/rustlib/src/rust/library/core" ]; then
+    ok "rust-src at $sysroot/lib/rustlib/src"
+  else
+    bad 'rust-src sources (rust-analyzer needs them for std)'
+  fi
+fi
+if [ "${RUSTUP_AUTO_INSTALL:-}" = 0 ]; then
+  ok 'RUSTUP_AUTO_INSTALL=0 (a missing toolchain is an error, not a download)'
+else
+  note 'RUSTUP_AUTO_INSTALL is not 0: rustup may download a missing toolchain'
+fi
+
+printf 'preflight: tools the gate needs\n'
+# name and the arguments that print its version
+required=(
+  'cargo --version'
+  'rustfmt --version'
+  'cargo-clippy --version'
+  'rust-analyzer --version'
+  'just --version'
+  'cargo-nextest nextest --version'
+  'cargo-llvm-cov llvm-cov --version'
+  'cargo-deny --version'
+  'cargo-machete --version'
+  'taplo --version'
+  'typos --version'
+  'gitleaks version'
+  'editorconfig-checker --version'
+  'shellcheck --version'
+  'actionlint --version'
+  'hadolint --version'
+  'git --version'
+  'jq --version'
+  'flock --version'
+)
+optional=(
+  'cargo-hack hack --version'
+  'cargo-mutants mutants --version'
+  'cargo-semver-checks --version'
+  'mcp-language-server'
+)
+version_of() {
+  local tool=$1 line
+  shift
+  [ "$#" -gt 0 ] || { command -v "$tool"; return; }
+  line=$("$tool" "$@" 2>&1 | grep -m1 -E '[0-9]+\.[0-9]+' || true)
+  printf '%s' "${line:-$(command -v "$tool")}"
+}
+for entry in "${required[@]}"; do
+  read -r -a words <<<"$entry"
+  if command -v "${words[0]}" >/dev/null 2>&1; then
+    ok "$(printf '%-22s %s' "${words[0]}" "$(version_of "${words[@]}")")"
+  else
+    bad "${words[0]} (required by the gate; use the dev container image)"
+  fi
+done
+printf 'preflight: optional tools (just semver, mutants, hack, the LSP adapter)\n'
+for entry in "${optional[@]}"; do
+  read -r -a words <<<"$entry"
+  if command -v "${words[0]}" >/dev/null 2>&1; then
+    ok "$(printf '%-22s %s' "${words[0]}" "$(version_of "${words[@]}")")"
+  else
+    note "${words[0]} not found (optional)"
+  fi
+done
+
+printf 'preflight: dependencies\n'
+if [ ! -f Cargo.toml ]; then
+  bad 'Cargo.toml at the repository root'
+elif [ ! -f Cargo.lock ]; then
+  bad "Cargo.lock (generate it with cargo generate-lockfile and commit it; the gate runs --locked)"
+elif command -v cargo >/dev/null 2>&1; then
+  if [ "${PREFLIGHT_NO_FETCH:-0}" = 1 ]; then
+    note 'cargo fetch skipped (PREFLIGHT_NO_FETCH=1)'
+  elif cargo fetch --locked --quiet; then
+    ok 'cargo fetch --locked'
+  else
+    bad 'cargo fetch --locked failed (network, or Cargo.lock out of date)'
+  fi
+  if cargo metadata --locked --offline --format-version 1 >/dev/null; then
+    ok 'cargo metadata --locked --offline: the workspace resolves with no network'
+  else
+    bad 'offline resolution (cargo metadata --locked --offline): fetch first'
+  fi
+fi
+
+printf 'preflight: kit pins (KIT_DRIFT=%s)\n' "${KIT_DRIFT:-warn}"
+if [ -x scripts/kit-drift ]; then
+  scripts/kit-drift || bad 'kit pins drifted (above) and KIT_DRIFT=strict'
+fi
+
+if [ "$problems" -gt 0 ]; then
+  printf 'preflight: FAILED, %d problem(s) above. Nothing was installed.\n' "$problems" >&2
+  exit 1
+fi
+printf 'preflight: ready\n'

@@ -1,0 +1,75 @@
+# Copier template: the project-side half of the kit. The other half is the
+# prebuilt image (image/, published by .github/workflows/publish.yml), which
+# the rendered .devcontainer/compose.yaml pins by digest.
+#
+#   copier copy --vcs-ref vX.Y.Z <kit> <project>     (scripts/install-into)
+#   copier update                                     (from the project, on a
+#                                                     clean tree, outside an
+#                                                     agent session)
+
+_min_copier_version: "9.4.0"
+_subdirectory: template
+_templates_suffix: .jinja
+_answers_file: .copier-answers.yml
+
+# Files a project is expected to make its own: copied once, never touched
+# again by `copier copy` or `copier update`. Everything else is kit-owned and
+# merged on update (copier's three-way merge keeps local edits as conflicts).
+_skip_if_exists:
+  - AGENTS.md
+  - CLAUDE.md
+  - Cargo.lints.toml
+  - deny.toml
+  - _typos.toml
+  - .gitleaks.toml
+  - .config/nextest.toml
+  - .claude/settings.json
+  - .gitignore
+
+_exclude:
+  - copier.yml
+  - .git
+  - "**/.DS_Store"
+
+project_name:
+  type: str
+  help: Project name (also the compose project, image-cache and volume prefix)
+  default: my-project
+  validator: >-
+    {% if not (project_name | regex_search('^[A-Za-z0-9][A-Za-z0-9._ -]*$')) %}
+    Use letters, digits, spaces, dots, dashes or underscores.
+    {% endif %}
+
+project_slug:
+  type: str
+  help: Slug for compose names (derived from the project name)
+  default: "{{ project_name | lower | replace(' ', '-') | replace('_', '-') | replace('.', '-') }}"
+  when: false
+
+msrv:
+  type: str
+  help: Minimum supported Rust version (clippy.toml msrv)
+  default: "1.98.1"
+  validator: >-
+    {% if not (msrv | regex_search('^1\.[0-9]+(\.[0-9]+)?$')) %}
+    Use a Rust version such as 1.98.1.
+    {% endif %}
+
+coverage_min:
+  type: int
+  help: Line-coverage floor the gate enforces, in percent
+  default: 90
+  validator: >-
+    {% if coverage_min < 0 or coverage_min > 100 %}
+    Use a percentage from 0 to 100.
+    {% endif %}
+
+with_firewall:
+  type: bool
+  help: Add the opt-in egress firewall sidecar (compose.firewall.yaml)?
+  default: false
+
+with_lsp:
+  type: bool
+  help: Add the offline rust-analyzer MCP server for agents (.mcp.json, scripts/rust-lsp)?
+  default: true

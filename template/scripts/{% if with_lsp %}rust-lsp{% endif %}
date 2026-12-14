@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# rust-analyzer for agents, as an MCP server on stdio (.mcp.json runs this).
+#
+#   scripts/rust-lsp serve   speak MCP on stdin/stdout (the default)
+#   scripts/rust-lsp pull    fetch the pinned image, explicitly (network)
+#
+# On the host: the `rust-lsp` service of .devcontainer/compose.yaml, one
+# container per client connection, with no network, no capabilities, a
+# read-only root filesystem and the checkout mounted read-only at its own
+# host path (so absolute paths need no translation). Serving never pulls or
+# fetches: a missing image is an error naming the pull command, and
+# dependencies come from the cargo cache that `cargo fetch` filled
+# (scripts/in-container fetches it).
+#
+# Inside the dev container (RUST_DEVCONTAINER=1): the same adapter and
+# server, run directly, inside that container's own sandbox.
+#
+# The adapter's write tools (edit_file, rename_symbol) are denied in
+# .claude/settings.json; the read-only mount enforces it regardless.
+set -euo pipefail
+top=$(cd "$(dirname "$0")/.." && pwd)
+action=${1:-serve}
+
+case "$action" in
+  serve | pull) ;;
+  *)
+    printf 'usage: scripts/rust-lsp [serve|pull]\n' >&2
+    exit 2
+    ;;
+esac
+
+if [ "${RUST_DEVCONTAINER:-}" = 1 ]; then
+  [ "$action" = serve ] || { printf 'rust-lsp: nothing to pull inside the dev container\n' >&2; exit 0; }
+  export LOG_LEVEL=${LOG_LEVEL:-ERROR} RA_LOG=${RA_LOG:-off}
+  cd "$top"
+  exec mcp-language-server --workspace "$top" --lsp rust-analyzer
+fi
+
+# A local bind mount needs the local daemon, not an inherited remote context
+# or compose settings meant for another project.
+unset DOCKER_HOST COMPOSE_FILE COMPOSE_PROFILES COMPOSE_PROJECT_NAME
+export HOST_UID=${HOST_UID:-$(id -u)} HOST_GID=${HOST_GID:-$(id -g)}
+export RDC_LSP_ROOT=$top
+compose=(docker --context default compose --ansi never --env-file /dev/null
+  -f "$top/.devcontainer/compose.yaml" --profile tools)
+
+if [ "$action" = pull ]; then
+  # Keep stdout clean even for a manual pull.
+  exec "${compose[@]}" pull rust-lsp >&2
+fi
+
+image=$("${compose[@]}" config --images rust-lsp | head -n1)
+if ! docker --context default image inspect "$image" >/dev/null 2>&1; then
+  printf 'rust-lsp: image %s unavailable. Check Docker, then run: scripts/rust-lsp pull\n' "$image" >&2
+  exit 1
+fi
+exec "${compose[@]}" run --rm --no-deps -T --pull never rust-lsp

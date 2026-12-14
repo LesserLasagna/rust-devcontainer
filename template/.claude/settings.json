@@ -1,0 +1,15 @@
+{
+  "permissions": {
+    "deny": [
+      "mcp__rust-lsp__edit_file",
+      "mcp__rust-lsp__rename_symbol",
+      "Bash(cargo publish:*)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)",
+      "Bash(git commit --no-verify:*)",
+      "Bash(git push --no-verify:*)",
+      "Read(./.env)",
+      "Read(./.env.*)"
+    ]
+  }
+}

@@ -1,0 +1,54 @@
+# Paste these two tables into the workspace root's Cargo.toml (a single-crate
+# project adds an empty `[workspace]` table to make one), then opt every
+# member in with:
+#
+#   [lints]
+#   workspace = true
+#
+# The gate runs clippy with `-D warnings`, so every "warn" below fails the
+# gate; "warn" keeps a local `cargo build` usable while editing. A lint turned
+# off in code uses `#[expect(lint, reason = "...")]`, never a bare `#[allow]`.
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+# The default in edition 2024; stated so no edition bump drops it.
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+# Groups first, at a lower priority, so the single lints below override them.
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+
+# Panics and leftovers in shipping code. Tests may use them (clippy.toml).
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+unwrap_in_result = "deny"
+indexing_slicing = "warn"
+
+# Every unsafe block carries a `// SAFETY:` comment (for a crate that lifts
+# unsafe_code to "deny" and expects a few blocks).
+undocumented_unsafe_blocks = "warn"
+# A lint turned off says why.
+allow_attributes_without_reason = "warn"
+# Both skip destructors: guards that stop children or restore state.
+exit = "warn"
+mem_forget = "warn"
+# A function past clippy.toml's threshold is split or says why it is not.
+cognitive_complexity = "warn"
+
+# Noise for most projects: duplicate versions are policed by cargo-deny
+# (deny.toml, bans), and module-prefixed names are often the clearest.
+multiple_crate_versions = "allow"
+module_name_repetitions = "allow"

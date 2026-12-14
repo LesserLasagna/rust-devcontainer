@@ -1,0 +1,11 @@
+# taplo: TOML formatting, checked by the gate (`taplo fmt --check`).
+include = ["**/*.toml"]
+exclude = ["target/**", "**/target/**"]
+
+[formatting]
+align_entries = false
+array_auto_collapse = true
+array_auto_expand = true
+column_width = 100
+indent_string = "  "
+reorder_keys = false

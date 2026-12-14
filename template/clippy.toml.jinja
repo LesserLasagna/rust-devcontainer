@@ -1,0 +1,21 @@
+# Configuration for the lints Cargo.toml's [workspace.lints.clippy] turns on.
+# Unknown keys are an error, so a toolchain bump that renames one shows here.
+
+# The oldest Rust the code must build with (copier answer `msrv`). Keep it
+# equal to `rust-version` in Cargo.toml when that is set.
+msrv = "{{ msrv }}"
+
+# A test's unwrap, expect, panic, print, dbg and indexing fail the test with
+# their message, which is what a test should do; the lints guard the code
+# that ships. Clippy counts as test code a #[test] function and anything under
+# #[cfg(test)]; helpers at the top of tests/*.rs are neither.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-print-in-tests = true
+allow-dbg-in-tests = true
+allow-indexing-slicing-in-tests = true
+
+# cognitive_complexity: the score past which a function is flagged. Clippy's
+# default, stated so an upgrade cannot move it.
+cognitive-complexity-threshold = 25

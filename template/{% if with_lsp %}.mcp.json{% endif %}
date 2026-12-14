@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "rust-lsp": {
+      "type": "stdio",
+      "command": "bash",
+      "args": ["scripts/rust-lsp", "serve"]
+    }
+  }
+}

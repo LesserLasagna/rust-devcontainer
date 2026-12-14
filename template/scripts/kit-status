@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Is a newer kit release available? `copier check-update`, on the host, in a
+# throwaway container (networked: it reads the kit's tags). Never part of the
+# gate, which must not depend on the network.
+#
+#   scripts/kit-status        (or `just kit-status` from the host)
+#
+# To take an update: on a clean tree, outside an agent session, run
+# `copier update`, review the diff, pull the new image, and run the gate.
+set -euo pipefail
+top=$(cd "$(dirname "$0")/.." && pwd)
+
+if [ "${RUST_DEVCONTAINER:-}" = 1 ]; then
+  printf 'kit-status: run this on the host (it needs Docker and the network).\n' >&2
+  exit 2
+fi
+[ -f "$top/.copier-answers.yml" ] || {
+  printf 'kit-status: no .copier-answers.yml; this project was not made with copier.\n' >&2
+  exit 1
+}
+
+# The same pins the kit's own copier tooling image uses (tools/copier).
+python_image=python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
+copier_version=9.19.1
+
+# The template source recorded in the answers file must be reachable from
+# the container: a local path is mounted at the same path, read-only.
+src=$(sed -n "s/^_src_path:[[:space:]]*['\"]\{0,1\}\([^'\"]*\)['\"]\{0,1\}[[:space:]]*$/\1/p" \
+  "$top/.copier-answers.yml")
+mounts=(-v "$top:$top:ro")
+if [ -d "$src" ]; then mounts+=(-v "$src:$src:ro"); fi
+
+docker run --rm "${mounts[@]}" -w "$top" -e HOME=/tmp "$python_image" sh -euc "
+  apt-get update -qq >/dev/null && apt-get install -y -qq --no-install-recommends git >/dev/null
+  git config --global --add safe.directory '*'
+  pip install --quiet --disable-pip-version-check --root-user-action=ignore copier==$copier_version
+  copier check-update
+"

@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Turn on the repository's git hooks (.githooks/) for this clone and every
+# worktree of it: commit-msg (Conventional Commits, no AI attribution),
+# pre-commit (`just check` on the staged tree), pre-push (`just gate`).
+#
+# Refuses, changing nothing, when another hooks setup is in place: a
+# core.hooksPath that is not .githooks, or active hooks in .git/hooks (which
+# core.hooksPath would silently switch off). Merge them by hand instead.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+current=$(git config --get core.hooksPath || true)
+if [ -n "$current" ] && [ "$current" != .githooks ]; then
+  printf 'install-hooks: core.hooksPath is already %s; integrate .githooks/ with it instead of replacing it.\n' "$current" >&2
+  exit 1
+fi
+if [ -z "$current" ]; then
+  hooks_dir=$(git rev-parse --git-path hooks)
+  active=$(find "$hooks_dir" -maxdepth 1 -type f -perm -u+x ! -name '*.sample' 2>/dev/null || true)
+  if [ -n "$active" ]; then
+    printf 'install-hooks: active hooks in %s would stop running:\n%s\nMove them into .githooks/ first.\n' "$hooks_dir" "$active" >&2
+    exit 1
+  fi
+fi
+chmod +x .githooks/commit-msg .githooks/pre-commit .githooks/pre-push
+git config --local core.hooksPath .githooks
+printf 'install-hooks: core.hooksPath = .githooks (commit-msg, pre-commit, pre-push)\n'

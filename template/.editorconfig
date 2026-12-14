@@ -1,0 +1,37 @@
+# Editor defaults, checked by editorconfig-checker in the gate (all but the
+# indent size: rustfmt owns the Rust layout, and wrapped strings and doc
+# comments are not multiples of the indent).
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+
+[*.rs]
+indent_size = 4
+
+[*.{sh,yml,yaml,json,toml}]
+indent_size = 2
+
+# Shell scripts without an extension.
+[{.githooks/*,scripts/*}]
+indent_size = 2
+
+# Two trailing spaces are a Markdown hard line break.
+[*.md]
+trim_trailing_whitespace = false
+
+# Upstream patches keep their own whitespace (tabs in Go context lines).
+[*.{patch,diff}]
+trim_trailing_whitespace = false
+indent_style = unset
+
+[{justfile,*.just}]
+indent_size = 2
+
+# Go keeps gofmt's tabs (.devcontainer/rust-lsp/).
+[*.go]
+indent_style = tab

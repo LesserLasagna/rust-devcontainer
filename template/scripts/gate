@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# The gate: every check this project holds a change to, in one order, with
+# one summary. `just gate` (full) and `just check` (the fast inner loop) both
+# land here, and so do the git hooks, CI and agents: there is no other list.
+#
+#   scripts/gate [full|check]
+#
+# full   fmt taplo typos editorconfig gitleaks clippy test doc deny machete
+#        coverage, then shellcheck, actionlint and hadolint when the tree has
+#        files for them
+# check  fmt taplo typos gitleaks clippy test (no coverage instrumentation)
+#
+# Exit status: 0 every step passed; 1 a step failed; 3 the gate is
+# incomplete (a step could not run, e.g. its tool is missing). A skipped step
+# is never reported as green.
+#
+# Environment:
+#   GATE_COVERAGE_MIN  line-coverage floor in percent (default 90)
+#   GATE_KEEP_GOING=1  run every step even after a failure
+#   GATE_SNAPSHOT=1    the tree is an export (hooks, CI): serialize on the
+#                      target directory's lock and rebuild the workspace's own
+#                      crates, so another tree's build is never taken as fresh
+#
+# Runs where the tools are: inside the dev container, or on the host through
+# scripts/in-container. scripts/preflight.sh checks the tools first.
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 2
+
+mode=${1:-full}
+case "$mode" in
+  full | check) ;;
+  *)
+    printf 'usage: scripts/gate [full|check]\n' >&2
+    exit 2
+    ;;
+esac
+
+target=${CARGO_TARGET_DIR:-target}
+coverage_min=${GATE_COVERAGE_MIN:-90}
+case "$coverage_min" in
+  '' | *[!0-9.]*)
+    printf 'gate: GATE_COVERAGE_MIN must be a number, not %s\n' "$coverage_min" >&2
+    exit 2
+    ;;
+esac
+
+# One gate at a time per target directory: the hooks of several worktrees
+# share one cache volume, and cargo judges a local crate fresh by mtime.
+if [ "${GATE_SNAPSHOT:-0}" = 1 ] && [ -z "${GATE_LOCKED:-}" ]; then
+  mkdir -p "$target"
+  export GATE_LOCKED=1
+  exec flock -w "${GATE_LOCK_WAIT:-1800}" "$target/.gate.lock" "$0" "$@"
+fi
+
+reports=$target/gate-reports
+mkdir -p "$reports"
+target_abs=$(cd "$target" && pwd)
+
+# nextest keeps its store (and the JUnit report) under the workspace's
+# target/ whatever CARGO_TARGET_DIR says, which is read-only in the gate
+# container: point it at the target directory.
+nextest_config=$target_abs/nextest-gate.toml
+printf '[store]\ndir = "%s/nextest"\n' "$target_abs" >"$nextest_config"
+nextest_args=(--tool-config-file "gate:$nextest_config")
+
+results=()
+failed=
+incomplete=
+
+record() { results+=("$(printf '%-13s %s' "$1" "$2")"); }
+
+# step NAME TOOL... -- COMMAND...: run COMMAND unless an earlier step failed
+# (and GATE_KEEP_GOING is unset); a missing TOOL makes the gate incomplete.
+step() {
+  local name=$1 missing=
+  shift
+  while [ "$1" != -- ]; do
+    command -v "$1" >/dev/null 2>&1 || missing="$missing $1"
+    shift
+  done
+  shift
+  if [ -n "$failed" ] && [ "${GATE_KEEP_GOING:-0}" != 1 ]; then
+    record "$name" 'not run (an earlier step failed)'
+    return
+  fi
+  if [ -n "$missing" ]; then
+    record "$name" "NOT RUN: missing$missing"
+    incomplete="$incomplete $name"
+    printf '\n==> gate: %s NOT RUN, missing:%s\n' "$name" "$missing" >&2
+    return
+  fi
+  printf '\n==> gate: %s\n' "$name"
+  if "$@"; then
+    record "$name" PASS
+  else
+    record "$name" "FAIL (exit $?)"
+    failed="$failed $name"
+  fi
+}
+
+# na NAME REASON: a step with nothing to check in this tree.
+na() { record "$1" "n/a ($2)"; }
+
+# Files outside the build output and VCS metadata, NUL-separated.
+tree_files() {
+  find . \( -path ./.git -o -path ./target -o -path "./$target" \) -prune -o -type f -print0
+}
+
+shell_files() {
+  local file first
+  while IFS= read -r -d '' file; do
+    case "$file" in
+      *.sh) printf '%s\0' "$file" ;;
+      *.*) ;;
+      *)
+        IFS= read -r first <"$file" 2>/dev/null || continue
+        case "$first" in
+          '#!'*/bash* | '#!'*/sh | '#!'*' sh' | '#!'*' bash'*) printf '%s\0' "$file" ;;
+        esac
+        ;;
+    esac
+  done < <(tree_files)
+}
+
+dockerfiles() {
+  tree_files | while IFS= read -r -d '' file; do
+    case "${file##*/}" in Dockerfile | Dockerfile.* | *.Dockerfile) printf '%s\0' "$file" ;; esac
+  done
+}
+
+has_lib() {
+  cargo metadata --locked --offline --no-deps --format-version 1 \
+    | jq -e '[.packages[].targets[].kind[] | select(. == "lib" or . == "proc-macro" or . == "rlib")] | length > 0' \
+      >/dev/null
+}
+
+# Rebuild the workspace's own crates (GATE_SNAPSHOT): never its dependencies.
+clean_local() {
+  local name
+  while IFS= read -r name; do
+    cargo clean --locked --offline -p "$name" || return
+  done < <(cargo metadata --locked --offline --no-deps --format-version 1 | jq -r '.packages[].name')
+  cargo llvm-cov clean --workspace
+}
+
+tests_plain() {
+  cargo nextest run "${nextest_args[@]}" --workspace --all-features --locked || return
+  if has_lib; then cargo test --doc --workspace --all-features --locked; fi
+}
+
+# The tests under coverage instrumentation, through nextest's ci profile, with
+# the JUnit report kept; doc tests run uninstrumented (stable llvm-cov cannot
+# instrument them).
+tests_covered() {
+  local status=0
+  rm -f "$target_abs/nextest/ci/junit.xml"
+  cargo llvm-cov nextest "${nextest_args[@]}" --workspace --all-features --locked --profile ci \
+    --no-report || status=$?
+  if [ -f "$target_abs/nextest/ci/junit.xml" ]; then
+    cp "$target_abs/nextest/ci/junit.xml" "$reports/junit.xml"
+    if grep -q '<flakyFailure' "$reports/junit.xml"; then
+      printf 'gate: flaky tests (passed only on a retry), see %s/junit.xml\n' "$reports" >&2
+    fi
+  fi
+  [ "$status" -eq 0 ] || return "$status"
+  if has_lib; then cargo test --doc --workspace --all-features --locked; fi
+}
+
+coverage() {
+  cargo llvm-cov report --lcov --output-path "$reports/lcov.info" || return
+  cargo llvm-cov report --summary-only --fail-under-lines "$coverage_min" | tee "$reports/coverage.txt"
+}
+
+gitleaks_args=(dir . --redact --no-banner --exit-code 1)
+[ ! -f .gitleaks.toml ] || gitleaks_args+=(--config .gitleaks.toml)
+
+mapfile -d '' shells < <(shell_files)
+mapfile -d '' docker_files < <(dockerfiles)
+
+if [ "${GATE_SNAPSHOT:-0}" = 1 ]; then
+  step clean-local cargo cargo-llvm-cov jq -- clean_local
+fi
+
+step fmt cargo rustfmt -- cargo fmt --all --check
+step taplo taplo -- env RUST_LOG=warn taplo fmt --check
+step typos typos -- typos
+if [ "$mode" = full ]; then
+  step editorconfig editorconfig-checker -- editorconfig-checker
+fi
+step gitleaks gitleaks -- gitleaks "${gitleaks_args[@]}"
+step clippy cargo cargo-clippy -- \
+  cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+if [ "$mode" = check ]; then
+  step test cargo cargo-nextest jq -- tests_plain
+else
+  step test cargo cargo-nextest cargo-llvm-cov jq -- tests_covered
+  step doc cargo rustdoc -- \
+    env RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps --locked
+  step deny cargo-deny -- cargo deny --offline check bans licenses sources
+  step machete cargo-machete -- cargo machete
+  step coverage cargo-llvm-cov -- coverage
+
+  if [ "${#shells[@]}" -gt 0 ]; then
+    step shellcheck shellcheck -- shellcheck -x "${shells[@]}"
+  else
+    na shellcheck 'no shell scripts'
+  fi
+  mapfile -t workflows < <(compgen -G '.github/workflows/*.y*ml' || true)
+  if [ "${#workflows[@]}" -gt 0 ]; then
+    # Files named explicitly: an export has no .git for actionlint to find.
+    step actionlint actionlint shellcheck -- actionlint "${workflows[@]}"
+  else
+    na actionlint 'no workflows'
+  fi
+  if [ "${#docker_files[@]}" -gt 0 ]; then
+    step hadolint hadolint -- hadolint "${docker_files[@]}"
+  else
+    na hadolint 'no Dockerfiles'
+  fi
+fi
+
+printf '\n==> gate (%s) summary\n' "$mode"
+printf '  %s\n' "${results[@]}"
+if [ -n "$failed" ]; then
+  printf 'gate: FAILED:%s\n' "$failed" >&2
+  exit 1
+fi
+if [ -n "$incomplete" ]; then
+  printf 'gate: INCOMPLETE, not run:%s. Not green.\n' "$incomplete" >&2
+  exit 3
+fi
+if [ "$mode" = check ]; then
+  printf 'check: passed (the fast loop only; just gate is the full gate)\n'
+else
+  printf 'gate: PASSED, every step ran\n'
+fi

@@ -1,0 +1,66 @@
+# The gate in CI: the same `just gate`, in the same pinned image, as the
+# hooks and the agents run, over the pushed tree, read-only and with no
+# network after `cargo fetch`. KIT_DRIFT=strict: CI refuses kit pins that
+# disagree. Advisories need the network, so they run in a job of their own
+# and weekly, never failing the gate on a network error.
+name: gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
+
+# packages: read pulls the kit's image from ghcr.io; grant this repository
+# read access in the image package's settings when the package is private.
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Log in to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+      - name: Gate
+        env:
+          GATE_SNAPSHOT: "1"
+          KIT_DRIFT: strict
+        run: |
+          scripts/in-container --no-fetch scripts/kit-drift
+          scripts/in-container just gate
+
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Log in to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+      - name: RustSec advisories
+        run: |
+          HOST_UID=$(id -u)
+          HOST_GID=$(id -g)
+          export HOST_UID HOST_GID
+          docker compose -f .devcontainer/compose.yaml pull dev
+          docker compose -f .devcontainer/compose.yaml run --rm -T fetch \
+            cargo deny check advisories

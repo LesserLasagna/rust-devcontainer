@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Example Claude Code Stop hook: before the agent ends its turn, run
+# `just check`; on failure, block the stop (exit 2) and hand the agent the
+# tail of the output, so it fixes the change instead of reporting it done.
+#
+# Not installed anywhere by the kit. To opt in, copy this file to
+# scripts/claude-stop-gate in the project and merge settings.json (beside
+# it) into the project's .claude/settings.json.
+#
+# Claude Code passes the event as JSON on stdin; stop_hook_active is true
+# when the agent is already continuing because of this hook, and then the
+# hook lets it stop, so a check that cannot pass never loops forever.
+set -uo pipefail
+
+input=$(cat)
+if [ "$(jq -r '.stop_hook_active // false' <<<"$input" 2>/dev/null)" = true ]; then
+  exit 0
+fi
+
+cd "${CLAUDE_PROJECT_DIR:-$(dirname "$0")/..}" || exit 0
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+if scripts/in-container just check >"$log" 2>&1; then
+  exit 0
+fi
+{
+  printf 'just check failed; fix it before finishing (last lines):\n'
+  tail -n 60 "$log"
+} >&2
+exit 2

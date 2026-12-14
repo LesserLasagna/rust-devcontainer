@@ -1,0 +1,43 @@
+# cargo-deny: https://embarkstudios.github.io/cargo-deny/
+#
+# The gate checks bans, licenses and sources, offline. Advisories need the
+# RustSec database from github.com: `just audit` fetches and checks it, and CI
+# runs it in a job of its own (and weekly), so a network failure never fails
+# the gate or a hook.
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+# Every vulnerability is an error by default; so are these.
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+# Each entry names the advisory and why it is accepted, with an end date.
+ignore = []
+
+[licenses]
+# Permissive licenses only; a dual-licensed crate passes on its permissive
+# side. Keep this to what the graph uses, so a new license is a deliberate act.
+allow = ["Apache-2.0", "MIT"]
+confidence-threshold = 0.93
+
+[licenses.private]
+# Unpublished workspace crates (`publish = false`) carry no license check.
+ignore = true
+
+[bans]
+# Two versions of one crate fail; skip one only with the reason it is needed.
+multiple-versions = "deny"
+wildcards = "deny"
+# A path dependency inside the workspace is not a wildcard.
+allow-wildcard-paths = true
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

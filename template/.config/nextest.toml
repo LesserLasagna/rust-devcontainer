@@ -1,0 +1,28 @@
+# cargo-nextest. The gate runs the `ci` profile under cargo-llvm-cov.
+
+[profile.default]
+# A test that hangs fails instead of holding the gate: flagged slow at 30s,
+# killed at 4 x 30s.
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+[profile.ci]
+# Every failure in one run.
+fail-fast = false
+slow-timeout = { period = "30s", terminate-after = 4 }
+# Retries live here, never on the command line: a CLI --retries replaces
+# every per-test override below. A test that passes on a retry is reported as
+# FLAKY and kept as <flakyFailure> in the JUnit report; treat it as a bug.
+retries = { backoff = "exponential", count = 2, delay = "1s", max-delay = "10s", jitter = true }
+
+[profile.ci.junit]
+# Relative to the store directory: <target>/nextest/ci/junit.xml.
+path = "junit.xml"
+
+# Quarantine: a known-flaky test gets a larger retry budget until its fix
+# lands, with the issue that tracks it. Match on test names only: nextest
+# rejects the whole file when a package() or binary() filter matches nothing.
+#
+# [[profile.ci.overrides]]
+# filter = 'test(=a_known_flaky_test)'   # issue #NN
+# retries = { backoff = "exponential", count = 5, delay = "1s", max-delay = "10s", jitter = true }
+# threads-required = "num-test-threads"  # run it without neighbours
