@@ -74,7 +74,7 @@ Until the first release, the template holds a placeholder,
 | `image/Dockerfile` | The image. Every base image is pinned by digest. The linters (shellcheck, hadolint, actionlint, editorconfig-checker, gitleaks, taplo) are copied from their own digest-pinned images. cargo-mutants is built with `cargo install --locked`. The toolchain is `chmod -R go-w`. `RUSTUP_AUTO_INSTALL=0`. The image runs as the non-root `dev` user (uid from `HOST_UID`, default 1000). |
 | `image/tools.lock` | The single list of downloaded binaries: version, sha256, and where each hash was checked. |
 | `image/install-tools.sh` | Build-time download and `sha256sum --check` of `tools.lock`. |
-| `image/rust-lsp/` | The compatibility patch and its regression test for isaacphi/mcp-language-server v0.1.1, adapted from factory-cockpit. |
+| `image/rust-lsp/` | The compatibility patch and its regression test for isaacphi/mcp-language-server v0.1.1. |
 | `copier.yml` | Template questions, `_subdirectory: template`, and `_skip_if_exists` for the files a project owns (AGENTS.md, deny.toml, lints snippet, typos and gitleaks configs, nextest config, Claude settings). |
 | `template/.devcontainer/` | `compose.yaml` with four services (`dev`, `fetch`, `gate`, `rust-lsp`), `devcontainer.json` (rust-analyzer settings and extensions), the opt-in `compose.debug.yaml` (ptrace and perf), and, optionally, the egress firewall. |
 | `template/justfile`, `scripts/gate`, `scripts/check` | `just gate` and `just check`, plus the optional `audit`, `semver`, `mutants`, `hack` and `kit-status` recipes. |
