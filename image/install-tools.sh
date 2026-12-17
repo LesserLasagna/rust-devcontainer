@@ -55,3 +55,6 @@ fetch cargo-hack \
 fetch cargo-semver-checks \
   "$gh/obi1kenobi/cargo-semver-checks/releases/download/v$CARGO_SEMVER_CHECKS_VERSION/cargo-semver-checks-$musl.tar.gz" \
   "$CARGO_SEMVER_CHECKS_SHA256" cargo-semver-checks
+fetch wasm-bindgen \
+  "$gh/wasm-bindgen/wasm-bindgen/releases/download/$WASM_BINDGEN_VERSION/wasm-bindgen-$WASM_BINDGEN_VERSION-$musl.tar.gz" \
+  "$WASM_BINDGEN_SHA256" wasm-bindgen

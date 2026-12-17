@@ -61,7 +61,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Every component rust-toolchain.toml names, installed now: the toolchain is
 # made read-only below and RUSTUP_AUTO_INSTALL=0, so a component missing here
 # fails loudly at run time instead of being fetched.
-RUN rustup component add rustfmt clippy rust-src rust-analyzer llvm-tools
+RUN rustup component add rustfmt clippy rust-src rust-analyzer llvm-tools \
+    && rustup target add wasm32-unknown-unknown
 
 COPY tools.lock install-tools.sh /tmp/tools/
 RUN bash /tmp/tools/install-tools.sh /tmp/tools/tools.lock && rm -rf /tmp/tools

@@ -48,3 +48,7 @@ CARGO_SEMVER_CHECKS_SHA256=4fc67b86b97db25d0bb8b0b0b90210cdf59289c19af5b2ab75e1f
 # is built from source with `cargo install --locked` (Dockerfile, mutants
 # stage) at this version.
 CARGO_MUTANTS_VERSION=27.1.0
+
+# wasm-bindgen 0.2.130, GitHub digest.
+WASM_BINDGEN_VERSION=0.2.130
+WASM_BINDGEN_SHA256=9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f
