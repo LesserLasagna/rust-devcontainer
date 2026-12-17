@@ -7,8 +7,9 @@
 # it never contains the template.
 #
 # A package pushed from a private repository is created private on ghcr.io;
-# keep it so in the package settings. No third-party action: docker and
-# buildx come with the runner, and the only action is pinned by commit.
+# set its visibility in the package settings to match the repository. No
+# third-party action: docker and buildx come with the runner, and the only
+# action is pinned by commit.
 name: publish
 
 on:
