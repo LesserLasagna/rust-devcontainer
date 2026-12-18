@@ -26,11 +26,26 @@ iptables -A OUTPUT -o lo -j ACCEPT
 iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 
-# DNS, to any server: Docker's embedded resolver (127.0.0.11, on lo) forwards
-# queries from inside this namespace to the host's upstream servers, whose
-# addresses are not known here. DNS stays a channel out; see README.md.
-iptables -A OUTPUT -p udp --dport 53 -j ACCEPT
-iptables -A OUTPUT -p tcp --dport 53 -j ACCEPT
+# DNS: Docker's embedded resolver (127.0.0.11, on lo) forwards queries to the
+# upstream resolvers listed in /etc/resolv.conf (nameserver or ExtServers,
+# excluding host(...) entries forwarded outside this netns). Restrict port 53
+# to those resolver IPs so arbitrary hosts on port 53 cannot be reached.
+resolvers=$(
+  sed -E 's/host\([^)]*\)//g' /etc/resolv.conf \
+    | awk '/^(nameserver|# ExtServers:)/ { print }' \
+    | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' \
+    | grep -Ev '^127\.' \
+    | sort -u || true
+)
+for ns in $resolvers; do
+  iptables -A OUTPUT -d "$ns" -p udp --dport 53 -j ACCEPT
+  iptables -A OUTPUT -d "$ns" -p tcp --dport 53 -j ACCEPT
+done
+if [ -n "$resolvers" ]; then
+  say "allowed DNS resolvers: $(tr '\n' ' ' <<<"$resolvers")"
+else
+  say "no external IPv4 DNS resolvers in /etc/resolv.conf (using loopback/host DNS)"
+fi
 
 # HTTPS to each allowed host's current IPv4 addresses.
 count=0
