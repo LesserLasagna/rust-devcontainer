@@ -43,6 +43,33 @@ x-env: &env
   RDC_IMAGE_REF: ${RDC_IMAGE:-pinned}
   GATE_COVERAGE_MIN: ${GATE_COVERAGE_MIN:-{{ coverage_min }}}
 
+# Offline services (gate{% if with_lsp %}, rust-lsp{% endif %}) mount cargo-home read-only and build an
+# ephemeral per-container CARGO_HOME in /tmp, symlinking fetched archives/index
+# read-only and keeping unpacked crate sources in their own target volume.
+# This stops untrusted build.rs/proc-macros from planting config.toml or
+# tampering with shared caches read by fetch or other services.
+x-offline-cargo-entrypoint: &offline-cargo-entrypoint
+  entrypoint:
+    - bash
+    - -euo
+    - pipefail
+    - -c
+    - |
+      mkdir -p /tmp/cargo-home/registry /tmp/cargo-home/git \
+        /cache/target/.cargo-src /cache/target/.cargo-git-checkouts
+      for d in registry/cache registry/index git/db; do
+        if [ -d "/cache/cargo/$$d" ]; then
+          ln -sfn "/cache/cargo/$$d" "/tmp/cargo-home/$$d"
+        else
+          mkdir -p "/tmp/cargo-home/$$d"
+        fi
+      done
+      ln -sfn /cache/target/.cargo-src /tmp/cargo-home/registry/src
+      ln -sfn /cache/target/.cargo-git-checkouts /tmp/cargo-home/git/checkouts
+      export CARGO_HOME=/tmp/cargo-home
+      exec "$$@"
+    - _
+
 services:
   dev:
     <<: [*image, *hardening]
@@ -72,10 +99,24 @@ services:
         target: /workspace
         read_only: true
       - cargo-home:/cache/cargo
+    entrypoint:
+      - bash
+      - -euo
+      - pipefail
+      - -c
+      - |
+        mkdir -p /tmp/cargo-home/registry /tmp/cargo-home/git \
+          /cache/cargo/registry/cache /cache/cargo/registry/index /cache/cargo/git/db
+        ln -sfn /cache/cargo/registry/cache /tmp/cargo-home/registry/cache
+        ln -sfn /cache/cargo/registry/index /tmp/cargo-home/registry/index
+        ln -sfn /cache/cargo/git/db /tmp/cargo-home/git/db
+        export CARGO_HOME=/tmp/cargo-home
+        exec "$$@"
+      - _
     command: ["cargo", "fetch", "--locked"]
 
   gate:
-    <<: [*image, *hardening]
+    <<: [*image, *hardening, *offline-cargo-entrypoint]
     profiles: [tools]
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     read_only: true
@@ -95,13 +136,13 @@ services:
         source: ${RDC_TREE:-..}
         target: /workspace
         read_only: true
-      - cargo-home:/cache/cargo
+      - cargo-home:/cache/cargo:ro
       - gate-target:/cache/target
     command: ["just", "gate"]
 {%- if with_lsp %}
 
   rust-lsp:
-    <<: [*image, *hardening]
+    <<: [*image, *hardening, *offline-cargo-entrypoint]
     profiles: [tools]
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     read_only: true
@@ -119,10 +160,9 @@ services:
         source: ${RDC_LSP_ROOT:-..}
         target: ${RDC_LSP_ROOT:-/workspace}
         read_only: true
-      - cargo-home:/cache/cargo
+      - cargo-home:/cache/cargo:ro
       - lsp-target:/cache/target
-    entrypoint: ["mcp-language-server"]
-    command: ["--workspace", "${RDC_LSP_ROOT:-/workspace}", "--lsp", "rust-analyzer"]
+    command: ["mcp-language-server", "--workspace", "${RDC_LSP_ROOT:-/workspace}", "--lsp", "rust-analyzer"]
 {%- endif %}
 
 volumes:
