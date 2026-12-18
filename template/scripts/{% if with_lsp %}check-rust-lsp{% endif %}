@@ -22,15 +22,19 @@ command -v jq >/dev/null || { printf 'check-rust-lsp: jq is required\n' >&2; exi
 say() { printf 'check-rust-lsp: %s\n' "$*" >&2; }
 passed=()
 
-copy=$(mktemp -d "${TMPDIR:-/tmp}/rust-lsp-smoke.XXXXXX")
-log=$copy.stderr
+stage=$(mktemp -d "${TMPDIR:-/tmp}/rust-lsp-smoke.XXXXXX")
+copy=$stage/workspace
+log=$stage/stderr.log
+mkdir -m 0700 "$copy"
 cleanup() {
   if [ -n "${pid:-}" ]; then kill "$pid" 2>/dev/null || true; fi
-  rm -rf "$copy" "$log"
+  rm -rf "$stage"
 }
 trap cleanup EXIT
-(cd "$top" && tar --exclude=./.git --exclude=./target --exclude=./.local -cf - .) | tar -xf - -C "$copy"
-chmod 755 "$copy"
+(cd "$top" && tar \
+  --exclude=./.git --exclude=./target --exclude=./.local --exclude=./.cloudflare \
+  --exclude='.env' --exclude='.env.*' --exclude='*.pem' --exclude='*.key' \
+  -cf - .) | tar -xf - -C "$copy"
 target=$copy/$file
 [ -f "$target" ] || { say "no such file: $file"; exit 1; }
 
