@@ -118,11 +118,16 @@ CI job, never in the gate.
   `nosuid,nodev` tmpfs on `/tmp`. `/tmp` is `exec`, so tests can run fake
   binaries. There is no sudo and no Docker socket in the container. ptrace and
   perf are available only through `compose.debug.yaml`.
-- `gate` and `rust-lsp` run with no network, a read-only root filesystem and
-  a read-only checkout, as the host's uid. `fetch` is the only networked step,
-  and it also sees the checkout read-only.
+- `gate` and `rust-lsp` run with no network, a read-only root filesystem, a
+  read-only checkout, and `cargo-home` mounted read-only (with an ephemeral
+  per-container `CARGO_HOME` keeping unpacked sources in each service's own
+  target volume), as the host's uid. `fetch` is the only networked step, sees
+  the checkout read-only, and also uses an ephemeral `CARGO_HOME` symlinking
+  only `registry/cache`, `registry/index`, and `git/db` so no service can plant
+  `config.toml` into `fetch`.
 - The firewall (`with_firewall`) is opt-in. It is a root sidecar with
-  `NET_ADMIN` that owns the network namespace `dev` joins. It allows DNS, plus
+  `NET_ADMIN` that owns the network namespace `dev` joins. It restricts DNS
+  (port 53) to the upstream resolvers configured in `/etc/resolv.conf`, plus
   HTTPS to crates.io, static.crates.io, index.crates.io, github.com and
   static.rust-lang.org (`RDC_FIREWALL_ALLOW`). Everything else is dropped,
   including IPv6, and its self-test refuses to start if example.com is
@@ -164,3 +169,9 @@ through copier, and then checks the following:
 - The firewall's own image is built locally from the vendored
   `.devcontainer/firewall/` (debian digest-pinned), with a fixed local tag.
   Use `up --build` after a kit update.
+- The `dev` service mounts the checkout read-write so you and the agent can
+  edit code, including host-executed or sandbox-defining files
+  (`.githooks/`, `.devcontainer/`, `scripts/`, `.mcp.json`, `.git/config`).
+  Review changes to those paths before running host git commands,
+  `scripts/in-container`, `scripts/rust-lsp`, or reopening the devcontainer
+  after working with untrusted code.
