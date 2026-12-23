@@ -1,0 +1,37 @@
+name: PR checks
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pr-checks:
+    name: ShellCheck and maintainer guide
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: ShellCheck tracked scripts
+        shell: bash
+        run: |
+          mapfile -d '' -t files < <(git ls-files -z)
+          scripts=()
+          for file in "${files[@]}"; do
+            [[ -f "$file" && ! -L "$file" ]] || continue
+            if [[ "$file" == *.sh ]]; then
+              scripts+=("$file")
+              continue
+            fi
+            IFS= read -r first < "$file" || continue
+            case "$first" in
+              '#!/usr/bin/env bash'|'#!/bin/bash'|'#!/usr/bin/env sh'|'#!/bin/sh')
+                scripts+=("$file") ;;
+            esac
+          done
+          shellcheck -x -- "${scripts[@]}"
+      - name: Validate AGENTS.md references
+        run: python3 scripts/check-agents.py

@@ -1,0 +1,53 @@
+# Maintaining rust-devcontainer
+
+This checkout builds the Rust toolchain image and ships the Copier kit. It is
+not a generated Rust project: `just preflight`, `just gate`, and
+`template/AGENTS.md.jinja` apply after rendering the kit into a project.
+
+## Setup and checks
+
+Run the commands below from the repository root. Use Bash, Git, and a running
+Docker Engine with the Compose plugin (`docker version`, `docker compose version`).
+Docker supplies Copier and the Rust tools; no host installation is needed.
+First builds need network access for base images and pinned dependencies.
+
+- Shell edits: `shellcheck -x image/install-tools.sh scripts/install-into scripts/release tests/run.sh`
+  is a quick host check if ShellCheck is installed. Include any other changed
+  shell files in the check.
+- Toolchain or image changes: `docker build -t rust-devcontainer:dev image`
+  builds locally without publishing. The build checks the LSP adapter patch
+  and runs its Go regression tests.
+- Choose the smallest relevant kit self-test:
+
+  | Command | Use for |
+  | --- | --- |
+  | `tests/run.sh core` | Preflight, gate, or Git hook behavior |
+  | `tests/run.sh lint` | Shell, Dockerfile, workflow, JSON, or rendered Compose lint |
+  | `tests/run.sh distribution` | Copier rendering, update, or image-pin drift |
+  | `tests/run.sh lsp` | End-to-end MCP and rust-analyzer behavior |
+  | `tests/run.sh firewall` | Opt-in firewall behavior |
+
+The harness builds the image and renders the kit into a disposable copy of
+`tests/sample-crate/`. Run one harness at a time per Docker daemon: it uses
+fixed container project and volume names. See [Self-test](README.md#self-test)
+for what each stage proves. Report what ran and whether it passed; a gate
+reported as `INCOMPLETE` did not pass.
+
+## Boundaries and conventions
+
+- Edit toolchain packaging under `image/`; edit generated project files under
+  `template/`. `copier.yml` defines what rendering preserves in consumer
+  projects. See [What each file does](README.md#what-each-file-does).
+- Bump the Rust image base and `template/rust-toolchain.toml` together.
+  Keep base images digest-pinned and follow `image/tools.lock` for binary
+  versions, verified checksums, and the seven-day release-age rule.
+- Preserve the offline, read-only `gate` and `rust-lsp` services, including
+  their isolated Cargo homes and read-only shared cache mounts. Review
+  [Security model](README.md#security-model) and [Known limits](README.md#known-limits)
+  before changing sandbox or host-executed files.
+- Match the repository's Conventional Commit subjects, such as
+  `fix(lsp): …`. Exercise hooks in the disposable fixture, not by activating
+  downstream hooks on this checkout.
+- For releases, follow the [maintainer release workflow](README.md#releasing-the-kit-maintainer).
+  Image publication and kit pinning use separate tags. Keep pin changes and
+  publishing out of routine development checks.
