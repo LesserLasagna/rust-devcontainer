@@ -69,10 +69,11 @@ Copied once on initial `copier copy` and never overwritten by `copier update`:
 
 | Job ID | Check Name | Timeout | Steps |
 | --- | --- | --- | --- |
-| `pr-checks` | ShellCheck and maintainer guide | 5 min | ShellCheck tracked scripts, Validate AGENTS.md references, Check tracked file sizes, Check generated reference docs, Check debt markers, Check duplicate code blocks, Check test naming conventions |
+| `pr-checks` | ShellCheck and maintainer guide | 5 min | ShellCheck tracked scripts, Validate AGENTS.md references, Check tracked file sizes, Check generated reference docs, Check debt markers, Check duplicate code blocks, Check test naming conventions, Check image dependencies, Check image code quality |
 | `copier-render` | Copier render smoke | 5 min | Render and check a disposable project |
 | `workflow-lint` | GitHub workflow lint | 5 min | Lint GitHub workflows |
 | `dockerfile-lint` | Dockerfile lint | 5 min | Lint Dockerfiles |
+| `image-unit-tests` | Image LSP unit tests | 10 min | Run patched Go LSP adapter unit tests |
 
 ### Self-Test Harness Stages (`tests/run.sh`)
 

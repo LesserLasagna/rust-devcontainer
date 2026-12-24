@@ -22,8 +22,9 @@ First builds need network access for base images and pinned dependencies.
   pre-commit hook on this checkout (distinct from downstream
   `template/.githooks`), run `git config core.hooksPath .githooks`.
 - Toolchain or image changes: `docker build -t rust-devcontainer:dev image`
-  builds locally without publishing. The build checks the LSP adapter patch
-  and runs its Go regression tests.
+  builds locally without publishing. Run `tests/test-lsp-adapter.sh` for fast
+  LSP adapter unit tests with coverage/timing metrics, and
+  `scripts/profile-lsp-adapter.sh` for CPU/memory `pprof` profiles.
 - Choose the smallest relevant kit self-test:
 
   | Command | Use for |
