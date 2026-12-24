@@ -23,10 +23,16 @@ check-kit:
     tests/lint-workflows.sh
     tests/render.sh
 
-# Image unit checks: lint repository Dockerfiles and run Go LSP adapter tests.
+# Image unit checks: lint Dockerfiles, check image deps/quality, and run Go LSP tests.
 check-image:
     tests/lint-dockerfiles.sh
-    docker build --target lsp-adapter image
+    python3 scripts/check-image-deps.py
+    python3 scripts/check-image-quality.py
+    tests/test-lsp-adapter.sh
+
+# Profile the patched Go LSP adapter tests with pprof (writes to .reports/lsp-pprof).
+profile-image out=".reports/lsp-pprof":
+    scripts/profile-lsp-adapter.sh {{ out }}
 
 # Tools unit checks: lint tools/copier/Dockerfile with repository Hadolint config.
 check-tools:

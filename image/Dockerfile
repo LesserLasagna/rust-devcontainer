@@ -120,4 +120,6 @@ ENV CARGO_HOME=/cache/cargo \
 # Numeric, so the host and the runtime resolve it without the image's passwd.
 USER ${HOST_UID}:${HOST_GID}
 WORKDIR /workspace
+HEALTHCHECK --interval=60s --timeout=5s --start-period=5s --retries=3 \
+  CMD ["sh", "-c", "test -s /etc/rust-devcontainer/version && rustc --version >/dev/null"]
 CMD ["sleep", "infinity"]
