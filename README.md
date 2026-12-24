@@ -89,6 +89,9 @@ If a publish fails or a released image is bad, see the
 | `template/*.toml`, `.editorconfig`, … | rustfmt (stable options only), clippy, deny, nextest, typos, taplo, gitleaks, hadolint. `Cargo.lints.toml` is a snippet to paste into Cargo.toml. |
 | `examples/claude-stop-hook/` | An optional Claude Code Stop hook that runs `just check` before the agent may stop. It is not installed anywhere. |
 | `tools/copier/Dockerfile` | Pinned copier (9.19.1) on a digest-pinned Python image, used by `install-into` and the self-test. |
+| `.devcontainer/` | Lightweight maintainer dev container for developing this repository itself (distinct from `template/.devcontainer/`). |
+| `justfile` | Root maintainer task runner orchestrating checks across the kit, `image/`, `tools/`, and generated docs (distinct from `template/justfile`). |
+| `docs/reference.md` | Generated [repository reference](docs/reference.md) covering Copier options, pinned images, `image/tools.lock`, PR checks, and self-test stages (`scripts/generate-docs.py`). |
 | `tests/run.sh` | The kit's self-test. See below. |
 
 ## Gate

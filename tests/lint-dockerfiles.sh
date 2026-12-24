@@ -13,7 +13,8 @@ fi
 exec docker run --rm --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges --user "$(id -u):$(id -g)" --workdir /repo \
   --mount "type=bind,src=$root/template/.hadolint.yaml,dst=/repo/template/.hadolint.yaml,readonly" \
+  --mount "type=bind,src=$root/.devcontainer/Dockerfile,dst=/repo/.devcontainer/Dockerfile,readonly" \
   --mount "type=bind,src=$root/image/Dockerfile,dst=/repo/image/Dockerfile,readonly" \
   --mount "type=bind,src=$root/tools/copier/Dockerfile,dst=/repo/tools/copier/Dockerfile,readonly" \
   "$image" hadolint --config /repo/template/.hadolint.yaml \
-  /repo/image/Dockerfile /repo/tools/copier/Dockerfile
+  /repo/.devcontainer/Dockerfile /repo/image/Dockerfile /repo/tools/copier/Dockerfile
