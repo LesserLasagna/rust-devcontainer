@@ -39,6 +39,12 @@ jobs:
         run: python3 scripts/check-large-files.py
       - name: Check generated reference docs
         run: python3 scripts/generate-docs.py --check
+      - name: Check debt markers
+        run: python3 scripts/check-debt-markers.py
+      - name: Check duplicate code blocks
+        run: python3 scripts/check-duplicates.py
+      - name: Check test naming conventions
+        run: python3 scripts/check-test-conventions.py
 
   copier-render:
     name: Copier render smoke

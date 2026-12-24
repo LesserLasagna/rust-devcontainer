@@ -17,6 +17,9 @@ check-kit:
     bash -c 'mapfile -d "" -t files < <(git ls-files -z); scripts=(); for f in "${files[@]}"; do [[ -f "$f" && ! -L "$f" ]] || continue; if [[ "$f" == *.sh ]]; then scripts+=("$f"); continue; fi; IFS= read -r first < "$f" || continue; case "$first" in "#!/usr/bin/env bash"|"#!/bin/bash"|"#!/usr/bin/env sh"|"#!/bin/sh") scripts+=("$f") ;; esac; done; shellcheck -x -- "${scripts[@]}"'
     python3 scripts/check-agents.py
     python3 scripts/check-large-files.py
+    python3 scripts/check-debt-markers.py
+    python3 scripts/check-duplicates.py
+    python3 scripts/check-test-conventions.py
     tests/lint-workflows.sh
     tests/render.sh
 
