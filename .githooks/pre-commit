@@ -12,6 +12,9 @@ cd "$root"
 
 python3 scripts/check-agents.py
 python3 scripts/check-large-files.py --staged
+python3 scripts/check-debt-markers.py --staged
+python3 scripts/check-duplicates.py
+python3 scripts/check-test-conventions.py
 
 staged=()
 while IFS= read -r -d '' file; do

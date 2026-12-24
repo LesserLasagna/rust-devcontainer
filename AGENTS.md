@@ -55,6 +55,13 @@ reported as `INCOMPLETE` did not pass.
 - Match the repository's Conventional Commit subjects, such as
   `fix(lsp): …`. Exercise hooks in the disposable fixture, not by activating
   downstream hooks on this checkout.
+- Link every code or script debt marker (`TODO`, `FIXME`, `HACK`, `XXX`) to a
+  GitHub issue (`TODO(#123)` or issue URL), verified by
+  `python3 scripts/check-debt-markers.py`. Follow test naming conventions
+  verified by `python3 scripts/check-test-conventions.py`: executable (`0755`)
+  `tests/<kebab-case>.sh` scripts, `snake_case` Rust `#[test]` functions under
+  `tests/sample-crate/`, and `<snake_case>_test.go` / `Test*` Go tests under
+  `image/`.
 - For releases, follow the [maintainer release workflow](README.md#releasing-the-kit-maintainer).
   Image publication and kit pinning use separate tags. Keep pin changes and
   publishing out of routine development checks.
