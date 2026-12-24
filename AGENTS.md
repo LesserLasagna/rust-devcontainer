@@ -15,8 +15,10 @@ First builds need network access for base images and pinned dependencies.
   is a quick host check if ShellCheck is installed. Include any other changed
   shell files in the check.
 - Fast PR checks: run `tests/render.sh`, `tests/lint-workflows.sh`,
-  `tests/lint-dockerfiles.sh`, and `python3 scripts/check-large-files.py`
-  locally without building the toolchain image. For an opt-in maintainer
+  `tests/lint-dockerfiles.sh`, `python3 scripts/check-large-files.py`, and
+  `python3 scripts/generate-docs.py --check` locally without building the
+  toolchain image (or `just check` / `just docs` via the root `justfile`, and
+  `.devcontainer/` for a maintainer dev container). For an opt-in maintainer
   pre-commit hook on this checkout (distinct from downstream
   `template/.githooks`), run `git config core.hooksPath .githooks`.
 - Toolchain or image changes: `docker build -t rust-devcontainer:dev image`

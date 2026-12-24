@@ -37,6 +37,8 @@ jobs:
         run: python3 scripts/check-agents.py
       - name: Check tracked file sizes
         run: python3 scripts/check-large-files.py
+      - name: Check generated reference docs
+        run: python3 scripts/generate-docs.py --check
 
   copier-render:
     name: Copier render smoke

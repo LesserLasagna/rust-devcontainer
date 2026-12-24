@@ -1,0 +1,42 @@
+# Maintainer tasks for the rust-devcontainer repository itself (kit, image/,
+# and tools/). Distinct from template/justfile, which Copier renders into
+# consumer Rust projects.
+
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+# Show available maintainer recipes.
+default:
+    @just --list
+
+# Fast maintainer checks across kit scripts, workflows, Dockerfiles, and docs.
+check: docs-check check-kit
+    tests/lint-dockerfiles.sh
+
+# Kit unit checks: shellcheck, AGENTS.md, file sizes, workflows, Copier render.
+check-kit:
+    bash -c 'mapfile -d "" -t files < <(git ls-files -z); scripts=(); for f in "${files[@]}"; do [[ -f "$f" && ! -L "$f" ]] || continue; if [[ "$f" == *.sh ]]; then scripts+=("$f"); continue; fi; IFS= read -r first < "$f" || continue; case "$first" in "#!/usr/bin/env bash"|"#!/bin/bash"|"#!/usr/bin/env sh"|"#!/bin/sh") scripts+=("$f") ;; esac; done; shellcheck -x -- "${scripts[@]}"'
+    python3 scripts/check-agents.py
+    python3 scripts/check-large-files.py
+    tests/lint-workflows.sh
+    tests/render.sh
+
+# Image unit checks: lint repository Dockerfiles and run Go LSP adapter tests.
+check-image:
+    tests/lint-dockerfiles.sh
+    docker build --target lsp-adapter image
+
+# Tools unit checks: lint tools/copier/Dockerfile with repository Hadolint config.
+check-tools:
+    tests/lint-dockerfiles.sh
+
+# Regenerate docs/reference.md from authoritative repository files.
+docs:
+    python3 scripts/generate-docs.py
+
+# Fail if docs/reference.md is out of date.
+docs-check:
+    python3 scripts/generate-docs.py --check
+
+# Run the containerized kit self-test harness (core|lsp|firewall|distribution|lint|all).
+selftest stage="all":
+    tests/run.sh {{ stage }}
