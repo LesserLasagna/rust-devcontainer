@@ -18,6 +18,8 @@
 # git URL instead to share projects between machines.
 set -euo pipefail
 kit=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/lib/log.sh
+. "$kit/scripts/lib/log.sh"
 
 name=
 args=()
@@ -62,9 +64,10 @@ git -C "$kit" rev-parse --verify --quiet HEAD >/dev/null || {
 
 image=rust-devcontainer-copier:local
 if ! docker image inspect "$image" >/dev/null 2>&1; then
-  printf 'install-into: building %s...\n' "$image" >&2
+  rdc_log INFO install-into "building ${image}"
   docker build -q -t "$image" "$kit/tools/copier" >&2
 fi
+rdc_log INFO install-into "rendering kit into ${target} (project_name=${name})"
 
 # --skip: an existing file that differs stays as it is; copier prints it as
 # a conflict, then as skipped.
@@ -78,8 +81,10 @@ docker run --rm -u "$(id -u):$(id -g)" --network none \
 [ "$status" -eq 0 ] || exit "$status"
 mapfile -t conflicts < <(sed 's/\x1b\[[0-9;]*m//g' "$log" | awk '$1 == "conflict" { print $2 }')
 if [ "${#conflicts[@]}" -gt 0 ]; then
+  rdc_log WARN install-into "${#conflicts[@]} existing file(s) differ and were left as they are"
   printf 'install-into: %d existing file(s) differ and were left as they are; merge by hand:\n' \
     "${#conflicts[@]}" >&2
   printf '  %s\n' "${conflicts[@]}" >&2
   exit 3
 fi
+rdc_log INFO install-into "installed kit into ${target} with 0 conflicts"

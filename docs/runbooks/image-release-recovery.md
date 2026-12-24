@@ -45,6 +45,24 @@ mutable registry tag. If that digest is unavailable or its provenance
 cannot be confirmed, choose another reviewed pair or wait for a corrected
 release.
 
+## Roll back template pins on the kit repository
+
+If suspect pins were already committed on `main` and need to be reverted to a
+verified prior pair (`version`, `digest`), use [`scripts/rollback-pin`](../../scripts/rollback-pin).
+Dry-run first (default) to inspect the planned change and confirm the remote
+manifest exists, then apply and run the Copier render smoke test:
+
+```sh
+scripts/rollback-pin 0.2.0 sha256:<known-good-digest>
+scripts/rollback-pin 0.2.0 sha256:<known-good-digest> --apply
+tests/render.sh
+```
+
+Add `--offline` when validating in an air-gapped environment without registry
+access, or `--image ghcr.io/<owner>/rust-devcontainer` if the repository name
+changed. Commit the updated pins through a pull request rather than pushing
+directly to `main`.
+
 ## Smoke-test in a temporary project
 
 Use a fresh fixture when validating an older pair, when an affected project

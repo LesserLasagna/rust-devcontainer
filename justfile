@@ -34,6 +34,10 @@ check-image:
 profile-image out=".reports/lsp-pprof":
     scripts/profile-lsp-adapter.sh {{ out }}
 
+# Track render smoke timing against the CI performance budget.
+perf-render budget="180":
+    python3 scripts/track-build-perf.py --name copier-render --budget-seconds {{ budget }} -- tests/render.sh
+
 # Tools unit checks: lint tools/copier/Dockerfile with repository Hadolint config.
 check-tools:
     tests/lint-dockerfiles.sh
