@@ -1,0 +1,23 @@
+# Local Factory audit output.
+/.factory/readiness-report.json
+
+# Maintainer and sample crate outputs.
+/target/
+/.reports/
+/.local/
+/tests/sample-crate/target/
+/tests/sample-crate/.reports/
+/tests/sample-crate/.local/
+/scripts/__pycache__/
+
+# Local editor and OS files.
+/.idea/
+/.vscode/
+.DS_Store
+Thumbs.db
+
+# Local Compose environment files, not examples.
+/.env
+/.env.*
+!/.env.example
+!/.env.*.example

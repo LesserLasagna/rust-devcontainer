@@ -201,8 +201,28 @@ lint() {
   expect shellcheck 0 '' shellcheck "${run[@]}" shellcheck -x "${shells[@]}"
   expect hadolint 0 '' hadolint "${run[@]}" hadolint --config template/.hadolint.yaml \
     image/Dockerfile tools/copier/Dockerfile /p/.devcontainer/firewall/Dockerfile
-  expect actionlint 0 '' actionlint "${run[@]}" actionlint \
-    .github/workflows/publish.yml template/.github/workflows/gate.yml
+  local workflows=() workflow_missing=() dir file before
+  local had_nullglob=0 had_dotglob=0
+  if shopt -q nullglob; then had_nullglob=1; fi
+  if shopt -q dotglob; then had_dotglob=1; fi
+  shopt -s nullglob dotglob
+  for dir in .github/workflows template/.github/workflows; do
+    before=${#workflows[@]}
+    for file in "$kit/$dir/"*.{yml,yaml}; do
+      [[ -f "$file" && ! -L "$file" ]] || continue
+      workflows+=("${file#"$kit/"}")
+    done
+    if (( ${#workflows[@]} == before )); then
+      workflow_missing+=("$dir")
+    fi
+  done
+  if (( ! had_nullglob )); then shopt -u nullglob; fi
+  if (( ! had_dotglob )); then shopt -u dotglob; fi
+  if (( ${#workflow_missing[@]} > 0 )); then
+    fail actionlint "no .yml or .yaml workflows in ${workflow_missing[*]}"
+  else
+    expect actionlint 0 '' actionlint "${run[@]}" actionlint "${workflows[@]}"
+  fi
   expect json-valid 0 '' json "${run[@]}" jq empty /p/.mcp.json /p/.claude/settings.json \
     examples/claude-stop-hook/settings.json template/.editorconfig-checker.json
   # devcontainer.json is JSONC: strip whole-line // comments, then parse.
