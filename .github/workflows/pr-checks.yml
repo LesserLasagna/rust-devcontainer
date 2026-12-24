@@ -35,6 +35,8 @@ jobs:
           shellcheck -x -- "${scripts[@]}"
       - name: Validate AGENTS.md references
         run: python3 scripts/check-agents.py
+      - name: Check tracked file sizes
+        run: python3 scripts/check-large-files.py
 
   copier-render:
     name: Copier render smoke
@@ -58,3 +60,14 @@ jobs:
           persist-credentials: false
       - name: Lint GitHub workflows
         run: tests/lint-workflows.sh
+
+  dockerfile-lint:
+    name: Dockerfile lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint Dockerfiles
+        run: tests/lint-dockerfiles.sh

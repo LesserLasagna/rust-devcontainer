@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Opt-in maintainer pre-commit hook for this repository checkout.
+# Distinct from downstream template/.githooks/pre-commit (which runs inside
+# generated consumer projects).
+#
+# Opt in once per clone:  git config core.hooksPath .githooks
+# Skip once:              git commit --no-verify
+set -euo pipefail
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+
+python3 scripts/check-agents.py
+python3 scripts/check-large-files.py --staged
+
+staged=()
+while IFS= read -r -d '' file; do
+  staged+=("$file")
+done < <(git diff --cached --name-only -z --diff-filter=ACMR)
+
+if (( ${#staged[@]} == 0 )); then
+  exit 0
+fi
+
+scripts=()
+for file in "${staged[@]}"; do
+  stage_entry=""
+  IFS= read -r -d '' stage_entry < <(git ls-files -z --stage -- "$file") || true
+  mode=${stage_entry%% *}
+  if [[ "$mode" != 100644 && "$mode" != 100755 ]]; then
+    continue
+  fi
+  if [[ "$file" == *.sh ]]; then
+    scripts+=("$file")
+    continue
+  fi
+  first=""
+  IFS= read -r first < <(git cat-file -p ":0:$file") || true
+  case "$first" in
+    '#!/usr/bin/env bash'|'#!/bin/bash'|'#!/usr/bin/env sh'|'#!/bin/sh'|'#!/usr/bin/env bash '*|'#!/bin/bash '*|'#!/usr/bin/env sh '*|'#!/bin/sh '*)
+      scripts+=("$file")
+      ;;
+  esac
+done
+
+if (( ${#scripts[@]} == 0 )); then
+  exit 0
+fi
+
+if ! command -v shellcheck >/dev/null 2>&1; then
+  printf 'pre-commit: shellcheck not found on host; skipping staged shell script lint (%d file(s))\n' "${#scripts[@]}" >&2
+  exit 0
+fi
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/rdc-pre-commit.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+git checkout-index --all --prefix="$tmp/"
+(cd "$tmp" && shellcheck -x -- "${scripts[@]}")

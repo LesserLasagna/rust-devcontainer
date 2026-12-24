@@ -1,0 +1,15 @@
+# Enforce LF line endings for maintainer and template text files so shell
+# scripts, hooks, Dockerfiles, and structured config never acquire CRLF.
+*.sh text eol=lf
+scripts/* text eol=lf
+.githooks/* text eol=lf
+template/.githooks/* text eol=lf
+template/scripts/* text eol=lf
+Dockerfile text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.py text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.jinja text eol=lf

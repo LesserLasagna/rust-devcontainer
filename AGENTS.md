@@ -14,6 +14,11 @@ First builds need network access for base images and pinned dependencies.
 - Shell edits: `shellcheck -x image/install-tools.sh scripts/install-into scripts/release tests/run.sh`
   is a quick host check if ShellCheck is installed. Include any other changed
   shell files in the check.
+- Fast PR checks: run `tests/render.sh`, `tests/lint-workflows.sh`,
+  `tests/lint-dockerfiles.sh`, and `python3 scripts/check-large-files.py`
+  locally without building the toolchain image. For an opt-in maintainer
+  pre-commit hook on this checkout (distinct from downstream
+  `template/.githooks`), run `git config core.hooksPath .githooks`.
 - Toolchain or image changes: `docker build -t rust-devcontainer:dev image`
   builds locally without publishing. The build checks the LSP adapter patch
   and runs its Go regression tests.
