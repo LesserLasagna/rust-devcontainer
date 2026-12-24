@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Roll back template image pins to a verified prior kit version and digest.
+# Runs in dry-run mode by default; pass --apply to write files.
+#
+#   scripts/rollback-pin <kit-version> <sha256:digest> [--image REPO] [--offline] [--apply]
+#
+# Without --offline, verifies that REPO@DIGEST exists in the registry using
+# `docker manifest inspect` wrapped in bounded retry + circuit breaker.
+# With --apply, delegates pin updates to scripts/release --no-test, regenerates
+# docs/reference.md, and verifies that the updated pins match the target.
+set -euo pipefail
+
+kit=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/lib/log.sh
+. "$kit/scripts/lib/log.sh"
+# shellcheck source=scripts/lib/retry.sh
+. "$kit/scripts/lib/retry.sh"
+
+pins=$kit/template/.kit-image-digest
+compose=$kit/template/.devcontainer/compose.yaml.jinja
+
+usage() {
+  printf 'usage: scripts/rollback-pin <kit-version> <sha256:digest> [--image REPO] [--offline] [--apply]\n' >&2
+}
+
+version='' digest='' repo='' offline=0 apply=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --image)
+      repo=${2:?--image needs a repository}
+      shift 2
+      ;;
+    --offline)
+      offline=1
+      shift
+      ;;
+    --apply)
+      apply=1
+      shift
+      ;;
+    -h | --help)
+      sed -n '2,10p' "$0"
+      exit 0
+      ;;
+    -*)
+      rdc_log ERROR rollback-pin "unknown option $1"
+      usage
+      exit 2
+      ;;
+    *)
+      if [ -z "$version" ]; then
+        version=$1
+      elif [ -z "$digest" ]; then
+        digest=$1
+      else
+        rdc_log ERROR rollback-pin "unexpected argument $1"
+        usage
+        exit 2
+      fi
+      shift
+      ;;
+  esac
+done
+
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+  rdc_log ERROR rollback-pin "invalid SemVer kit version: ${version:-<empty>}"
+  usage
+  exit 2
+}
+[[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+  rdc_log ERROR rollback-pin "invalid sha256 digest: ${digest:-<empty>}"
+  usage
+  exit 2
+}
+
+[ -f "$pins" ] || { rdc_log ERROR rollback-pin "missing $pins"; exit 1; }
+[ -f "$compose" ] || { rdc_log ERROR rollback-pin "missing $compose"; exit 1; }
+
+cur_version=$(sed -n 's/^version=//p' "$pins")
+cur_repo=$(sed -n 's/^image=//p' "$pins")
+cur_digest=$(sed -n 's/^digest=//p' "$pins")
+[ -n "$repo" ] || repo=$cur_repo
+
+case "$repo" in
+  *OWNER* | '')
+    rdc_log ERROR rollback-pin "pass --image ghcr.io/<owner>/rust-devcontainer (template repository is unset)"
+    exit 2
+    ;;
+esac
+
+target_ref="${repo}@${digest}"
+current_ref="${cur_repo}@${cur_digest}"
+
+if [ "$offline" -eq 0 ]; then
+  rdc_log INFO rollback-pin "verifying remote manifest ${target_ref}"
+  rdc_retry_with_breaker rollback-pin docker manifest inspect "$target_ref" >/dev/null
+  rdc_log INFO rollback-pin "verified remote manifest ${target_ref}"
+else
+  rdc_log INFO rollback-pin "offline mode: skipping remote manifest verification for ${target_ref}"
+fi
+
+if [ "$apply" -eq 0 ]; then
+  rdc_log INFO rollback-pin "dry-run planned rollback from ${cur_version} (${current_ref}) to ${version} (${target_ref})"
+  cat <<EOF
+rollback-pin: DRY RUN (no files modified; re-run with --apply to write pins)
+  current: version=${cur_version} image=${cur_repo} digest=${cur_digest}
+  target:  version=${version} image=${repo} digest=${digest}
+  files:   template/.kit-image-digest, template/.devcontainer/compose.yaml.jinja, docs/reference.md
+EOF
+  exit 0
+fi
+
+rdc_log INFO rollback-pin "applying rollback from ${cur_version} to ${version} (${target_ref})"
+"$kit/scripts/release" "$version" "$digest" --image "$repo" --no-test
+python3 "$kit/scripts/generate-docs.py"
+
+new_version=$(sed -n 's/^version=//p' "$pins")
+new_repo=$(sed -n 's/^image=//p' "$pins")
+new_digest=$(sed -n 's/^digest=//p' "$pins")
+if [ "$new_version" != "$version" ] || [ "$new_repo" != "$repo" ] || [ "$new_digest" != "$digest" ]; then
+  rdc_log ERROR rollback-pin "post-apply pin mismatch in template/.kit-image-digest"
+  exit 1
+fi
+grep -qF "image: \${RDC_IMAGE:-${target_ref}}" "$compose" || {
+  rdc_log ERROR rollback-pin "post-apply pin mismatch in template/.devcontainer/compose.yaml.jinja"
+  exit 1
+}
+
+rdc_log INFO rollback-pin "verified rollback pins for kit ${version} (${target_ref})"
+printf 'rollback-pin: applied %s (kit %s); verify with tests/render.sh\n' "$target_ref" "$version"

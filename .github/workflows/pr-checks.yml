@@ -15,40 +15,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: ShellCheck tracked scripts
+      - name: Run tracked PR validation suite
         shell: bash
-        run: |
-          mapfile -d '' -t files < <(git ls-files -z)
-          scripts=()
-          for file in "${files[@]}"; do
-            [[ -f "$file" && ! -L "$file" ]] || continue
-            if [[ "$file" == *.sh ]]; then
-              scripts+=("$file")
-              continue
-            fi
-            IFS= read -r first < "$file" || continue
-            case "$first" in
-              '#!/usr/bin/env bash'|'#!/bin/bash'|'#!/usr/bin/env sh'|'#!/bin/sh')
-                scripts+=("$file") ;;
-            esac
-          done
-          shellcheck -x -- "${scripts[@]}"
-      - name: Validate AGENTS.md references
-        run: python3 scripts/check-agents.py
-      - name: Check tracked file sizes
-        run: python3 scripts/check-large-files.py
-      - name: Check generated reference docs
-        run: python3 scripts/generate-docs.py --check
-      - name: Check debt markers
-        run: python3 scripts/check-debt-markers.py
-      - name: Check duplicate code blocks
-        run: python3 scripts/check-duplicates.py
-      - name: Check test naming conventions
-        run: python3 scripts/check-test-conventions.py
-      - name: Check image dependencies
-        run: python3 scripts/check-image-deps.py
-      - name: Check image code quality
-        run: python3 scripts/check-image-quality.py
+        run: python3 scripts/track-build-perf.py --name pr-checks --budget-seconds 120 -- scripts/run-pr-checks.sh
 
   copier-render:
     name: Copier render smoke
@@ -60,7 +29,7 @@ jobs:
           persist-credentials: false
       - name: Render and check a disposable project
         shell: bash
-        run: tests/render.sh
+        run: python3 scripts/track-build-perf.py --name copier-render --budget-seconds 180 -- tests/render.sh
 
   workflow-lint:
     name: GitHub workflow lint
@@ -93,4 +62,4 @@ jobs:
         with:
           persist-credentials: false
       - name: Run patched Go LSP adapter unit tests
-        run: RDC_REPORT_DIR=.reports tests/test-lsp-adapter.sh
+        run: RDC_REPORT_DIR=.reports python3 scripts/track-build-perf.py --name image-unit-tests --budget-seconds 300 -- tests/test-lsp-adapter.sh

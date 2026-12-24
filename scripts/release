@@ -19,6 +19,10 @@
 # with --image ghcr.io/<owner>/rust-devcontainer.
 set -euo pipefail
 kit=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/lib/log.sh
+. "$kit/scripts/lib/log.sh"
+# shellcheck source=scripts/lib/retry.sh
+. "$kit/scripts/lib/retry.sh"
 pins=$kit/template/.kit-image-digest
 compose=$kit/template/.devcontainer/compose.yaml.jinja
 
@@ -63,7 +67,8 @@ case "$repo" in
     ;;
 esac
 if [ -z "$digest" ]; then
-  digest=$(docker buildx imagetools inspect "$repo:$version" --format '{{json .Manifest.Digest}}' | tr -d '"')
+  rdc_log INFO release "resolving manifest digest for ${repo}:${version}"
+  digest=$(rdc_retry_with_breaker release docker buildx imagetools inspect "$repo:$version" --format '{{json .Manifest.Digest}}' | tr -d '"')
 fi
 [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
   printf 'release: %s is not a sha256 digest\n' "$digest" >&2
@@ -79,9 +84,11 @@ grep -qF "image: \${RDC_IMAGE:-$ref}" "$compose" || {
   printf 'release: could not write the image line in %s\n' "$compose" >&2
   exit 1
 }
+rdc_log INFO release "pinned ${ref} (kit ${version})"
 printf 'release: pinned %s (kit %s)\n' "$ref" "$version"
 
 if [ "$test" = 1 ]; then
+  rdc_log INFO release "running self-test (core) against ${ref}"
   printf 'release: self-test (core) against %s...\n' "$ref"
   RDC_IMAGE=$ref "$kit/tests/run.sh" core
 fi

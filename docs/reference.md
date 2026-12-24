@@ -69,7 +69,7 @@ Copied once on initial `copier copy` and never overwritten by `copier update`:
 
 | Job ID | Check Name | Timeout | Steps |
 | --- | --- | --- | --- |
-| `pr-checks` | ShellCheck and maintainer guide | 5 min | ShellCheck tracked scripts, Validate AGENTS.md references, Check tracked file sizes, Check generated reference docs, Check debt markers, Check duplicate code blocks, Check test naming conventions, Check image dependencies, Check image code quality |
+| `pr-checks` | ShellCheck and maintainer guide | 5 min | Run tracked PR validation suite |
 | `copier-render` | Copier render smoke | 5 min | Render and check a disposable project |
 | `workflow-lint` | GitHub workflow lint | 5 min | Lint GitHub workflows |
 | `dockerfile-lint` | Dockerfile lint | 5 min | Lint Dockerfiles |
