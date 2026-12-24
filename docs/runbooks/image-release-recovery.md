@@ -1,0 +1,100 @@
+# Recover from a bad image release
+
+Pause rollout and leave all existing tags and digests in place. The
+[`publish` workflow](../../.github/workflows/publish.yml) builds an OCI image
+for `image-vX.Y.Z`. The separate `vX.Y.Z` Copier tag pins that image by digest.
+A failed workflow is not proof that nothing was published: the image push
+comes before the digest check and job summary.
+
+## Determine what shipped
+
+Check the publish run, the registry manifest, and whether a Copier tag points
+to the suspect digest. An auth or network error is not evidence that the
+manifest is missing.
+
+| Situation | Maintainer action | Consumer action |
+| --- | --- | --- |
+| Build failed and no image was published | Leave kit pins alone. Diagnose and verify the fix before the next release. Use a fresh version for the replacement. | Stay on the current trusted kit. |
+| A bad image exists but no kit tag pins it | Stop the release before distributing a kit tag. Leave the known-good pair in place. If pin changes are already on `main`, correct them through review. Use a fresh version for the replacement. | Existing pinned projects need no change. Remove any manual use of the suspect image and return to the trusted pair. |
+| A bad kit tag was distributed | Tell affected projects the bad kit tag and image digest and which known-good pair to use. Correct the source for a fresh image version and matching kit tag. | Stop using containers from the affected revision. Restore the previous complete kit update or use a fresh project rendered from the trusted tag. |
+
+Use the normal [maintainer release workflow](../../README.md#releasing-the-kit-maintainer)
+for a reviewed replacement. [`scripts/release`](../../scripts/release) writes both template pins
+and runs the core self-test against the exact replacement digest before the
+kit tag is distributed. Do not move a tag or substitute an old digest under
+a new kit version: the image carries the version that built it.
+
+## Find the last known-good pair
+
+Start with a previously working consumer revision or a verified prior
+`vX.Y.Z` kit tag. Set `kit_tag` to that tag in a trusted kit checkout and
+inspect both pins without switching the working tree:
+
+```sh
+git rev-parse "${kit_tag}^{commit}"
+git show "${kit_tag}:template/.kit-image-digest"
+git show "${kit_tag}:template/.devcontainer/compose.yaml.jinja"
+```
+
+The version must match the kit tag without `v`, and the default Compose
+image must match the `image` and `digest` fields. Confirm the digest against
+the earlier successful image publish run and the registry. Set `image_ref`
+to the complete `ghcr.io/…/rust-devcontainer@sha256:…` reference and run
+`docker buildx imagetools inspect "$image_ref"`. Use the digest, not the
+mutable registry tag. If that digest is unavailable or its provenance
+cannot be confirmed, choose another reviewed pair or wait for a corrected
+release.
+
+## Smoke-test in a temporary project
+
+Use a fresh fixture when validating an older pair, when an affected project
+has local customizations, or before recommending recovery to other users.
+On the host, from the kit root with the verified `kit_tag` set, render the matching
+sample in a separate checkout:
+
+```sh
+(
+  set -eu
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/rdc-recovery.XXXXXX")
+  git clone --no-local --branch "$kit_tag" . "$scratch/kit"
+  cp -R "$scratch/kit/tests/sample-crate" "$scratch/sample"
+  printf '\n' >> "$scratch/sample/Cargo.toml"
+  cat "$scratch/kit/template/Cargo.lints.toml" >> "$scratch/sample/Cargo.toml"
+  "$scratch/kit/scripts/install-into" --vcs-ref "$kit_tag" \
+    --name "$(basename "$scratch")" "$scratch/sample"
+  cd "$scratch/sample"
+  unset RDC_IMAGE
+  KIT_DRIFT=strict scripts/in-container --no-fetch env PREFLIGHT_NO_FETCH=1 just preflight
+)
+```
+
+This sample has no external crate dependencies. Expect `preflight: ready`
+and no `DRIFT`: the rendered Compose digest, `.kit-image-digest`,
+`.copier-answers.yml`, and running image version must agree. If the problem
+was feature-specific, also exercise the affected behavior in the fixture
+before recommending the pair. When done, remove only this fixture and its
+own Compose volumes.
+
+## Restore a consumer project
+
+Use a clean recovery branch and keep unrelated project changes. Revert the
+kit-only update if it was isolated; if it was mixed with other changes,
+review and restore the affected kit files from the last working project
+revision without reverting unrelated edits. Restore the Copier answers and
+both pins together, not one field by hand. If a clean restoration is not
+possible, use the temporary project until the replacement is available.
+
+Remove `RDC_IMAGE` overrides, including any in local Compose environment
+files. Recreate or reopen the project's containers, then run from the
+restored project:
+
+```sh
+KIT_DRIFT=strict scripts/in-container just preflight &&
+  scripts/in-container just gate
+```
+
+Recovery is confirmed when strict preflight is ready, the gate reports
+`PASSED, every step ran`, and the original symptom is gone. A gate marked
+`INCOMPLETE` is not green. To move forward to a corrected release, follow
+the [normal Copier update procedure](../../README.md#quick-start-a-project)
+on a clean tree and confirm the new pins again.

@@ -67,6 +67,9 @@ There are two tags, so nothing points at itself:
 Until the first release, the template holds a placeholder,
 `ghcr.io/OWNER/rust-devcontainer@sha256:000…`. kit-drift reports it as drift.
 
+If a publish fails or a released image is bad, see the
+[image release recovery runbook](docs/runbooks/image-release-recovery.md).
+
 ## What each file does
 
 | Path | Purpose |
