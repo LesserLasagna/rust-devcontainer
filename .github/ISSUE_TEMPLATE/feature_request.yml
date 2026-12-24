@@ -1,5 +1,6 @@
 name: Feature proposal
 description: Suggest an improvement to the Copier kit or the Rust toolchain image.
+labels: ["enhancement"]
 body:
   - type: textarea
     id: use-case

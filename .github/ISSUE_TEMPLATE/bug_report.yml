@@ -1,5 +1,6 @@
 name: Bug report
 description: Report a problem with the Copier kit or the Rust toolchain image.
+labels: ["bug"]
 body:
   - type: markdown
     attributes:

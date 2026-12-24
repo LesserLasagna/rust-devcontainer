@@ -1,0 +1,14 @@
+# Base image bumps in image/Dockerfile are intentionally coordinated manually
+# with template/rust-toolchain.toml and image/tools.lock (including the 7-day
+# release-age rule), so Dependabot only tracks GitHub Actions workflows.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci(deps)"
+    labels:
+      - "area:ci"
