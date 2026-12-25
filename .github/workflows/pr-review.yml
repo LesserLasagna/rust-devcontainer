@@ -2,6 +2,7 @@ name: Automated PR review
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
@@ -20,6 +21,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Generate PR review summary
+        if: github.event.action != 'edited'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -29,6 +31,7 @@ jobs:
             --head "${HEAD_SHA}" \
             --output "${RUNNER_TEMP}/pr-review.md"
       - name: Post automated PR review
+        if: github.event.action != 'edited'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -38,10 +41,13 @@ jobs:
             -f event=COMMENT \
             -F "body=@${RUNNER_TEMP}/pr-review.md" >/dev/null
       - name: Apply canonical PR labels
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_ACTION: ${{ github.event.action }}
+          TITLE_CHANGED: ${{ github.event.changes.title != null }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -51,6 +57,23 @@ jobs:
             --base "${BASE_SHA}" \
             --head "${HEAD_SHA}" \
             --json)
+          if [ "${PR_ACTION}" = "edited" ] && [ "${TITLE_CHANGED}" = "true" ]; then
+            current_json=$(gh api "repos/${REPO}/issues/${PR_NUMBER}/labels" --jq '[.[].name]')
+            while IFS= read -r encoded; do
+              [ -n "${encoded}" ] || continue
+              gh api -X DELETE "repos/${REPO}/issues/${PR_NUMBER}/labels/${encoded}" >/dev/null || true
+            done < <(CURRENT_JSON="${current_json}" INFERRED_JSON="${labels_json}" python3 -c '
+          import json, os, urllib.parse
+          current = json.loads(os.environ["CURRENT_JSON"])
+          inferred = set(json.loads(os.environ["INFERRED_JSON"]))
+          has_type = any(label.startswith("type: ") for label in inferred)
+          for label in current:
+              if label in inferred:
+                  continue
+              if (label.startswith("type: ") and has_type) or label == "breaking":
+                  print(urllib.parse.quote(label, safe=""))
+          ')
+          fi
           if [ "${labels_json}" != "[]" ]; then
             printf '{"labels":%s}\n' "${labels_json}" \
               | gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/labels" --input - >/dev/null
