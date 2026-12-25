@@ -1,0 +1,55 @@
+# rust-devcontainer Open Factory Spec
+
+This directory defines the [Open Factory Spec](https://github.com/warpdotdev/open-factory-spec)
+(`schemaVersion: "0.1"`) manifest for `LesserLasagna/rust-devcontainer`, which
+builds the digest-pinned Rust toolchain OCI image (`image/`) and ships the
+Copier devcontainer kit (`template/`, `copier.yml`).
+
+## Layout
+
+- [factory.yaml](factory.yaml) — Root manifest, repository scope, runner
+  defaults, 5-stage blueprint (`triage -> spec -> implement -> score -> handoff`),
+  and label-driven board mapping aligned with [`.github/labels.tsv`](../.github/labels.tsv).
+- [runners/maintainer-docker.yaml](runners/maintainer-docker.yaml) — Maintainer
+  runner environment matching [`.devcontainer/Dockerfile`](../.devcontainer/Dockerfile)
+  with Docker Engine and Compose plugin access (no host Rust or Copier install required).
+- `workers/` — Role contracts (`foreman`, `architect`, `implementer`, `reviewer`)
+  scoped to `image/`, `template/`, `copier.yml`, `scripts/`, `tests/`, and `.github/`.
+- `stages/` — Stage prompt contracts (`triage`, `spec`, `implement`, `score`, `handoff`)
+  mapped to `stage:*` labels.
+- `scorers/` — Evaluation rubrics (`code-quality`, `spec-conformance`) with a
+  `0.8` passing bar.
+- `automations/` — Declarative GitHub issue triggers (`issue-triage`,
+  `feature-pipeline`) aligned with `scripts/audit-labels`.
+
+## Verification and Guardrails
+
+Validate the manifest and all cross-file/label references offline with:
+
+```sh
+python3 scripts/check-factory-spec.py
+```
+
+`scripts/run-pr-checks.sh` (and `just check-kit`) runs this check on every pull
+request alongside ShellCheck, workflow lint, Dockerfile lint, label taxonomy
+tests, and Copier variant rendering (`tests/render.sh`). Changes to `image/`,
+`template/`, or sandbox services additionally run `tests/test-lsp-adapter.sh`
+and the relevant `./tests/run.sh <stage|all>` self-test stage(s).
+
+Standing repository guardrails apply to every worker and automation:
+
+- Do not edit `.github/workflows/publish.yml`, create release tags, or trigger
+  image publication during routine feature or maintenance runs.
+- Bump `image/Dockerfile` and `template/rust-toolchain.toml` together, keep
+  base images digest-pinned, and enforce `image/tools.lock` checksums and the
+  seven-day release-age rule.
+- Preserve the offline, read-only `gate` and `rust-lsp` services and their
+  isolated Cargo caches.
+
+## Consumer Copier Template Scope (`with_factory`)
+
+Downstream consumer scaffolding (such as an optional `with_factory` prompt in
+`copier.yml` to generate starter `factory/` files inside consumer Rust projects)
+is intentionally deferred. Keeping `factory/` repository-scoped avoids expanding
+`copier.yml` prompts and ensures consumer projects rendered by `copier copy`
+stay minimal and decoupled from this repository's maintainer workflow.
