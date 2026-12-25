@@ -11,4 +11,5 @@ updates:
     commit-message:
       prefix: "ci(deps)"
     labels:
-      - "area:ci"
+      - "type: chore"
+      - "area: ci"

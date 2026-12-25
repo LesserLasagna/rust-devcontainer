@@ -1,0 +1,33 @@
+# The repository's issue labels: name, color, description (tab-separated).
+# scripts/sync-labels applies this file; edit here, never in the web UI.
+P0	b60205	Priority: drop everything (broken main, security, release incident)
+P1	d93f0b	Priority: next up
+P2	fbca04	Priority: planned
+P3	c2e0c6	Priority: nice to have
+needs-triage	e4e669	Not yet prioritized
+type: bug	d73a4a	Type: something is broken
+type: feature	a2eeef	Type: new capability
+type: chore	ededed	Type: maintenance, dependencies, tooling
+type: docs	0075ca	Type: documentation only
+type: security	e11d21	Type: security hardening or vulnerability fix
+area: image	1d76db	Area: toolchain image, Dockerfile, and pinned tools
+area: template	1d76db	Area: Copier template, devcontainer, and project hooks
+area: firewall	1d76db	Area: opt-in egress firewall container and allowlist
+area: lsp	1d76db	Area: rust-analyzer MCP adapter and code intelligence
+area: ci	1d76db	Area: CI workflows, checks, and automation
+area: docs	1d76db	Area: documentation, guides, and runbooks
+area: factory	1d76db	Area: Open Factory Spec manifest and pipeline automation
+feature-pipeline	fc6183	Trigger Open Factory Spec feature pipeline
+stage:triage	a7a1db	Factory stage: triage
+stage:spec	fee484	Factory stage: spec
+stage:implement	7cabcc	Factory stage: implement
+stage:score	9184d9	Factory stage: score
+stage:handoff	ffa44e	Factory stage: handoff
+stage:done	e1e49e	Factory stage: done
+stage:blocked	ff7a73	Factory stage: blocked
+breaking	b60205	Breaking change for consumer projects
+good first issue	7057ff	Good for newcomers
+help wanted	008672	Extra attention is needed
+duplicate	cfd3d7	This issue or pull request already exists
+invalid	e4e669	This does not seem right
+wontfix	ffffff	This will not be worked on

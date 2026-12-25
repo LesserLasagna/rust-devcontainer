@@ -14,8 +14,9 @@ First builds need network access for base images and pinned dependencies.
 - Shell edits: `shellcheck -x image/install-tools.sh scripts/install-into scripts/release tests/run.sh`
   is a quick host check if ShellCheck is installed. Include any other changed
   shell files in the check.
-- Fast PR checks: run `tests/render.sh`, `tests/lint-workflows.sh`,
-  `tests/lint-dockerfiles.sh`, `python3 scripts/check-large-files.py`, and
+- Fast PR checks: run `tests/render.sh`, `tests/test-labels.sh`,
+  `tests/lint-workflows.sh`, `tests/lint-dockerfiles.sh`,
+  `python3 scripts/check-large-files.py`, and
   `python3 scripts/generate-docs.py --check` locally without building the
   toolchain image (or `just check` / `just docs` via the root `justfile`, and
   `.devcontainer/` for a maintainer dev container). For an opt-in maintainer

@@ -8,19 +8,27 @@ changelog:
     - title: Breaking Changes
       labels:
         - breaking
+    - title: Security
+      labels:
+        - "type: security"
     - title: Features
       labels:
+        - "type: feature"
         - enhancement
     - title: Bug Fixes
       labels:
+        - "type: bug"
         - bug
     - title: Documentation
       labels:
+        - "type: docs"
+        - "area: docs"
         - documentation
-        - area:docs
     - title: CI & Maintenance
       labels:
-        - area:ci
+        - "type: chore"
+        - "area: ci"
+        - "area: factory"
     - title: Other Changes
       labels:
         - "*"

@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Validate .github/labels.tsv and audit GitHub issue labels against taxonomy rules."""
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+from _labels import (
+    AREA_PREFIX,
+    PRIORITY_LABELS,
+    STAGE_PREFIX,
+    TRIAGE_LABEL,
+    TYPE_PREFIX,
+    add_common_args,
+    load_catalog,
+    run_gh_json,
+)
+
+
+def extract_label_names(raw_labels):
+    names = []
+    for item in raw_labels:
+        if isinstance(item, str):
+            names.append(item)
+        elif isinstance(item, dict) and "name" in item:
+            names.append(str(item["name"]))
+        else:
+            raise ValueError(f"unsupported label entry in JSON: {item!r}")
+    return names
+
+
+def audit_issue_labels(label_names, catalog_names):
+    """Return a list of taxonomy violation messages for a single issue."""
+    violations = []
+    unique_labels = list(dict.fromkeys(label_names))
+
+    unknown = [name for name in unique_labels if name not in catalog_names]
+    if unknown:
+        violations.append(f"unknown label(s) not in catalog: {', '.join(sorted(unknown))}")
+
+    known = [name for name in unique_labels if name in catalog_names]
+    type_labels = [name for name in known if name.startswith(TYPE_PREFIX)]
+    area_labels = [name for name in known if name.startswith(AREA_PREFIX)]
+    priority_labels = [name for name in known if name in PRIORITY_LABELS]
+    has_triage = TRIAGE_LABEL in known
+    stage_labels = [name for name in known if name.startswith(STAGE_PREFIX)]
+
+    if len(type_labels) == 0:
+        violations.append(f"missing required '{TYPE_PREFIX}*' label")
+    elif len(type_labels) > 1:
+        violations.append(f"duplicate '{TYPE_PREFIX}*' labels: {', '.join(sorted(type_labels))}")
+
+    if len(area_labels) == 0:
+        violations.append(f"missing required '{AREA_PREFIX}*' label")
+
+    if len(priority_labels) == 0 and not has_triage:
+        violations.append(f"missing priority (P0-P3) or '{TRIAGE_LABEL}' label")
+    elif len(priority_labels) > 1:
+        violations.append(
+            f"conflicting priority labels: {', '.join(sorted(priority_labels))}"
+        )
+    elif len(priority_labels) == 1 and has_triage:
+        violations.append(
+            f"conflicting priority and triage labels: {priority_labels[0]}, {TRIAGE_LABEL}"
+        )
+
+    if len(stage_labels) > 1:
+        violations.append(
+            f"conflicting '{STAGE_PREFIX}*' labels: {', '.join(sorted(stage_labels))}"
+        )
+
+    return violations
+
+
+def load_offline_issues(raw_arg):
+    if raw_arg.startswith("@"):
+        payload = json.loads(Path(raw_arg[1:]).read_text(encoding="utf-8"))
+    else:
+        payload = json.loads(raw_arg)
+
+    if isinstance(payload, list):
+        if all(isinstance(item, str) for item in payload):
+            return [{"number": "offline", "labels": payload}]
+        if all(isinstance(item, dict) and "labels" in item for item in payload):
+            return [
+                {
+                    "number": item.get("number", f"item-{idx}"),
+                    "labels": extract_label_names(item["labels"]),
+                }
+                for idx, item in enumerate(payload, 1)
+            ]
+        raise ValueError("--labels-json list must contain label strings or issue objects")
+
+    if isinstance(payload, dict) and "labels" in payload:
+        return [
+            {
+                "number": payload.get("number", "offline"),
+                "labels": extract_label_names(payload["labels"]),
+            }
+        ]
+
+    raise ValueError("--labels-json must be a JSON label list, issue object, or issue list")
+
+
+def normalize_issue_number(raw):
+    cleaned = str(raw).strip().lstrip("#")
+    if not cleaned.isdigit() or int(cleaned) <= 0:
+        raise ValueError(f"invalid issue number: {raw!r}")
+    return cleaned
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        description="Validate .github/labels.tsv and audit GitHub issue labels.",
+    )
+    parser.add_argument(
+        "issue_pos",
+        nargs="?",
+        default="",
+        metavar="ISSUE",
+        help="Optional issue number (alternative to --issue).",
+    )
+    parser.add_argument(
+        "--issue",
+        default="",
+        help="Audit a single GitHub issue by number.",
+    )
+    parser.add_argument(
+        "--all-open",
+        action="store_true",
+        help="Audit all open GitHub issues.",
+    )
+    parser.add_argument(
+        "--all",
+        dest="all_issues",
+        action="store_true",
+        help="Audit all GitHub issues matching --state (default: open).",
+    )
+    parser.add_argument(
+        "--state",
+        choices=("open", "closed", "all"),
+        default="open",
+        help="Issue state to audit when using --all (default: open).",
+    )
+    parser.add_argument(
+        "--labels-json",
+        default="",
+        help="Offline JSON input (label array, issue object, issue array, or @path).",
+    )
+    parser.add_argument(
+        "--check-catalog",
+        action="store_true",
+        help="Validate .github/labels.tsv structure only without auditing issues.",
+    )
+    add_common_args(parser)
+    args = parser.parse_args(argv)
+
+    if args.issue and args.issue_pos:
+        parser.error("specify issue number either positionally or with --issue, not both")
+    issue_arg = args.issue or args.issue_pos
+
+    selected = sum(
+        bool(flag)
+        for flag in (
+            issue_arg,
+            args.all_open or args.all_issues,
+            args.labels_json,
+            args.check_catalog,
+        )
+    )
+    if selected != 1:
+        parser.error(
+            "choose exactly one mode: --issue N, --all-open/--all, --labels-json, or --check-catalog"
+        )
+    args.issue_target = issue_arg
+    args.target_repo = args.repo or None
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    specs = load_catalog(args.labels_file)
+    catalog_names = {spec.name for spec in specs}
+
+    if args.check_catalog:
+        print(f"audit-labels: catalog OK ({len(specs)} canonical labels)")
+        return 0
+
+    if args.labels_json:
+        issues = load_offline_issues(args.labels_json)
+    elif args.issue_target:
+        number = normalize_issue_number(args.issue_target)
+        data = run_gh_json(
+            ["issue", "view", number, "--json", "number,labels"],
+            repo=args.target_repo,
+        )
+        issues = [
+            {
+                "number": data.get("number", number),
+                "labels": extract_label_names(data.get("labels", [])),
+            }
+        ]
+    else:
+        state = "open" if args.all_open else args.state
+        data = run_gh_json(
+            ["issue", "list", "--state", state, "--limit", "200", "--json", "number,labels"],
+            repo=args.target_repo,
+        )
+        issues = [
+            {
+                "number": item.get("number", "?"),
+                "labels": extract_label_names(item.get("labels", [])),
+            }
+            for item in data
+        ]
+
+    failing = 0
+    for issue in issues:
+        violations = audit_issue_labels(issue["labels"], catalog_names)
+        if violations:
+            failing += 1
+            for msg in violations:
+                print(f"issue #{issue['number']}: {msg}", file=sys.stderr)
+
+    if failing:
+        print(
+            f"audit-labels failed: {failing} of {len(issues)} issue(s) have label violations",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"audit-labels OK: {len(issues)} issue(s) conform to {args.labels_file.name}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as error:
+        print(f"audit-labels: {error}", file=sys.stderr)
+        sys.exit(1)
