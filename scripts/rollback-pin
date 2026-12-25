@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Roll back template image pins to a verified prior kit version and digest.
+# Roll back template image pins to a verified prior OCI image version and digest.
 # Runs in dry-run mode by default; pass --apply to write files.
 #
-#   scripts/rollback-pin <kit-version> <sha256:digest> [--image REPO] [--offline] [--apply]
+#   scripts/rollback-pin <image-version> <sha256:digest> [--kit-version KVER] [--image REPO] [--offline] [--apply]
 #
+# Pass --kit-version KVER when restoring or cutting a template-only kit release
+# tag that retains an earlier OCI image version (defaults to <image-version>).
 # Without --offline, verifies that REPO@DIGEST exists in the registry using
 # `docker manifest inspect` wrapped in bounded retry + circuit breaker.
 # With --apply, delegates pin updates to scripts/release --no-test, regenerates
@@ -20,12 +22,16 @@ pins=$kit/template/.kit-image-digest
 compose=$kit/template/.devcontainer/compose.yaml.jinja
 
 usage() {
-  printf 'usage: scripts/rollback-pin <kit-version> <sha256:digest> [--image REPO] [--offline] [--apply]\n' >&2
+  printf 'usage: scripts/rollback-pin <image-version> <sha256:digest> [--kit-version KVER] [--image REPO] [--offline] [--apply]\n' >&2
 }
 
-version='' digest='' repo='' offline=0 apply=0
+version='' kit_version='' digest='' repo='' offline=0 apply=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --kit-version)
+      kit_version=${2:?--kit-version needs a SemVer version}
+      shift 2
+      ;;
     --image)
       repo=${2:?--image needs a repository}
       shift 2
@@ -39,7 +45,7 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     -h | --help)
-      sed -n '2,10p' "$0"
+      sed -n '2,12p' "$0"
       exit 0
       ;;
     -*)
@@ -63,7 +69,13 @@ while [ "$#" -gt 0 ]; do
 done
 
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-  rdc_log ERROR rollback-pin "invalid SemVer kit version: ${version:-<empty>}"
+  rdc_log ERROR rollback-pin "invalid SemVer image version: ${version:-<empty>}"
+  usage
+  exit 2
+}
+[ -n "$kit_version" ] || kit_version=$version
+[[ "$kit_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+  rdc_log ERROR rollback-pin "invalid SemVer --kit-version: ${kit_version}"
   usage
   exit 2
 }
@@ -77,6 +89,8 @@ done
 [ -f "$compose" ] || { rdc_log ERROR rollback-pin "missing $compose"; exit 1; }
 
 cur_version=$(sed -n 's/^version=//p' "$pins")
+cur_kit_version=$(sed -n 's/^kit_version=//p' "$pins")
+[ -n "$cur_kit_version" ] || cur_kit_version=$cur_version
 cur_repo=$(sed -n 's/^image=//p' "$pins")
 cur_digest=$(sed -n 's/^digest=//p' "$pins")
 [ -n "$repo" ] || repo=$cur_repo
@@ -100,24 +114,26 @@ else
 fi
 
 if [ "$apply" -eq 0 ]; then
-  rdc_log INFO rollback-pin "dry-run planned rollback from ${cur_version} (${current_ref}) to ${version} (${target_ref})"
+  rdc_log INFO rollback-pin "dry-run planned rollback from image ${cur_version} / kit ${cur_kit_version} (${current_ref}) to image ${version} / kit ${kit_version} (${target_ref})"
   cat <<EOF
 rollback-pin: DRY RUN (no files modified; re-run with --apply to write pins)
-  current: version=${cur_version} image=${cur_repo} digest=${cur_digest}
-  target:  version=${version} image=${repo} digest=${digest}
+  current: version=${cur_version} kit_version=${cur_kit_version} image=${cur_repo} digest=${cur_digest}
+  target:  version=${version} kit_version=${kit_version} image=${repo} digest=${digest}
   files:   template/.kit-image-digest, template/.devcontainer/compose.yaml.jinja, docs/reference.md
 EOF
   exit 0
 fi
 
-rdc_log INFO rollback-pin "applying rollback from ${cur_version} to ${version} (${target_ref})"
-"$kit/scripts/release" "$version" "$digest" --image "$repo" --no-test
+rdc_log INFO rollback-pin "applying rollback from image ${cur_version} / kit ${cur_kit_version} to image ${version} / kit ${kit_version} (${target_ref})"
+"$kit/scripts/release" "$version" "$digest" --kit-version "$kit_version" --image "$repo" --no-test
 python3 "$kit/scripts/generate-docs.py"
 
 new_version=$(sed -n 's/^version=//p' "$pins")
+new_kit_version=$(sed -n 's/^kit_version=//p' "$pins")
 new_repo=$(sed -n 's/^image=//p' "$pins")
 new_digest=$(sed -n 's/^digest=//p' "$pins")
-if [ "$new_version" != "$version" ] || [ "$new_repo" != "$repo" ] || [ "$new_digest" != "$digest" ]; then
+if [ "$new_version" != "$version" ] || [ "$new_kit_version" != "$kit_version" ] \
+  || [ "$new_repo" != "$repo" ] || [ "$new_digest" != "$digest" ]; then
   rdc_log ERROR rollback-pin "post-apply pin mismatch in template/.kit-image-digest"
   exit 1
 fi
@@ -126,5 +142,6 @@ grep -qF "image: \${RDC_IMAGE:-${target_ref}}" "$compose" || {
   exit 1
 }
 
-rdc_log INFO rollback-pin "verified rollback pins for kit ${version} (${target_ref})"
-printf 'rollback-pin: applied %s (kit %s); verify with tests/render.sh\n' "$target_ref" "$version"
+rdc_log INFO rollback-pin "verified rollback pins for image ${version} / kit ${kit_version} (${target_ref})"
+printf 'rollback-pin: applied %s (image %s, kit %s); verify with tests/render.sh and tag v%s after merge\n' \
+  "$target_ref" "$version" "$kit_version" "$kit_version"
