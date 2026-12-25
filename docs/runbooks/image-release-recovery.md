@@ -52,8 +52,11 @@ git show "${kit_tag}:template/.kit-image-digest"
 git show "${kit_tag}:template/.devcontainer/compose.yaml.jinja"
 ```
 
-The version must match the kit tag without `v`, and the default Compose
-image must match the `image` and `digest` fields. Confirm the digest against
+In `template/.kit-image-digest`, `version=` records the OCI image build version
+(matching `/etc/rust-devcontainer/version` inside the container) while
+`kit_version=` records the Copier kit release tag without `v` (defaulting to
+`version=` when they are equal). The default Compose image must match the
+`image` and `digest` fields. Confirm the digest against
 the earlier successful image publish run and the registry. Set `image_ref`
 to the complete `ghcr.io/…/rust-devcontainer@sha256:…` reference and run
 `docker buildx imagetools inspect "$image_ref"`. Use the digest, not the
@@ -71,13 +74,18 @@ manifest exists, then apply and run the Copier render smoke test:
 ```sh
 scripts/rollback-pin 0.2.0 sha256:<known-good-digest>
 scripts/rollback-pin 0.2.0 sha256:<known-good-digest> --apply
+# Preserve a distinct kit_version for a template-only release or replacement tag:
+scripts/rollback-pin 0.2.0 sha256:<known-good-digest> --kit-version 0.2.2 --apply
 tests/render.sh
 ```
 
-Add `--offline` when validating in an air-gapped environment without registry
-access, or `--image ghcr.io/<owner>/rust-devcontainer` if the repository name
-changed. Commit the updated pins through a pull request rather than pushing
-directly to `main`.
+Pass `--kit-version <kit-version>` when rolling back a template-only release or
+cutting a new kit tag (`v<kit_version>`) over an earlier verified image
+`version` (it defaults to the image `version` when omitted). Add `--offline`
+when validating in an air-gapped environment without registry access, or
+`--image ghcr.io/<owner>/rust-devcontainer` if the repository name changed.
+Commit the updated pins through a pull request rather than pushing directly to
+`main`.
 
 ## Smoke-test in a temporary project
 
