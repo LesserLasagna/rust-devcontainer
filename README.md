@@ -20,7 +20,7 @@ project moves to a new kit release with `copier update`.
 
 ```sh
 # 1. Copy the template. copier runs in a container; nothing goes on the host.
-scripts/install-into --vcs-ref v0.2.0 /path/to/project   # -d with_firewall=true ...
+scripts/install-into --vcs-ref v0.2.1 /path/to/project   # -d with_firewall=true ...
 
 # 2. In the project: merge Cargo.lints.toml into Cargo.toml, commit a Cargo.lock.
 docker login ghcr.io                     # only if the image package is private
