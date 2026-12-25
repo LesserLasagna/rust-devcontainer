@@ -6,6 +6,19 @@ for `image-vX.Y.Z`. The separate `vX.Y.Z` Copier tag pins that image by digest.
 A failed workflow is not proof that nothing was published: the image push
 comes before the digest check and job summary.
 
+## Live release observability and automated alerts
+
+Run `python3 scripts/check-release-health.py` (add `--check-github` when `gh`
+is authenticated, or `--offline` without registry access) to verify that
+`template/.kit-image-digest` and `template/.devcontainer/compose.yaml.jinja`
+agree, the pinned OCI manifest resolves on GHCR, and the latest `publish.yml`
+run and release tags (`vX.Y.Z`, `image-vX.Y.Z`) are healthy.
+
+The weekly [scheduled health monitor](../../.github/workflows/health-monitor.yml)
+(`workflow_dispatch` also supported) runs both kit checks and image/release
+observability, opening or updating a deduplicated GitHub Issue on failure and
+automatically closing it once checks recover.
+
 ## Determine what shipped
 
 Check the publish run, the registry manifest, and whether a Copier tag points
