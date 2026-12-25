@@ -20,6 +20,7 @@ check-kit:
     python3 scripts/check-debt-markers.py
     python3 scripts/check-duplicates.py
     python3 scripts/check-test-conventions.py
+    tests/test-labels.sh
     tests/lint-workflows.sh
     tests/render.sh
 

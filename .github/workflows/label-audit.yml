@@ -1,0 +1,26 @@
+name: Issue label audit
+
+on:
+  issues:
+    types: [opened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  audit-labels:
+    name: Audit issue labels
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate issue labels against taxonomy
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          TARGET_REPO: ${{ github.repository }}
+        run: scripts/audit-labels --issue "${ISSUE_NUMBER}" --repo "${TARGET_REPO}"

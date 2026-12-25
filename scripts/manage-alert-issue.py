@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.parse import quote
 
 from _git_checks import git_stdout, repo_root
 
@@ -63,8 +64,8 @@ def detect_repo(explicit):
 
 
 def labels_for_component(component):
-    area = "area:ci" if component == "kit" else "area:image"
-    return ["bug", "priority:high", area]
+    area = "area: ci" if component == "kit" else "area: image"
+    return ["type: bug", "P1", area]
 
 
 def marker_for(fingerprint):
@@ -214,7 +215,8 @@ def main(argv=None):
         repo = detect_repo(args.repo)
         if not repo:
             raise RuntimeError("could not determine GitHub repository")
-        issues = gh_api("GET", f"repos/{repo}/issues?state=open&labels=bug&per_page=100")
+        bug_label = quote("type: bug", safe="")
+        issues = gh_api("GET", f"repos/{repo}/issues?state=open&labels={bug_label}&per_page=100")
 
     existing = find_existing_issue(issues, marker)
 

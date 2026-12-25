@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Idempotently sync GitHub repository labels from .github/labels.tsv."""
+
+import argparse
+import sys
+
+from _labels import add_common_args, load_catalog, run_gh, run_gh_json
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        description="Create or update GitHub repository labels from .github/labels.tsv.",
+    )
+    parser.add_argument(
+        "repo_pos",
+        nargs="?",
+        default="",
+        metavar="OWNER/REPO",
+        help="Optional target repository slug (alternative to --repo).",
+    )
+    add_common_args(parser)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show planned creates, updates, and unmanaged labels without modifying GitHub.",
+    )
+    parser.add_argument(
+        "--prune",
+        action="store_true",
+        help="Delete GitHub labels that are absent from the catalog.",
+    )
+    args = parser.parse_args(argv)
+    if args.repo and args.repo_pos and args.repo != args.repo_pos:
+        parser.error("conflicting repository values in positional OWNER/REPO and --repo")
+    args.target_repo = args.repo or args.repo_pos or None
+    return args
+
+
+def normalize_remote_label(item):
+    return {
+        "name": str(item.get("name") or ""),
+        "color": str(item.get("color") or "").lstrip("#").lower(),
+        "description": str(item.get("description") or ""),
+    }
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    specs = load_catalog(args.labels_file)
+
+    remote_raw = run_gh_json(
+        ["label", "list", "--limit", "200", "--json", "name,color,description"],
+        repo=args.target_repo,
+    )
+    remote_by_lower = {}
+    for item in remote_raw:
+        entry = normalize_remote_label(item)
+        if entry["name"]:
+            remote_by_lower[entry["name"].lower()] = entry
+
+    catalog_lower = {spec.name.lower() for spec in specs}
+    to_create = []
+    to_update = []
+    unchanged = []
+
+    for spec in specs:
+        existing = remote_by_lower.get(spec.name.lower())
+        if existing is None:
+            to_create.append(spec)
+        elif (
+            existing["name"] != spec.name
+            or existing["color"] != spec.color
+            or existing["description"] != spec.description
+        ):
+            to_update.append((existing, spec))
+        else:
+            unchanged.append(spec)
+
+    unmanaged = sorted(
+        (entry["name"] for key, entry in remote_by_lower.items() if key not in catalog_lower),
+        key=str.lower,
+    )
+
+    prefix = "[dry-run] " if args.dry_run else ""
+
+    for spec in to_create:
+        print(f"{prefix}create: {spec.name} (#{spec.color}) - {spec.description}")
+        if not args.dry_run:
+            run_gh(
+                [
+                    "label",
+                    "create",
+                    spec.name,
+                    "--color",
+                    spec.color,
+                    "--description",
+                    spec.description,
+                ],
+                repo=args.target_repo,
+            )
+
+    for existing, spec in to_update:
+        print(
+            f"{prefix}update: {existing['name']} -> {spec.name} "
+            f"(#{existing['color']} -> #{spec.color})"
+        )
+        if not args.dry_run:
+            if existing["name"] != spec.name:
+                run_gh(
+                    [
+                        "label",
+                        "edit",
+                        existing["name"],
+                        "--name",
+                        spec.name,
+                        "--color",
+                        spec.color,
+                        "--description",
+                        spec.description,
+                    ],
+                    repo=args.target_repo,
+                )
+            else:
+                run_gh(
+                    [
+                        "label",
+                        "create",
+                        spec.name,
+                        "--color",
+                        spec.color,
+                        "--description",
+                        spec.description,
+                        "--force",
+                    ],
+                    repo=args.target_repo,
+                )
+
+    pruned_count = 0
+    for name in unmanaged:
+        if args.prune:
+            print(f"{prefix}prune: {name}")
+            if not args.dry_run:
+                run_gh(["label", "delete", name, "--yes"], repo=args.target_repo)
+            pruned_count += 1
+        else:
+            print(f"{prefix}unmanaged: {name}")
+
+    mode = " (dry-run)" if args.dry_run else ""
+    prune_note = f", {pruned_count} pruned" if args.prune else ""
+    print(
+        f"sync-labels: {len(to_create)} created, {len(to_update)} updated, "
+        f"{len(unchanged)} unchanged, {len(unmanaged)} unmanaged{prune_note}{mode}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"sync-labels: {error}", file=sys.stderr)
+        sys.exit(1)
