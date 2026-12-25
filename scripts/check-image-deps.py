@@ -1,4 +1,4 @@
-"""Verify image/Dockerfile, image/tools.lock, and image/install-tools.sh have no unused stages, pins, or duplicate apt packages."""
+"""Verify image/Dockerfile, image/tools.lock, image/install-tools.sh, and Copier pin parity in template/scripts/kit-status."""
 
 import argparse
 from pathlib import Path
@@ -11,6 +11,13 @@ from _git_checks import repo_root
 FROM_STAGE_RE = re.compile(r"^FROM\s+\S+(?:\s+AS\s+([A-Za-z0-9_.-]+))?\s*$", re.I)
 COPY_FROM_RE = re.compile(r"^COPY\s+.*--from=([A-Za-z0-9_.-]+)\b", re.I)
 LOCK_VAR_RE = re.compile(r"^([A-Z][A-Z0-9_]*)=(.+)$")
+DIGEST_IMAGE_RE = re.compile(r"^[^\s'\"]+@sha256:[0-9a-f]{64}$")
+COPIER_FROM_RE = re.compile(r"^FROM\s+(\S+)(?:\s+AS\s+\S+)?\s*$", re.I)
+COPIER_ARG_RE = re.compile(r"^ARG\s+COPIER_VERSION=([0-9]+\.[0-9]+\.[0-9]+[^\s'\"]*)\s*$")
+KIT_PYTHON_IMAGE_RE = re.compile(r"^python_image=['\"]?([^\s'\"]+)['\"]?\s*$")
+KIT_COPIER_VERSION_RE = re.compile(r"^copier_version=['\"]?([0-9]+\.[0-9]+\.[0-9]+[^\s'\"]*)['\"]?\s*$")
+KIT_INLINE_COPIER_RE = re.compile(r"\bcopier==([0-9]+\.[0-9]+\.[0-9]+[^\s'\"]*)")
+KIT_VAR_COPIER_RE = re.compile(r"\bcopier==\$(?:\{copier_version\}|copier_version\b)")
 
 
 def logical_dockerfile_lines(text):
@@ -101,9 +108,82 @@ def check_tools_lock(lock_path, consumers_text):
     return len(defined), violations
 
 
+def check_copier_pin_parity(copier_dockerfile_path, kit_status_path):
+    """Verify template/scripts/kit-status matches tools/copier/Dockerfile pins."""
+    violations = []
+
+    copier_image = None
+    copier_version = None
+    for _, stmt in logical_dockerfile_lines(copier_dockerfile_path.read_text(encoding="utf-8")):
+        if copier_image is None:
+            from_match = COPIER_FROM_RE.match(stmt)
+            if from_match:
+                copier_image = from_match.group(1)
+                continue
+        if copier_version is None:
+            arg_match = COPIER_ARG_RE.match(stmt)
+            if arg_match:
+                copier_version = arg_match.group(1)
+
+    if not copier_image or not DIGEST_IMAGE_RE.match(copier_image):
+        violations.append(
+            "tools/copier/Dockerfile: missing digest-pinned FROM image (@sha256:...)"
+        )
+    if not copier_version:
+        violations.append(
+            "tools/copier/Dockerfile: missing ARG COPIER_VERSION=<semver>"
+        )
+
+    kit_text = kit_status_path.read_text(encoding="utf-8")
+    kit_image = None
+    kit_version = None
+    for raw in kit_text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if kit_image is None:
+            img_match = KIT_PYTHON_IMAGE_RE.match(stripped)
+            if img_match:
+                kit_image = img_match.group(1)
+                continue
+        if kit_version is None:
+            ver_match = KIT_COPIER_VERSION_RE.match(stripped)
+            if ver_match and KIT_VAR_COPIER_RE.search(kit_text):
+                kit_version = ver_match.group(1)
+    if kit_version is None:
+        inline_match = KIT_INLINE_COPIER_RE.search(kit_text)
+        if inline_match:
+            kit_version = inline_match.group(1)
+
+    if not kit_image or not DIGEST_IMAGE_RE.match(kit_image):
+        violations.append(
+            "template/scripts/kit-status: missing digest-pinned python_image (@sha256:...)"
+        )
+    if not kit_version:
+        violations.append(
+            "template/scripts/kit-status: missing copier==<semver> version pin"
+        )
+
+    if copier_image and kit_image and copier_image != kit_image:
+        violations.append(
+            f"template/scripts/kit-status: python_image ({kit_image}) does not match "
+            f"tools/copier/Dockerfile FROM ({copier_image})"
+        )
+    if copier_version and kit_version and copier_version != kit_version:
+        violations.append(
+            f"template/scripts/kit-status: copier version ({kit_version}) does not match "
+            f"tools/copier/Dockerfile ARG COPIER_VERSION ({copier_version})"
+        )
+
+    return copier_version, violations
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(
-        description="Check image/Dockerfile stages, image/tools.lock variables, and apt-get packages.",
+        description=(
+            "Check image/Dockerfile stages, image/tools.lock variables, apt-get packages, "
+            "and Copier pin parity between tools/copier/Dockerfile and template/scripts/kit-status."
+        ),
     )
     parser.add_argument(
         "--root",
@@ -120,6 +200,8 @@ def main(argv=None):
     dockerfile_path = root / "image" / "Dockerfile"
     tools_lock_path = root / "image" / "tools.lock"
     install_tools_path = root / "image" / "install-tools.sh"
+    copier_dockerfile_path = root / "tools" / "copier" / "Dockerfile"
+    kit_status_path = root / "template" / "scripts" / "kit-status"
 
     dockerfile_text = dockerfile_path.read_text(encoding="utf-8")
     install_tools_text = install_tools_path.read_text(encoding="utf-8")
@@ -131,8 +213,12 @@ def main(argv=None):
         tools_lock_path,
         dockerfile_text + "\n" + install_tools_text,
     )
+    copier_version, copier_violations = check_copier_pin_parity(
+        copier_dockerfile_path,
+        kit_status_path,
+    )
 
-    violations = [*stage_violations, *var_violations, *pkg_violations]
+    violations = [*stage_violations, *var_violations, *pkg_violations, *copier_violations]
     if violations:
         for item in violations:
             print(item, file=sys.stderr)
@@ -145,7 +231,7 @@ def main(argv=None):
     print(
         f"image-deps check OK: {stage_count} build stage(s), "
         f"{var_count} tools.lock variable(s), {pkg_count} apt package(s), "
-        "0 unused or duplicate"
+        f"Copier pin parity OK (copier=={copier_version}), 0 unused or duplicate"
     )
     return 0
 
