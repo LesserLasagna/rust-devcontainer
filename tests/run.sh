@@ -45,14 +45,42 @@ fail() {
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/rdc-selftest.XXXXXX")
 cleanup() {
+  local rc=$?
   docker compose --ansi never -f "$work/good/.devcontainer/compose.yaml" \
     -f "$work/good/.devcontainer/compose.firewall.yaml" down --volumes --remove-orphans \
     >/dev/null 2>&1 || true
   docker volume rm "$slug-cargo-home" "$slug-target" "$slug-gate-target" "$slug-lsp-target" \
     >/dev/null 2>&1 || true
-  if [ "${KEEP_WORK:-0}" = 1 ]; then printf 'self-test: kept %s\n' "$work"; else rm -rf "$work"; fi
+  local keep=0
+  case "${KEEP_WORK:-}" in
+    1) keep=1 ;;
+    0) keep=0 ;;
+    *)
+      if [ "$failures" -gt 0 ] || [ "$rc" -ne 0 ]; then
+        keep=1
+      fi
+      ;;
+  esac
+  if [ "$keep" = 1 ]; then
+    printf 'self-test: kept %s\n' "$work"
+  else
+    rm -rf "$work"
+  fi
 }
 trap cleanup EXIT
+
+dump_log_tail() {
+  local name=$1 log=$2
+  printf '\n--- log tail: %s (%s) ---\n' "$name" "$log"
+  if [ -s "$log" ]; then
+    tail -n 40 "$log"
+  elif [ -f "$log" ]; then
+    printf '(empty log)\n'
+  else
+    printf '(log file missing)\n'
+  fi
+  printf -- '--- end log tail: %s ---\n' "$name"
+}
 
 # expect NAME STATUS GREP LOG COMMAND...: COMMAND exits STATUS and its output
 # (kept in LOG) matches GREP.
@@ -61,11 +89,11 @@ expect() {
   shift 4
   "$@" >"$log" 2>&1 || status=$?
   if [ "$status" -ne "$want" ]; then
-    tail -n 40 "$log"
+    dump_log_tail "$name" "$log"
     fail "$name" "exit $status, expected $want (log: $log)"
   elif [ -n "$pattern" ] && ! grep -Eq -- "$pattern" "$log"; then
-    tail -n 40 "$log"
-    fail "$name" "output lacks /$pattern/"
+    dump_log_tail "$name" "$log"
+    fail "$name" "output lacks /$pattern/ (log: $log)"
   else
     pass "$name"
   fi
@@ -91,7 +119,7 @@ setup() {
   (cd "$kit/tests/sample-crate" && tar --exclude=./bad.sed -cf - .) | tar -xf - -C "$good"
   { printf '\n'; cat "$kit/template/Cargo.lints.toml"; } >>"$good/Cargo.toml"
   "$fixture/scripts/install-into" --name "$slug" -d with_firewall=true "$good" >"$work/install.log" 2>&1 \
-    || { cat "$work/install.log"; exit 1; }
+    || { dump_log_tail setup-install "$work/install.log"; exit 1; }
   git -C "$good" init -q -b main
   git -C "$good" add -A
   git "${git_id[@]}" -C "$good" commit -q --no-verify -m 'chore: initial import'
