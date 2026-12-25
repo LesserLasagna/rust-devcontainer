@@ -17,7 +17,7 @@ GH_REMOTE_RE = re.compile(r"github\.com[:/]([^/\s]+/[^/\s.]+?)(?:\.git)?$")
 MAX_DETAILS_CHARS = 3500
 RUNBOOK_PATH = "docs/runbooks/image-release-recovery.md"
 
-SECRET_PATTERNS = (
+REDACTION_PATTERNS = (
     (
         re.compile(
             r"""([A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD))=([^\s"']+|"[^"]*"|'[^']*')""",
@@ -40,9 +40,9 @@ SECRET_PATTERNS = (
 )
 
 
-def scrub_secrets(text):
+def redact_text(text):
     cleaned = text
-    for pattern, repl in SECRET_PATTERNS:
+    for pattern, repl in REDACTION_PATTERNS:
         cleaned = pattern.sub(repl, cleaned)
     return cleaned
 
@@ -77,7 +77,7 @@ def read_details(details_file):
     raw = details_file.read_text(encoding="utf-8", errors="replace").strip()
     if len(raw) > MAX_DETAILS_CHARS:
         raw = "...(truncated)...\n" + raw[-MAX_DETAILS_CHARS:]
-    return scrub_secrets(raw)
+    return redact_text(raw)
 
 
 def gh_api(method, endpoint, payload=None):
@@ -199,7 +199,7 @@ def parse_args(argv):
 def main(argv=None):
     args = parse_args(argv)
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    summary = scrub_secrets(args.summary.strip())
+    summary = redact_text(args.summary.strip())
     details = read_details(args.details_file)
     marker = marker_for(args.fingerprint)
     labels = labels_for_component(args.component)
@@ -274,7 +274,8 @@ def main(argv=None):
             "reason": "status passed with no open alert issue",
         }
 
-    print(json.dumps(plan, indent=2))
+    output_plan = plan if args.dry_run else {k: v for k, v in plan.items() if k != "body"}
+    sys.stdout.write(json.dumps(output_plan, indent=2) + "\n")
     return 0
 
 
