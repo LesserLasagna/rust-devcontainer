@@ -1,0 +1,103 @@
+schemaVersion: "0.1"
+name: rust-devcontainer-factory
+description: Software factory for rust-devcontainer, the digest-pinned Rust toolchain OCI image and Copier devcontainer kit.
+
+codeForges:
+  - github
+
+repositories:
+  - owner: LesserLasagna
+    name: rust-devcontainer
+
+workerDefaults:
+  runner: maintainer-docker
+
+scorerDefaults:
+  runner: maintainer-docker
+
+blueprint:
+  worker: foreman
+  start:
+    to: triage
+  stages:
+    triage:
+      worker: architect
+      outputs: Affected repository area(s), risk assessment, and smallest relevant verification plan.
+      prompt: "file: stages/triage.md"
+      to: spec
+
+    spec:
+      worker: architect
+      inputs: Triage assessment and GitHub issue acceptance criteria.
+      outputs: Scoped design, boundary impact across image/template/scripts/tests, and verification checklist.
+      prompt: "file: stages/spec.md"
+      gates:
+        scope_approved:
+          when: Always before advancing any work item from spec to implement.
+          prompt: >-
+            Verify the specification respects repository boundaries (image/ vs
+            template/ vs scripts/ vs tests/), preserves offline read-only gate
+            and rust-lsp invariants, avoids unrequested publish.yml or tag
+            changes, and names exact verification commands.
+          outputs: "'approved' when scope and guardrails are clear, or 'revise' with blocking questions."
+      to:
+        - stage: spec
+          when: Gate returned 'revise' or unresolved guardrail conflict remains.
+        - stage: implement
+          when: Gate returned 'approved'.
+
+    implement:
+      worker: implementer
+      inputs: Approved specification and issue acceptance criteria.
+      outputs: >-
+        Focused Conventional Commit diff passing fast PR checks
+        (scripts/run-pr-checks.sh, tests/lint-workflows.sh,
+        tests/lint-dockerfiles.sh, tests/render.sh) plus targeted LSP/harness
+        verification (tests/test-lsp-adapter.sh, ./tests/run.sh <stage|all>)
+        when image, template, or sandbox behavior changes.
+      prompt: "file: stages/implement.md"
+      to: score
+
+    score:
+      worker: reviewer
+      inputs: Feature branch diff and verification evidence from implement stage.
+      outputs: Scorer verdicts (code-quality and spec-conformance) with scores.
+      prompt: "file: stages/score.md"
+      to:
+        - stage: implement
+          when: Either scorer returned revise or block (score < 0.8).
+        - stage: handoff
+          when: All scorers returned approve (score >= 0.8).
+
+    handoff:
+      worker: foreman
+      inputs: Approved feature branch and passing scorer evaluations.
+      outputs: >-
+        Ready pull request targeting main with passing PR checks, Automated PR
+        review, CodeQL, verified ./tests/run.sh coverage when applicable,
+        clean squash merge, closed issue, and passing scripts/audit-labels.
+      prompt: "file: stages/handoff.md"
+      gates:
+        verification_and_review:
+          when: Always before merging any pull request into main and advancing to done.
+          prompt: >-
+            Confirm all PR checks (ShellCheck and maintainer guide, Copier render
+            smoke, GitHub workflow lint, Dockerfile lint, Image LSP unit tests),
+            Automated PR review, and CodeQL pass on the final PR head, and verify
+            scripts/audit-labels passes on the linked issue.
+          outputs: >-
+            'approved' only after all required checks and reviews pass on the
+            final head with zero INCOMPLETE gates.
+
+board:
+  triggerLabel: feature-pipeline
+  maxInFlight: 1
+  prDefaultState: ready
+  stages:
+    triage: stage:triage
+    spec: stage:spec
+    implement: stage:implement
+    score: stage:score
+    handoff: stage:handoff
+    done: stage:done
+    blocked: stage:blocked

@@ -1,0 +1,16 @@
+platform:
+  os: linux
+  arch: x86_64
+
+compute:
+  sizing: standard
+
+environment:
+  # Matches .devcontainer/Dockerfile; Rust toolchain and Copier run inside containers
+  # via Docker Engine and the Compose plugin rather than host installations.
+  containerImage: debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+
+setup:
+  - docker version
+  - docker compose version
+  - python3 scripts/check-agents.py
