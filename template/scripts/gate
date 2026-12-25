@@ -107,9 +107,10 @@ tree_files() {
 }
 
 shell_files() {
-  local file first
+  local file base first
   while IFS= read -r -d '' file; do
-    case "$file" in
+    base=${file##*/}
+    case "$base" in
       *.sh) printf '%s\0' "$file" ;;
       *.*) ;;
       *)
