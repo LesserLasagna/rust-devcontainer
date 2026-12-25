@@ -289,6 +289,41 @@ assert_pr_labels "strict catalog membership filter" \
   --title 'feat!(factory): big change' \
   --files factory/factory.yaml scripts/pr-labels.py
 
+assert_pr_labels "tracked Jinja .mcp.json -> area: lsp" \
+  '["area: lsp", "area: template", "type: bug"]' \
+  --title 'fix(lsp): update mcp config' \
+  --files 'template/{% if with_lsp %}.mcp.json{% endif %}'
+
+assert_pr_labels "tracked Jinja rust-lsp -> area: lsp" \
+  '["area: lsp", "area: template", "type: bug"]' \
+  --title 'fix(lsp): tune rust-lsp wrapper' \
+  --files 'template/scripts/{% if with_lsp %}rust-lsp{% endif %}'
+
+assert_pr_labels "tracked Jinja check-rust-lsp -> area: lsp" \
+  '["area: lsp", "area: template", "type: bug"]' \
+  --title 'fix(lsp): harden check-rust-lsp' \
+  --files 'template/scripts/{% if with_lsp %}check-rust-lsp{% endif %}'
+
+assert_pr_labels "tracked Jinja compose.firewall.yaml -> area: firewall" \
+  '["area: firewall", "area: template", "type: bug"]' \
+  --title 'fix(firewall): update firewall compose' \
+  --files 'template/.devcontainer/{% if with_firewall %}compose.firewall.yaml{% endif %}'
+
+assert_pr_labels "tracked Jinja firewall Dockerfile -> area: firewall" \
+  '["area: firewall", "area: template", "type: bug"]' \
+  --title 'fix(firewall): update firewall image' \
+  --files 'template/.devcontainer/{% if with_firewall %}firewall{% endif %}/Dockerfile'
+
+assert_pr_labels "tracked Jinja firewall init-firewall.sh -> area: firewall" \
+  '["area: firewall", "area: template", "type: bug"]' \
+  --title 'fix(firewall): restrict DNS egress' \
+  --files 'template/.devcontainer/{% if with_firewall %}firewall{% endif %}/init-firewall.sh'
+
+assert_pr_labels "unrelated template Jinja file -> only area: template" \
+  '["area: template", "type: chore"]' \
+  --title 'chore(template): update compose defaults' \
+  --files 'template/.devcontainer/compose.yaml.jinja' 'template/AGENTS.md.jinja'
+
 plain_out=$(python3 scripts/pr-labels.py --title 'chore(ci): auto-label' --files .github/workflows/pr-review.yml)
 if [ "$plain_out" != $'area: ci\ntype: chore' ]; then
   printf 'FAIL [pr-labels newline output]: unexpected output:\n%s\n' "$plain_out" >&2

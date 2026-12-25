@@ -11,6 +11,7 @@ from _labels import default_labels_path, load_catalog
 
 
 CONVENTIONAL_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9-]*)(!)?(?:\(([^)]+)\))?(!)?:\s*")
+JINJA_COND_RE = re.compile(r"\{%-?\s*(?:if\b[^%]*|endif)\s*-?%\}")
 
 TITLE_TYPE_MAP = {
     "feat": "type: feature",
@@ -62,14 +63,25 @@ def infer_title_labels(title):
     return inferred
 
 
+def normalize_path(raw):
+    """Normalize slashes, leading ./, Copier conditional Jinja tags, and .jinja suffix."""
+    path = raw.replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    path = path.lstrip("/")
+    if not path:
+        return ""
+    path = JINJA_COND_RE.sub("", path)
+    if path.endswith(".jinja"):
+        path = path[: -len(".jinja")]
+    return path
+
+
 def infer_path_labels(paths):
     """Return inferred area labels from repository-relative changed file paths."""
     inferred = set()
     for raw in paths:
-        path = raw.replace("\\", "/")
-        while path.startswith("./"):
-            path = path[2:]
-        path = path.lstrip("/")
+        path = normalize_path(raw)
         if not path:
             continue
         if path.startswith("image/"):
@@ -80,7 +92,6 @@ def infer_path_labels(paths):
             path.startswith("template/.devcontainer/firewall/")
             or path == "template/.devcontainer/firewall"
             or path == "template/.devcontainer/compose.firewall.yaml"
-            or path == "template/.devcontainer/compose.firewall.yaml.jinja"
         ):
             inferred.add("area: firewall")
         if path.startswith("template/") or path == "copier.yml":
