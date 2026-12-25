@@ -32,3 +32,4 @@ python3 scripts/check-image-deps.py
 python3 scripts/check-image-quality.py
 tests/test-labels.sh
 python3 scripts/check-factory-spec.py
+scripts/test-build-wiki

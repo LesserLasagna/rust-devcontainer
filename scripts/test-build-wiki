@@ -1,0 +1,252 @@
+#!/usr/bin/env bash
+# Offline tests for scripts/build-wiki and scripts/publish-wiki.
+set -euo pipefail
+
+top=$(cd "$(dirname "$0")/.." && pwd)
+tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/rdc-wiki-test.XXXXXX")
+trap 'rm -rf "$tmpdir"' EXIT
+
+out1="$tmpdir/wiki1"
+out2="$tmpdir/wiki2"
+
+# 1. Generate wiki pages and assert required pages exist and are non-empty.
+"$top/scripts/build-wiki" "$out1"
+
+expected_pages=(
+  _Sidebar.md
+  Home.md
+  Getting-Started.md
+  Security-and-Sandbox.md
+  Maintainer-Guide.md
+  Pin-Reference.md
+  Release-and-Recovery.md
+)
+for page in "${expected_pages[@]}"; do
+  if [ ! -s "$out1/$page" ]; then
+    printf 'test-build-wiki: missing or empty generated page %s\n' "$page" >&2
+    exit 1
+  fi
+done
+
+# 2. Verify all internal [[...|Page]] Wiki links resolve and zero relative links remain.
+python3 - "$out1" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+out_dir = Path(sys.argv[1])
+generated = {p.stem for p in out_dir.glob("*.md")}
+wiki_link_re = re.compile(r"\[\[([^\]]+)\]\]")
+md_link_re = re.compile(r"\]\(([^)\s]+)\)")
+fence_re = re.compile(r"^\s*(`{3,}|~{3,})")
+
+errors = []
+for md in sorted(out_dir.glob("*.md")):
+    fence = ""
+    for line_no, line in enumerate(md.read_text(encoding="utf-8").splitlines(), 1):
+        marker = fence_re.match(line)
+        if marker:
+            if not fence:
+                fence = marker.group(1)
+            elif marker.group(1).startswith(fence):
+                fence = ""
+            continue
+        if fence:
+            continue
+        for raw_wiki in wiki_link_re.findall(line):
+            target = raw_wiki.split("|")[-1].strip()
+            if target not in generated:
+                errors.append(f"{md.name}:{line_no}: broken wiki link [[{raw_wiki}]]")
+        for target in md_link_re.findall(line):
+            if not target.startswith(("https://", "http://", "#")):
+                errors.append(f"{md.name}:{line_no}: relative markdown link not rewritten: {target!r}")
+
+if errors:
+    for err in errors:
+        print(f"test-build-wiki: {err}", file=sys.stderr)
+    sys.exit(1)
+PY
+
+# 3. Determinism check: second independent run matches byte-for-byte.
+"$top/scripts/build-wiki" "$out2"
+diff -ru "$out1" "$out2"
+
+# 4. Stale top-level .md files are pruned while .git/ metadata is preserved.
+mkdir -p "$out1/.git"
+printf 'ref: refs/heads/master\n' > "$out1/.git/HEAD"
+printf '# obsolete page\n' > "$out1/Obsolete.md"
+"$top/scripts/build-wiki" "$out1"
+if [ -e "$out1/Obsolete.md" ]; then
+  printf 'test-build-wiki: stale Obsolete.md was not pruned\n' >&2
+  exit 1
+fi
+grep -qx 'ref: refs/heads/master' "$out1/.git/HEAD"
+
+# 5. CLI usage and checkout-root / symlink / tracked-directory safety guards.
+"$top/scripts/build-wiki" --help >/dev/null
+if "$top/scripts/build-wiki" --unknown-flag 2>/dev/null; then
+  printf 'test-build-wiki: expected non-zero exit on unknown option\n' >&2
+  exit 1
+fi
+
+src_copy="$tmpdir/src_copy"
+mkdir -p "$src_copy/docs/runbooks" "$src_copy/factory" "$src_copy/scripts"
+cp "$top/README.md" "$src_copy/README.md"
+cp "$top/AGENTS.md" "$src_copy/AGENTS.md"
+cp "$top/copier.yml" "$src_copy/copier.yml"
+cp "$top/docs/reference.md" "$src_copy/docs/reference.md"
+cp "$top/docs/runbooks/image-release-recovery.md" "$src_copy/docs/runbooks/image-release-recovery.md"
+cp "$top/factory/README.md" "$src_copy/factory/README.md"
+cp "$top/scripts/build-wiki" "$src_copy/scripts/build-wiki"
+chmod 0755 "$src_copy/scripts/build-wiki"
+ln -s "$src_copy" "$tmpdir/checkout-alias"
+
+if (cd "$src_copy" && scripts/build-wiki . 2>/dev/null); then
+  printf 'test-build-wiki: expected failure when OUT_DIR is checkout root\n' >&2
+  exit 1
+fi
+if "$src_copy/scripts/build-wiki" "$src_copy/docs" 2>/dev/null; then
+  printf 'test-build-wiki: expected failure when OUT_DIR is tracked docs/\n' >&2
+  exit 1
+fi
+if "$src_copy/scripts/build-wiki" "$tmpdir/checkout-alias" 2>/dev/null; then
+  printf 'test-build-wiki: expected failure for symlink alias to checkout root\n' >&2
+  exit 1
+fi
+[ -f "$src_copy/README.md" ]
+[ -f "$src_copy/AGENTS.md" ]
+
+# Source doc edits propagate to generated wiki pages.
+printf '\nCANARY_RUNBOOK_SYNC_MARKER\n' >> "$src_copy/docs/runbooks/image-release-recovery.md"
+"$src_copy/scripts/build-wiki" "$tmpdir/propagated"
+grep -q 'CANARY_RUNBOOK_SYNC_MARKER' "$tmpdir/propagated/Release-and-Recovery.md"
+
+# 6. Offline tests for scripts/publish-wiki with a stubbed git binary.
+fake_bin="$tmpdir/fake_bin"
+mkdir -p "$fake_bin"
+git_log="$tmpdir/git.log"
+summary_file="$tmpdir/summary.md"
+
+cat > "$fake_bin/git" <<'GITSTUB'
+#!/usr/bin/env bash
+set -euo pipefail
+while [ "${1:-}" = "-c" ]; do
+  shift 2
+done
+cmd=${1:-}
+shift || true
+printf '%s %s\n' "$cmd" "$*" >> "${GIT_LOG}"
+case "$cmd" in
+  ls-remote)
+    printf '%s\trefs/heads/main\n' "${GIT_MAIN_SHA:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}"
+    ;;
+  clone)
+    case "${GIT_CLONE_MODE:-ok}" in
+      ok)
+        dest=${*: -1}
+        mkdir -p "$dest/.git"
+        printf 'ref: refs/heads/master\n' > "$dest/.git/HEAD"
+        printf '# Old Wiki\n' > "$dest/Home.md"
+        ;;
+      missing)
+        printf 'remote: Repository not found.\n' >&2
+        printf "fatal: repository 'https://github.com/LesserLasagna/rust-devcontainer.wiki.git/' not found\n" >&2
+        exit 128
+        ;;
+      auth)
+        printf 'fatal: Authentication failed for repo (returned error: 403)\n' >&2
+        exit 128
+        ;;
+      server)
+        printf 'fatal: unable to access repo: The requested URL returned error: 503\n' >&2
+        exit 128
+        ;;
+      *)
+        exit 1
+        ;;
+    esac
+    ;;
+  status)
+    if [ "${GIT_DIRTY:-1}" = "1" ]; then
+      printf ' M Home.md\n'
+    fi
+    ;;
+  config|add|commit|push)
+    ;;
+  *)
+    printf 'unexpected git subcommand: %s\n' "$cmd" >&2
+    exit 1
+    ;;
+esac
+GITSTUB
+chmod 0755 "$fake_bin/git"
+
+# 6a. Non-main ref rejected even on workflow_dispatch.
+: > "$git_log"
+if GH_TOKEN=tok REPO=LesserLasagna/rust-devcontainer EVENT_NAME=workflow_dispatch \
+  SOURCE_REF=refs/heads/feat/other SOURCE_SHA=1111111111111111111111111111111111111111 \
+  GIT_BIN="$fake_bin/git" GIT_LOG="$git_log" \
+  "$top/scripts/publish-wiki" 2>/dev/null; then
+  printf 'test-build-wiki: expected publish-wiki failure on non-main ref\n' >&2
+  exit 1
+fi
+[ ! -s "$git_log" ]
+
+# 6b. Superseded commit SHA skips without cloning.
+: > "$git_log"
+stale_out=$(GH_TOKEN=tok REPO=LesserLasagna/rust-devcontainer EVENT_NAME=push \
+  SOURCE_REF=refs/heads/main SOURCE_SHA=1111111111111111111111111111111111111111 \
+  GIT_MAIN_SHA=2222222222222222222222222222222222222222 \
+  GIT_BIN="$fake_bin/git" GIT_LOG="$git_log" \
+  "$top/scripts/publish-wiki")
+[[ $stale_out == *'superseded'* ]]
+if grep -q '^clone ' "$git_log"; then
+  printf 'test-build-wiki: unexpected clone on superseded SHA\n' >&2
+  exit 1
+fi
+
+# 6c. Uninitialized Wiki writes step summary and exits 0 on push, fails on workflow_dispatch.
+: > "$git_log"
+: > "$summary_file"
+miss_out=$(GH_TOKEN=tok REPO=LesserLasagna/rust-devcontainer EVENT_NAME=push \
+  SOURCE_REF=refs/heads/main SOURCE_SHA=2222222222222222222222222222222222222222 \
+  GIT_MAIN_SHA=2222222222222222222222222222222222222222 \
+  GIT_CLONE_MODE=missing GIT_BIN="$fake_bin/git" GIT_LOG="$git_log" \
+  GITHUB_STEP_SUMMARY="$summary_file" \
+  "$top/scripts/publish-wiki")
+[[ $miss_out == *'::notice::GitHub Wiki repository'* ]]
+grep -q 'wiki/_new' "$summary_file"
+
+if GH_TOKEN=tok REPO=LesserLasagna/rust-devcontainer EVENT_NAME=workflow_dispatch \
+  SOURCE_REF=refs/heads/main SOURCE_SHA=2222222222222222222222222222222222222222 \
+  GIT_MAIN_SHA=2222222222222222222222222222222222222222 \
+  GIT_CLONE_MODE=missing GIT_BIN="$fake_bin/git" GIT_LOG="$git_log" \
+  GITHUB_STEP_SUMMARY="$summary_file" \
+  "$top/scripts/publish-wiki" 2>/dev/null; then
+  printf 'test-build-wiki: expected workflow_dispatch failure when wiki is uninitialized\n' >&2
+  exit 1
+fi
+
+# 6d. Auth and 5xx errors fail even on push.
+for fail_mode in auth server; do
+  if GH_TOKEN=tok REPO=LesserLasagna/rust-devcontainer EVENT_NAME=push \
+    SOURCE_REF=refs/heads/main SOURCE_SHA=2222222222222222222222222222222222222222 \
+    GIT_MAIN_SHA=2222222222222222222222222222222222222222 \
+    GIT_CLONE_MODE="$fail_mode" GIT_BIN="$fake_bin/git" GIT_LOG="$git_log" \
+    "$top/scripts/publish-wiki" 2>/dev/null; then
+    printf 'test-build-wiki: expected push failure for clone mode %s\n' "$fail_mode" >&2
+    exit 1
+  fi
+done
+
+# 6e. Happy path commits and pushes generated docs.
+: > "$git_log"
+GH_TOKEN=tok REPO=LesserLasagna/rust-devcontainer EVENT_NAME=push \
+  SOURCE_REF=refs/heads/main SOURCE_SHA=2222222222222222222222222222222222222222 \
+  GIT_MAIN_SHA=2222222222222222222222222222222222222222 \
+  GIT_CLONE_MODE=ok GIT_DIRTY=1 GIT_BIN="$fake_bin/git" GIT_LOG="$git_log" \
+  "$top/scripts/publish-wiki"
+grep -q '^commit .*2222222' "$git_log"
+grep -q '^push origin HEAD$' "$git_log"
+
+printf 'test-build-wiki OK: 7 pages deterministic, links valid, .git preserved, publish-wiki guards verified\n'

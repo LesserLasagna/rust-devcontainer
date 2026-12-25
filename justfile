@@ -22,6 +22,7 @@ check-kit:
     python3 scripts/check-test-conventions.py
     tests/test-labels.sh
     python3 scripts/check-factory-spec.py
+    scripts/test-build-wiki
     tests/lint-workflows.sh
     tests/render.sh
 
@@ -55,6 +56,10 @@ docs:
 # Fail if docs/reference.md is out of date.
 docs-check:
     python3 scripts/generate-docs.py --check
+
+# Generate GitHub Wiki Markdown pages deterministically.
+wiki out=".reports/wiki":
+    scripts/build-wiki {{ out }}
 
 # Run the containerized kit self-test harness (core|lsp|firewall|distribution|lint|all).
 selftest stage="all":
