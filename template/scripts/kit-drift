@@ -5,7 +5,7 @@
 #   scripts/kit-drift            (scripts/preflight.sh runs it)
 #
 # Compares:
-#   .kit-image-digest            version, image and digest the kit released
+#   .kit-image-digest            version, optional kit_version, image and digest
 #   .devcontainer/compose.yaml   the image reference the services run
 #   .copier-answers.yml          `_commit`, the kit release copied or updated to
 #   /etc/rust-devcontainer/version, inside the container: the kit release the
@@ -38,6 +38,8 @@ if [ ! -f "$pins" ]; then
 fi
 value() { sed -n "s/^$1=//p" "$pins" | head -n1; }
 version=$(value version)
+kit_version=$(value kit_version)
+kit_version=${kit_version:-$version}
 image=$(value image)
 digest=$(value digest)
 pinned=$image@$digest
@@ -63,10 +65,10 @@ fi
 
 if [ -f .copier-answers.yml ]; then
   commit=$(sed -n "s/^_commit:[[:space:]]*['\"]\{0,1\}\([^'\"]*\)['\"]\{0,1\}[[:space:]]*$/\1/p" .copier-answers.yml)
-  if [ "${commit#v}" = "$version" ]; then
-    say ok "copier answers at $commit, pins at $version"
+  if [ "${commit#v}" = "$kit_version" ]; then
+    say ok "copier answers at $commit, kit pin at $kit_version"
   else
-    drift+=("copier answers at ${commit:-no _commit}, .kit-image-digest at $version (a partial update, or an untagged kit commit)")
+    drift+=("copier answers at ${commit:-no _commit}, .kit-image-digest kit_version at $kit_version (a partial update, or an untagged kit commit)")
   fi
 else
   say note 'no .copier-answers.yml: copier update cannot track this project'

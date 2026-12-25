@@ -42,12 +42,16 @@ def read_pins(root):
         fields[key.strip()] = value.strip()
 
     version = fields.get("version", "")
+    raw_kit_version = fields.get("kit_version")
+    kit_version = version if raw_kit_version is None else raw_kit_version
     image = fields.get("image", "")
     digest = fields.get("digest", "")
     errors = []
 
     if not SEMVER_RE.match(version):
-        errors.append(f"invalid kit version in {pins_path.name}: {version!r}")
+        errors.append(f"invalid image version in {pins_path.name}: {version!r}")
+    if not SEMVER_RE.match(kit_version):
+        errors.append(f"invalid kit_version in {pins_path.name}: {kit_version!r}")
     if not image or "OWNER" in image:
         errors.append(f"invalid or placeholder image repository in {pins_path.name}: {image!r}")
     if not DIGEST_RE.match(digest):
@@ -68,6 +72,7 @@ def read_pins(root):
     return {
         "ok": len(errors) == 0,
         "version": version,
+        "kit_version": kit_version,
         "image": image,
         "digest": digest,
         "reference": expected_ref,
@@ -182,10 +187,11 @@ def gh_api_json(endpoint):
     return json.loads(proc.stdout)
 
 
-def check_github_release(repo, version):
+def check_github_release(repo, image_version, kit_version=None):
     if not repo:
         return {"ok": False, "status": "failed", "errors": ["could not determine GitHub repository"]}
 
+    effective_kit = kit_version or image_version
     errors = []
     publish_info = {}
     try:
@@ -210,17 +216,20 @@ def check_github_release(repo, version):
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
         errors.append(str(exc))
 
-    tags_info = {"kit_tag": f"v{version}" if version else "", "image_tag": f"image-v{version}" if version else ""}
+    tags_info = {
+        "kit_tag": f"v{effective_kit}" if effective_kit else "",
+        "image_tag": f"image-v{image_version}" if image_version else "",
+    }
     try:
         tags_data = gh_api_json(f"repos/{repo}/tags?per_page=30")
         tag_names = {item.get("name", "") for item in tags_data if isinstance(item, dict)}
-        kit_present = bool(version) and tags_info["kit_tag"] in tag_names
-        image_present = bool(version) and tags_info["image_tag"] in tag_names
+        kit_present = bool(effective_kit) and tags_info["kit_tag"] in tag_names
+        image_present = bool(image_version) and tags_info["image_tag"] in tag_names
         tags_info["kit_tag_present"] = kit_present
         tags_info["image_tag_present"] = image_present
-        if version and not kit_present:
+        if effective_kit and not kit_present:
             errors.append(f"expected kit tag {tags_info['kit_tag']!r} not found")
-        if version and not image_present:
+        if image_version and not image_present:
             errors.append(f"expected image tag {tags_info['image_tag']!r} not found")
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
         errors.append(str(exc))
@@ -251,12 +260,15 @@ def append_step_summary(report):
     manifest = report["manifest"]
     gh = report["github"]
 
+    kit_ver = pins.get("kit_version") or pins.get("version", "-")
+    img_ver = pins.get("version", "-")
+    ver_label = f"v{kit_ver}" if kit_ver == img_ver else f"v{kit_ver} (image v{img_ver})"
     lines.extend(
         [
             "| Check | Status | Details |",
             "| --- | --- | --- |",
             f"| Kit & Compose pins | {'PASS' if pins['ok'] else 'FAIL'} | "
-            f"`v{pins.get('version', '-')}` -> `{pins.get('reference', '-')}` |",
+            f"`{ver_label}` -> `{pins.get('reference', '-')}` |",
         ]
     )
     if manifest["status"] == "skipped":
@@ -320,7 +332,7 @@ def main(argv=None):
 
     if args.check_github:
         repo = detect_repo(root, args.repo)
-        github = check_github_release(repo, pins.get("version", ""))
+        github = check_github_release(repo, pins.get("version", ""), pins.get("kit_version", ""))
     else:
         github = {"ok": True, "status": "skipped", "reason": "--check-github not enabled"}
 
@@ -350,8 +362,10 @@ def main(argv=None):
             if github["status"] == "skipped"
             else f"publish={github['latest_publish_run'].get('conclusion')} ({github['latest_publish_run'].get('head_branch')})"
         )
+        kit_ver = pins.get("kit_version") or pins["version"]
+        ver_label = f"v{kit_ver}" if kit_ver == pins["version"] else f"v{kit_ver} (image v{pins['version']})"
         print(
-            f"release-health OK: kit v{pins['version']} pinned to {pins['reference']} "
+            f"release-health OK: kit {ver_label} pinned to {pins['reference']} "
             f"[manifest={manifest_desc}; {gh_desc}]"
         )
         return 0
