@@ -220,4 +220,79 @@ for component in ("kit", "image", "release"):
     assert not unknown_alert, f"manage-alert-issue ({component}): non-canonical labels: {unknown_alert}"
 PY
 
-printf 'labels test OK: catalog, audit-labels, sync-labels, and repo references verified\n'
+# 7. Offline unit tests for scripts/pr-labels.py.
+assert_pr_labels() {
+  local case_name=$1
+  local expected=$2
+  shift 2
+  local actual
+  actual=$(python3 scripts/pr-labels.py --json "$@")
+  if [ "$actual" != "$expected" ]; then
+    printf 'FAIL [pr-labels %s]: expected %s, got %s\n' "$case_name" "$expected" "$actual" >&2
+    exit 1
+  fi
+}
+
+assert_pr_labels "feat + image/lsp/template" \
+  '["area: image", "area: lsp", "area: template", "type: feature"]' \
+  --title 'feat(lsp): add workspace symbol search' \
+  --files image/rust-lsp/main.go template/.mcp.json
+
+assert_pr_labels "fix + firewall/template" \
+  '["area: firewall", "area: template", "type: bug"]' \
+  --title 'fix(firewall): restrict port 53 egress' \
+  --files template/.devcontainer/firewall/init-firewall.sh
+
+assert_pr_labels "docs + all doc surfaces" \
+  '["area: docs", "type: docs"]' \
+  --title 'docs: update release recovery runbook' \
+  --files docs/runbooks/image-release-recovery.md README.md AGENTS.md .claude/skills/kit-maintenance/SKILL.md
+
+assert_pr_labels "chore(security) -> type: security" \
+  '["area: ci", "type: security"]' \
+  --title 'chore(security): enable push protection' \
+  --files .github/workflows/pr-review.yml
+
+assert_pr_labels "security prefix + copier.yml" \
+  '["area: template", "type: security"]' \
+  --title 'security: isolate cargo home' \
+  --files copier.yml
+
+assert_pr_labels "breaking feat(scope)!:" \
+  '["area: template", "breaking", "type: feature"]' \
+  --title 'feat(template)!: drop legacy answer key' \
+  --files template/.kit-image-digest
+
+assert_pr_labels "breaking feat!:" \
+  '["area: template", "breaking", "type: feature"]' \
+  --title 'feat!: drop legacy answer key' \
+  --files template/.kit-image-digest
+
+assert_pr_labels "ops(ci) + ci files" \
+  '["area: ci", "type: chore"]' \
+  --title 'ops(ci): wire automated PR labeling' \
+  --files scripts/pr-labels.py tests/test-labels.sh .githooks/pre-commit justfile
+
+assert_pr_labels "factory area" \
+  '["area: factory", "type: feature"]' \
+  --title 'feat(factory): add Open Factory Spec manifest' \
+  --files factory/factory.yaml
+
+assert_pr_labels "unknown prefix fallback" \
+  '[]' \
+  --title 'WIP experimental change' \
+  --files LICENSE
+
+assert_pr_labels "strict catalog membership filter" \
+  '["area: ci"]' \
+  --labels-file "$tmp/min.tsv" \
+  --title 'feat!(factory): big change' \
+  --files factory/factory.yaml scripts/pr-labels.py
+
+plain_out=$(python3 scripts/pr-labels.py --title 'chore(ci): auto-label' --files .github/workflows/pr-review.yml)
+if [ "$plain_out" != $'area: ci\ntype: chore' ]; then
+  printf 'FAIL [pr-labels newline output]: unexpected output:\n%s\n' "$plain_out" >&2
+  exit 1
+fi
+
+printf 'labels test OK: catalog, audit-labels, sync-labels, pr-labels, and repo references verified\n'

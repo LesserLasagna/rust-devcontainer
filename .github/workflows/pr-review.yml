@@ -5,6 +5,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
   pull-requests: write
 
 jobs:
@@ -36,3 +37,21 @@ jobs:
           gh api -X POST "repos/${REPO}/pulls/${PR_NUMBER}/reviews" \
             -f event=COMMENT \
             -F "body=@${RUNNER_TEMP}/pr-review.md" >/dev/null
+      - name: Apply canonical PR labels
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          labels_json=$(python3 scripts/pr-labels.py \
+            --title "${PR_TITLE}" \
+            --base "${BASE_SHA}" \
+            --head "${HEAD_SHA}" \
+            --json)
+          if [ "${labels_json}" != "[]" ]; then
+            printf '{"labels":%s}\n' "${labels_json}" \
+              | gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/labels" --input - >/dev/null
+          fi
