@@ -132,6 +132,23 @@ core() {
 
   mkdir -p "$bad"
   (cd "$good" && tar --exclude=./.git -cf - .) | tar -xf - -C "$bad"
+
+  # Extensionless shell scripts must reach shellcheck via shebang detection.
+  cat <<'EOF' >"$bad/scripts/bad-helper"
+#!/usr/bin/env bash
+set -euo pipefail
+echo $1
+EOF
+  chmod +x "$bad/scripts/bad-helper"
+  expect bad-extensionless-shell-fails-shellcheck 1 'shellcheck +FAIL' bad-shell \
+    "$bad/scripts/in-container" --no-fetch just gate
+  if grep -q 'bad-helper' "$work/bad-shell.log" && grep -q 'SC2086' "$work/bad-shell.log"; then
+    pass 'bad-extensionless-shell-names-sc2086'
+  else
+    fail 'bad-extensionless-shell-names-sc2086'
+  fi
+  rm -f "$bad/scripts/bad-helper"
+
   sed -i -f "$kit/tests/sample-crate/bad.sed" "$bad/src/lib.rs"
   if [ "$(diff "$good/src/lib.rs" "$bad/src/lib.rs" | grep -c '^>')" = 1 ]; then
     pass 'bad-variant-is-one-line'
