@@ -11,10 +11,12 @@ fi
 
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
-mkdir "$scratch/kit" "$scratch/deps"
+mkdir -p "$scratch/kit" "$scratch/deps" "$scratch/projects"
 # A filesystem snapshot tests this checkout instead of falling back to a kit tag.
 cp -R -- "$root/copier.yml" "$root/template" "$scratch/kit/"
-cp -R -- "$root/tests/sample-crate" "$scratch/project"
+for variant in default nolsp firewall; do
+  cp -R -- "$root/tests/sample-crate" "$scratch/projects/$variant"
+done
 container=(--rm --read-only --cap-drop ALL --security-opt no-new-privileges
   --tmpfs '/tmp:rw,nosuid,nodev,noexec' --user "$(id -u):$(id -g)" --env HOME=/tmp)
 
@@ -27,7 +29,7 @@ docker run -i "${container[@]}" --pull=never --network none \
   --env PYTHONPATH=/deps --env PYTHONDONTWRITEBYTECODE=1 \
   --mount "type=bind,src=$scratch/deps,dst=/deps,readonly" \
   --mount "type=bind,src=$scratch/kit,dst=/kit,readonly" \
-  --mount "type=bind,src=$scratch/project,dst=/project" \
+  --mount "type=bind,src=$scratch/projects,dst=/projects" \
   "$image" python - <<'PY'
 import json
 import os
@@ -38,42 +40,116 @@ import sys
 
 import yaml
 
-subprocess.run(
-    [sys.executable, "-m", "copier", "copy", "--defaults", "--skip-tasks",
-     "--data", "project_name=Render Smoke", "/kit", "/project"],
-    check=True,
+VARIANTS = (
+    ("default", "Render Default", "render-default", [], True, False),
+    ("nolsp", "Render NoLSP", "render-nolsp", ["--data", "with_lsp=false"], False, False),
+    ("firewall", "Render Firewall", "render-firewall", ["--data", "with_firewall=true"], True, True),
 )
+JINJA_RE = re.compile(r"\{\{|\{%")
+JINJA_SKIP = {"justfile", ".github/workflows/gate.yml"}
 
-project = Path("/project")
 
-
-def require(condition, message):
+def require(condition, variant, message):
     if not condition:
-        sys.exit(f"render smoke: {message}")
+        sys.exit(f"render smoke ({variant}): {message}")
 
 
-def read(name):
+def read(project, variant, name):
     file = project / name
-    require(file.is_file(), f"missing {name}")
+    require(file.is_file(), variant, f"missing {name}")
     return file.read_text(encoding="utf-8")
 
 
-gate = project / "scripts/gate"
-require(gate.is_file() and os.access(gate, os.X_OK), "missing or non-executable scripts/gate")
-answers = yaml.safe_load(read(".copier-answers.yml"))
-require(answers["project_name"] == "Render Smoke", "project name was not saved in Copier answers")
-devcontainer = json.loads("\n".join(
-    line for line in read(".devcontainer/devcontainer.json").splitlines()
-    if not line.lstrip().startswith("//")
-))
-require(devcontainer["dockerComposeFile"] == ["compose.yaml"] and devcontainer["service"] == "dev",
-        "devcontainer does not reference the generated Compose dev service")
-compose = yaml.safe_load(read(".devcontainer/compose.yaml"))
-require(compose["name"] == "render-smoke", "Compose name did not render as render-smoke")
-image = re.fullmatch(r"\$\{RDC_IMAGE:-([^@]+@sha256:[0-9a-f]{64})\}", compose["services"]["dev"]["image"])
-require(image is not None, "Compose dev service does not default to a digest-pinned image")
-pins = dict(line.split("=", 1) for line in read(".kit-image-digest").splitlines()
-            if line and not line.startswith("#"))
-require(image[1] == f"{pins['image']}@{pins['digest']}", "Compose image and .kit-image-digest disagree")
-print("render smoke: Copier answers, devcontainer, pinned Compose image, and executable gate OK")
+for variant, project_name, slug, extra_args, with_lsp, with_firewall in VARIANTS:
+    project = Path("/projects") / variant
+    subprocess.run(
+        [
+            sys.executable, "-m", "copier", "copy", "--defaults", "--skip-tasks",
+            "--data", f"project_name={project_name}", *extra_args, "/kit", str(project),
+        ],
+        check=True,
+    )
+
+    gate = project / "scripts/gate"
+    require(gate.is_file() and os.access(gate, os.X_OK), variant, "missing or non-executable scripts/gate")
+
+    answers = yaml.safe_load(read(project, variant, ".copier-answers.yml"))
+    require(answers["project_name"] == project_name, variant, "project name was not saved in Copier answers")
+
+    devcontainer = json.loads("\n".join(
+        line for line in read(project, variant, ".devcontainer/devcontainer.json").splitlines()
+        if not line.lstrip().startswith("//")
+    ))
+    require(
+        devcontainer["name"] == slug
+        and devcontainer["dockerComposeFile"] == ["compose.yaml"]
+        and devcontainer["service"] == "dev",
+        variant,
+        "devcontainer does not reference the generated Compose dev service",
+    )
+
+    compose_text = read(project, variant, ".devcontainer/compose.yaml")
+    compose = yaml.safe_load(compose_text)
+    require(compose["name"] == slug, variant, f"Compose name did not render as {slug}")
+    image_match = re.fullmatch(
+        r"\$\{RDC_IMAGE:-([^@]+@sha256:[0-9a-f]{64})\}",
+        compose["services"]["dev"]["image"],
+    )
+    require(image_match is not None, variant, "Compose dev service does not default to a digest-pinned image")
+    pins = dict(
+        line.split("=", 1) for line in read(project, variant, ".kit-image-digest").splitlines()
+        if line and not line.startswith("#")
+    )
+    require(
+        image_match[1] == f"{pins['image']}@{pins['digest']}",
+        variant,
+        "Compose image and .kit-image-digest disagree",
+    )
+
+    leftover = []
+    for path in sorted(project.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        rel = path.relative_to(project).as_posix()
+        if rel in JINJA_SKIP:
+            continue
+        if JINJA_RE.search(path.read_text(encoding="utf-8", errors="replace")):
+            leftover.append(rel)
+    require(not leftover, variant, f"leftover Jinja markers in: {', '.join(leftover[:5])}")
+
+    agents_text = read(project, variant, "AGENTS.md")
+    if with_lsp:
+        require((project / ".mcp.json").is_file(), variant, "missing .mcp.json")
+        require((project / "scripts/rust-lsp").is_file(), variant, "missing scripts/rust-lsp")
+    else:
+        require(not (project / ".mcp.json").exists(), variant, ".mcp.json present with with_lsp=false")
+        require(not (project / "scripts/rust-lsp").exists(), variant, "scripts/rust-lsp present with with_lsp=false")
+        require("rust-lsp" not in compose_text, variant, "rust-lsp present in compose.yaml with with_lsp=false")
+        require("Code intelligence" not in agents_text, variant, "Code intelligence present in AGENTS.md with with_lsp=false")
+
+    fw_compose = project / ".devcontainer/compose.firewall.yaml"
+    fw_dir = project / ".devcontainer/firewall"
+    if with_firewall:
+        require(fw_compose.is_file(), variant, "missing .devcontainer/compose.firewall.yaml")
+        require((fw_dir / "Dockerfile").is_file(), variant, "missing .devcontainer/firewall/Dockerfile")
+        init_fw = fw_dir / "init-firewall.sh"
+        require(init_fw.is_file() and os.access(init_fw, os.X_OK), variant, "missing or non-executable init-firewall.sh")
+    else:
+        require(not fw_compose.exists(), variant, "compose.firewall.yaml present with with_firewall=false")
+        require(not fw_dir.exists(), variant, "firewall directory present with with_firewall=false")
+
+print("render smoke: all 3 Copier variants (default, nolsp, firewall) rendered and verified OK")
 PY
+
+for variant in default nolsp firewall; do
+  docker compose -f "$scratch/projects/$variant/.devcontainer/compose.yaml" config -q
+done
+docker compose \
+  -f "$scratch/projects/firewall/.devcontainer/compose.yaml" \
+  -f "$scratch/projects/firewall/.devcontainer/compose.firewall.yaml" \
+  config -q
+docker compose \
+  -f "$scratch/projects/default/.devcontainer/compose.yaml" \
+  -f "$scratch/projects/default/.devcontainer/compose.debug.yaml" \
+  config -q
+printf 'render smoke: Compose configs (default, nolsp, firewall, debug) valid OK\n'
