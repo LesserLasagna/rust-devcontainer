@@ -11,6 +11,7 @@ permissions:
 jobs:
   audit-labels:
     name: Audit issue labels
+    if: github.event.issue.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

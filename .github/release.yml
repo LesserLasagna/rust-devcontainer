@@ -22,8 +22,6 @@ changelog:
     - title: Documentation
       labels:
         - "type: docs"
-        - "area: docs"
-        - documentation
     - title: CI & Maintenance
       labels:
         - "type: chore"
