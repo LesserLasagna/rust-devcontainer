@@ -12,7 +12,7 @@ Run `python3 scripts/check-release-health.py` (add `--check-github` when `gh`
 is authenticated, or `--offline` without registry access) to verify that
 `template/.kit-image-digest` and `template/.devcontainer/compose.yaml.jinja`
 agree, the pinned OCI manifest resolves on GHCR, and the latest `publish.yml`
-run and release tags (`vX.Y.Z`, `image-vX.Y.Z`) are healthy.
+run and release tags (`v<kit_version>`, `image-v<version>`) are healthy.
 
 The weekly [scheduled health monitor](../../.github/workflows/health-monitor.yml)
 (`workflow_dispatch` also supported) runs both kit checks and image/release
@@ -34,8 +34,11 @@ manifest is missing.
 Use the normal [maintainer release workflow](../../README.md#releasing-the-kit-maintainer)
 for a reviewed replacement. [`scripts/release`](../../scripts/release) writes both template pins
 and runs the core self-test against the exact replacement digest before the
-kit tag is distributed. Do not move a tag or substitute an old digest under
-a new kit version: the image carries the version that built it.
+kit tag is distributed. For a template-only release that intentionally retains
+an earlier verified image digest, pass `--kit-version <kit-version>` so
+`template/.kit-image-digest` keeps `version=<image-version>` alongside
+`kit_version=<kit-version>`. Do not move a tag or substitute an old digest under
+a new image `version`: the image carries the `version` that built it.
 
 ## Find the last known-good pair
 

@@ -354,6 +354,39 @@ distribution() {
   git -C "$good" checkout -q -- .devcontainer/compose.yaml
   expect kit-drift-consistent-after-update 0 'running image built for kit 0.2.0' drift-ok2 \
     drift "$good" 0.2.0 strict
+  # Backward compatibility: a legacy .kit-image-digest without kit_version falls back to version.
+  sed -i '/^kit_version=/d' "$good/.kit-image-digest"
+  expect kit-drift-legacy-without-kit-version 0 'kit pin at 0\.2\.0' drift-legacy \
+    drift "$good" 0.2.0 strict
+  git -C "$good" checkout -q -- .kit-image-digest
+
+  # A template-only release v0.2.1 that retains the 0.2.0 image and digest.
+  printf '# kit 0.2.1 template-only marker\n' >>"$fixture/template/scripts/check"
+  "$fixture/scripts/release" 0.2.0 "$digest_b" --kit-version 0.2.1 --no-test >/dev/null
+  git -C "$fixture" add -A
+  git "${git_id[@]}" -C "$fixture" commit -q -m 'chore(release): prepare template release 0.2.1 (image 0.2.0)'
+  git "${git_id[@]}" -C "$fixture" tag -a v0.2.1 -m v0.2.1
+
+  expect copier-update-template-only-runs 0 '' update-template-only copier_in "$good" update --defaults
+  if grep -q '^_commit: v0.2.1$' "$good/.copier-answers.yml" \
+    && grep -q 'kit 0.2.1 template-only marker' "$good/scripts/check" \
+    && grep -qx 'version=0.2.0' "$good/.kit-image-digest" \
+    && grep -qx 'kit_version=0.2.1' "$good/.kit-image-digest" \
+    && grep -qx "digest=$digest_b" "$good/.kit-image-digest"; then
+    pass copier-update-template-only-pins
+  else
+    fail copier-update-template-only-pins 'template-only update did not set kit_version=0.2.1 with image version=0.2.0'
+  fi
+  git -C "$good" add -A
+  git "${git_id[@]}" -C "$good" commit -q --no-verify -m 'chore: update the kit to v0.2.1'
+
+  expect kit-drift-template-only-passes 0 'kit pin at 0\.2\.1' drift-template-only-ok \
+    drift "$good" 0.2.0 strict
+  expect kit-drift-template-only-flags-old-image 1 'built for kit 0.1.0, project pinned to 0.2.0' \
+    drift-template-only-old-image drift "$good" 0.1.0 strict
+  sed -i 's/^_commit: v0\.2\.1$/_commit: v0.2.0/' "$good/.copier-answers.yml"
+  expect kit-drift-template-only-flags-wrong-commit 1 'copier answers at v0\.2\.0, \.kit-image-digest kit_version at 0\.2\.1' \
+    drift-template-only-commit drift "$good" 0.2.0 strict
   git -C "$good" checkout -q -- . 2>/dev/null || true
 
   # The default answers (no firewall) and with_lsp=false: rendered cleanly,

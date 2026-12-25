@@ -2,7 +2,7 @@
 # Pin a published image release into the template, prove it, and print the
 # git commands that finish the release. Commits, tags and pushes nothing.
 #
-#   scripts/release VERSION [DIGEST] [--image REPO] [--no-test]
+#   scripts/release VERSION [DIGEST] [--kit-version KVER] [--image REPO] [--no-test]
 #
 # The release has two tags, so the template never points at itself:
 #   1. `image-vVERSION` (pushed by you) makes .github/workflows/publish.yml
@@ -11,7 +11,9 @@
 #   2. This script writes REPO@DIGEST into template/.kit-image-digest and
 #      template/.devcontainer/compose.yaml.jinja, runs the self-test's core
 #      stage against that exact image, and prints the commit and the
-#      template tag `vVERSION` to put on it. Projects follow `vVERSION`.
+#      template tag `vKVER` (defaulting to `vVERSION`) to put on it.
+#      Pass --kit-version KVER for a template-only release that retains an
+#      earlier image VERSION and digest. Projects follow `vKVER`.
 #
 # DIGEST defaults to the registry's digest of REPO:VERSION (network, and
 # `docker login ghcr.io` for a private image). REPO defaults to the image in
@@ -26,9 +28,13 @@ kit=$(cd "$(dirname "$0")/.." && pwd)
 pins=$kit/template/.kit-image-digest
 compose=$kit/template/.devcontainer/compose.yaml.jinja
 
-version='' digest='' repo='' test=1
+version='' kit_version='' digest='' repo='' test=1
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --kit-version)
+      kit_version=${2:?--kit-version needs a SemVer version}
+      shift 2
+      ;;
     --image)
       repo=${2:?--image needs a repository}
       shift 2
@@ -38,7 +44,7 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     -h | --help)
-      sed -n '2,22p' "$0"
+      sed -n '2,21p' "$0"
       exit 0
       ;;
     -*)
@@ -56,7 +62,12 @@ while [ "$#" -gt 0 ]; do
 done
 
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-  printf 'usage: scripts/release X.Y.Z [sha256:DIGEST] [--image REPO] [--no-test]\n' >&2
+  printf 'usage: scripts/release X.Y.Z [sha256:DIGEST] [--kit-version KVER] [--image REPO] [--no-test]\n' >&2
+  exit 2
+}
+[ -n "$kit_version" ] || kit_version=$version
+[[ "$kit_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+  printf 'release: --kit-version must be SemVer X.Y.Z, not %s\n' "$kit_version" >&2
   exit 2
 }
 [ -n "$repo" ] || repo=$(sed -n 's/^image=//p' "$pins")
@@ -79,13 +90,18 @@ ref=$repo@$digest
 # The two pins, rewritten in place; anything else in either file is kept.
 sed -i -e "s|^version=.*|version=$version|" -e "s|^image=.*|image=$repo|" \
   -e "s|^digest=.*|digest=$digest|" "$pins"
+if grep -q '^kit_version=' "$pins"; then
+  sed -i "s|^kit_version=.*|kit_version=$kit_version|" "$pins"
+else
+  sed -i "/^version=/a kit_version=$kit_version" "$pins"
+fi
 sed -i "s|^\(  image: \${RDC_IMAGE:-\)[^}]*}|\1$ref}|" "$compose"
 grep -qF "image: \${RDC_IMAGE:-$ref}" "$compose" || {
   printf 'release: could not write the image line in %s\n' "$compose" >&2
   exit 1
 }
-rdc_log INFO release "pinned ${ref} (kit ${version})"
-printf 'release: pinned %s (kit %s)\n' "$ref" "$version"
+rdc_log INFO release "pinned ${ref} (image ${version}, kit ${kit_version})"
+printf 'release: pinned %s (image %s, kit %s)\n' "$ref" "$version" "$kit_version"
 
 if [ "$test" = 1 ]; then
   rdc_log INFO release "running self-test (core) against ${ref}"
@@ -93,12 +109,17 @@ if [ "$test" = 1 ]; then
   RDC_IMAGE=$ref "$kit/tests/run.sh" core
 fi
 
+commit_msg="chore(release): pin image $version"
+if [ "$kit_version" != "$version" ]; then
+  commit_msg="chore(release): prepare template release $kit_version (image $version)"
+fi
+
 cat <<EOF
 
 Review, then finish the release:
 
   git -C '$kit' add template/.kit-image-digest template/.devcontainer/compose.yaml.jinja
-  git -C '$kit' commit -m 'chore(release): pin image $version'
-  git -C '$kit' tag -a 'v$version' -m 'v$version'
-  git -C '$kit' push origin HEAD 'v$version'
+  git -C '$kit' commit -m '$commit_msg'
+  git -C '$kit' tag -a 'v$kit_version' -m 'v$kit_version'
+  git -C '$kit' push origin HEAD 'v$kit_version'
 EOF
