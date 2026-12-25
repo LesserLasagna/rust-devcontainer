@@ -1,0 +1,289 @@
+#!/usr/bin/env bash
+# Deterministically generate GitHub Wiki pages from repository documentation.
+#
+# Usage: scripts/build-wiki [OUT_DIR]
+set -euo pipefail
+
+caller_pwd=$(pwd)
+top=$(cd "$(dirname "$0")/.." && pwd)
+cd "$top"
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/build-wiki [OUT_DIR]
+
+Generates deterministic GitHub Wiki Markdown pages (_Sidebar.md, Home.md,
+Getting-Started.md, Security-and-Sandbox.md, Maintainer-Guide.md,
+Pin-Reference.md, Release-and-Recovery.md) from README.md, AGENTS.md,
+docs/reference.md, docs/runbooks/image-release-recovery.md, and
+factory/README.md, pruning stale top-level .md files while preserving .git/.
+
+Default OUT_DIR: .reports/wiki
+EOF
+}
+
+resolve_canonical_path() {
+  local target=$1
+  if command -v realpath >/dev/null 2>&1; then
+    realpath -m "$target"
+    return
+  fi
+  if [ -e "$target" ]; then
+    (cd -P "$target" 2>/dev/null && pwd -P) || printf '%s\n' "$target"
+  else
+    local base parent
+    base=$(basename "$target")
+    parent=$(dirname "$target")
+    if [ -d "$parent" ]; then
+      printf '%s/%s\n' "$(cd -P "$parent" && pwd -P)" "$base"
+    else
+      printf '%s\n' "$target"
+    fi
+  fi
+}
+
+out_dir="$top/.reports/wiki"
+case "${1:-}" in
+  --help|-h)
+    usage
+    exit 0
+    ;;
+  -*)
+    printf 'build-wiki: unknown option: %s\n' "$1" >&2
+    usage >&2
+    exit 2
+    ;;
+  '')
+    ;;
+  *)
+    if [ "$#" -gt 1 ]; then
+      printf 'build-wiki: expected at most one positional argument (OUT_DIR)\n' >&2
+      usage >&2
+      exit 2
+    fi
+    case "$1" in
+      /*) out_dir=$1 ;;
+      *) out_dir="$caller_pwd/$1" ;;
+    esac
+    ;;
+esac
+
+for required in \
+  README.md \
+  AGENTS.md \
+  docs/reference.md \
+  docs/runbooks/image-release-recovery.md \
+  factory/README.md; do
+  if [ ! -f "$required" ]; then
+    printf 'build-wiki: missing required source file: %s\n' "$required" >&2
+    exit 1
+  fi
+done
+
+top_real=$(cd -P "$top" && pwd -P)
+out_real=$(resolve_canonical_path "$out_dir")
+if [ "$out_real" = "$top_real" ]; then
+  printf 'build-wiki: refusing to write wiki output into source checkout root (%s)\n' "$out_dir" >&2
+  exit 2
+fi
+case "$out_real" in
+  "$top_real/docs" | "$top_real/docs/"* | \
+  "$top_real/image" | "$top_real/image/"* | \
+  "$top_real/template" | "$top_real/template/"* | \
+  "$top_real/scripts" | "$top_real/scripts/"* | \
+  "$top_real/tests" | "$top_real/tests/"* | \
+  "$top_real/tools" | "$top_real/tools/"* | \
+  "$top_real/.github" | "$top_real/.github/"* | \
+  "$top_real/factory" | "$top_real/factory/"*)
+    printf 'build-wiki: refusing to write wiki output inside tracked source directory (%s)\n' "$out_dir" >&2
+    exit 2
+    ;;
+esac
+if [ -d "$out_dir" ]; then
+  if [ -f "$out_dir/README.md" ] || [ -f "$out_dir/copier.yml" ] || [ -f "$out_dir/AGENTS.md" ]; then
+    printf 'build-wiki: refusing to prune destination containing source documents (%s)\n' "$out_dir" >&2
+    exit 2
+  fi
+fi
+
+mkdir -p "$out_dir"
+find "$out_dir" -maxdepth 1 -type f -name '*.md' -delete
+
+python3 - "$top" "$out_dir" <<'PY'
+from pathlib import Path, PurePosixPath
+import posixpath
+import re
+import sys
+from urllib.parse import urlsplit
+
+root = Path(sys.argv[1]).resolve()
+out_dir = Path(sys.argv[2])
+BLOB_BASE = "https://github.com/LesserLasagna/rust-devcontainer/blob/main/"
+FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+LINK_RE = re.compile(r"(\[[^\]]+\]\()([^)\s]+)(\))")
+
+
+def rewrite_links(text, source_rel):
+    source_dir = str(PurePosixPath(source_rel).parent)
+    out_lines = []
+    fence = ""
+    for line in text.splitlines():
+        marker = FENCE_RE.match(line)
+        if marker:
+            if not fence:
+                fence = marker.group(1)
+            elif marker.group(1).startswith(fence):
+                fence = ""
+            out_lines.append(line)
+            continue
+        if fence:
+            out_lines.append(line)
+            continue
+
+        def repl(match):
+            prefix, target, suffix = match.groups()
+            parsed = urlsplit(target)
+            if parsed.scheme or parsed.netloc:
+                return match.group(0)
+            if not parsed.path:
+                rel = source_rel
+            else:
+                joined = parsed.path if source_dir == "." else f"{source_dir}/{parsed.path}"
+                rel = posixpath.normpath(joined).lstrip("/")
+            frag = f"#{parsed.fragment}" if parsed.fragment else ""
+            return f"{prefix}{BLOB_BASE}{rel}{frag}{suffix}"
+
+        out_lines.append(LINK_RE.sub(repl, line))
+    return "\n".join(out_lines) + "\n"
+
+
+def read_rewritten(rel):
+    return rewrite_links((root / rel).read_text(encoding="utf-8"), rel)
+
+
+def extract_section(text, heading, include_heading=True):
+    lines = text.splitlines()
+    start = None
+    for idx, line in enumerate(lines):
+        if line == f"## {heading}":
+            start = idx
+            break
+    if start is None:
+        raise RuntimeError(f"missing expected section '## {heading}'")
+    end = len(lines)
+    for idx in range(start + 1, len(lines)):
+        if lines[idx].startswith("## "):
+            end = idx
+            break
+    selected = lines[start:end] if include_heading else lines[start + 1 : end]
+    while selected and not selected[0].strip():
+        selected.pop(0)
+    while selected and not selected[-1].strip():
+        selected.pop()
+    return "\n".join(selected) + "\n"
+
+
+def extract_intro(text):
+    lines = text.splitlines()
+    out = []
+    for line in lines:
+        if line.startswith("# "):
+            continue
+        if line.startswith("## "):
+            break
+        out.append(line)
+    while out and not out[0].strip():
+        out.pop(0)
+    while out and not out[-1].strip():
+        out.pop()
+    return "\n".join(out) + "\n"
+
+
+def demote_h1(text, new_h2=None):
+    lines = text.splitlines()
+    if lines and lines[0].startswith("# "):
+        if new_h2:
+            lines[0] = f"## {new_h2}"
+        else:
+            lines.pop(0)
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    return "\n".join(lines).rstrip() + "\n"
+
+
+readme = read_rewritten("README.md")
+agents = read_rewritten("AGENTS.md")
+reference = read_rewritten("docs/reference.md")
+runbook = read_rewritten("docs/runbooks/image-release-recovery.md")
+factory_readme = read_rewritten("factory/README.md")
+
+pages = {}
+
+pages["_Sidebar.md"] = """### rust-devcontainer Wiki
+
+- [[Home]]
+- [[Getting Started|Getting-Started]]
+- [[Security & Sandbox|Security-and-Sandbox]]
+- [[Maintainer Guide|Maintainer-Guide]]
+- [[Pin Reference|Pin-Reference]]
+- [[Release & Recovery|Release-and-Recovery]]
+
+### Links
+
+- [GitHub Repository](https://github.com/LesserLasagna/rust-devcontainer)
+- [GitHub Releases](https://github.com/LesserLasagna/rust-devcontainer/releases)
+- [Issue Tracker](https://github.com/LesserLasagna/rust-devcontainer/issues)
+"""
+
+pages["Home.md"] = (
+    "# rust-devcontainer Wiki\n\n"
+    + extract_intro(readme)
+    + "\n## Wiki Navigation\n\n"
+    + "- **[[Getting Started|Getting-Started]]** — Install the Copier kit, update consumer projects, detect drift, and run `just gate`.\n"
+    + "- **[[Security & Sandbox|Security-and-Sandbox]]** — Container hardening, read-only offline `gate` and `rust-lsp`, opt-in firewall, self-test harness, and known limits.\n"
+    + "- **[[Maintainer Guide|Maintainer-Guide]]** — Repository setup, fast PR checks, coding boundaries, and Open Factory Spec conventions.\n"
+    + "- **[[Pin Reference|Pin-Reference]]** — Generated table of Copier options, pinned OCI digests, `image/tools.lock` checksums, and verification jobs.\n"
+    + "- **[[Release & Recovery|Release-and-Recovery]]** — Two-tag release workflow, rollback pins, and live release health monitoring.\n\n"
+    + extract_section(readme, "What each file does")
+)
+
+pages["Getting-Started.md"] = (
+    "# Getting Started\n\n"
+    + extract_section(readme, "Quick start (a project)")
+    + "\n"
+    + extract_section(readme, "Gate")
+)
+
+pages["Security-and-Sandbox.md"] = (
+    "# Security & Sandbox\n\n"
+    + extract_section(readme, "Security model")
+    + "\n"
+    + extract_section(readme, "Self-test")
+    + "\n"
+    + extract_section(readme, "Known limits")
+)
+
+pages["Maintainer-Guide.md"] = (
+    "# Maintainer Guide\n\n"
+    + demote_h1(agents)
+    + "\n"
+    + demote_h1(factory_readme, "Open Factory Spec (`factory/`)")
+)
+
+pages["Pin-Reference.md"] = (
+    "# Pin & Configuration Reference\n\n"
+    + demote_h1(reference)
+)
+
+pages["Release-and-Recovery.md"] = (
+    "# Release & Recovery\n\n"
+    + extract_section(readme, "Releasing the kit (maintainer)")
+    + "\n"
+    + demote_h1(runbook, "Image Release Recovery Runbook")
+)
+
+for name, content in sorted(pages.items()):
+    (out_dir / name).write_text(content, encoding="utf-8", newline="\n")
+
+print(f"build-wiki: generated {len(pages)} wiki pages in {out_dir}")
+PY

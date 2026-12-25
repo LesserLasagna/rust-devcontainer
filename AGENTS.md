@@ -15,8 +15,8 @@ First builds need network access for base images and pinned dependencies.
   is a quick host check if ShellCheck is installed. Include any other changed
   shell files in the check.
 - Fast PR checks: run `tests/render.sh`, `tests/test-labels.sh`,
-  `tests/lint-workflows.sh`, `tests/lint-dockerfiles.sh`,
-  `python3 scripts/check-large-files.py`,
+  `scripts/test-build-wiki`, `tests/lint-workflows.sh`,
+  `tests/lint-dockerfiles.sh`, `python3 scripts/check-large-files.py`,
   `python3 scripts/check-factory-spec.py`, and
   `python3 scripts/generate-docs.py --check` locally without building the
   toolchain image (or `just check` / `just docs` via the root `justfile`, and

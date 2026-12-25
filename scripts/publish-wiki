@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Publish generated rust-devcontainer Wiki pages safely from refs/heads/main only.
+# Reads configuration from environment variables set by .github/workflows/wiki.yml.
+set -euo pipefail
+
+top=$(cd "$(dirname "$0")/.." && pwd)
+cd "$top"
+
+token=${GH_TOKEN:-}
+repo=${REPO:-LesserLasagna/rust-devcontainer}
+event_name=${EVENT_NAME:-push}
+source_ref=${SOURCE_REF:-refs/heads/main}
+source_sha=${SOURCE_SHA:-}
+git_bin=${GIT_BIN:-git}
+build_wiki_bin=${BUILD_WIKI_BIN:-$top/scripts/build-wiki}
+source_url=${SOURCE_REMOTE_URL:-https://github.com/${repo}.git}
+wiki_url=${WIKI_REMOTE_URL:-https://github.com/${repo}.wiki.git}
+bootstrap_url="https://github.com/${repo}/wiki/_new"
+
+if [ -z "$token" ]; then
+  printf '::error::GH_TOKEN is required to publish the GitHub Wiki.\n' >&2
+  exit 1
+fi
+
+if [ "$source_ref" != "refs/heads/main" ]; then
+  printf '::error::Refusing to publish Wiki from non-main ref %s (only refs/heads/main may publish).\n' "$source_ref" >&2
+  exit 1
+fi
+
+if [ -z "$source_sha" ]; then
+  printf '::error::SOURCE_SHA is required to verify live main freshness.\n' >&2
+  exit 1
+fi
+
+auth_header=$(printf 'x-access-token:%s' "$token" | base64 -w0)
+git_auth() {
+  GIT_TERMINAL_PROMPT=0 "$git_bin" \
+    -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth_header" \
+    "$@"
+}
+
+write_summary() {
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+  fi
+}
+
+workdir=$(mktemp -d)
+trap 'rm -rf "$workdir"' EXIT
+
+main_head=$(git_auth ls-remote --exit-code "$source_url" refs/heads/main | awk 'NR == 1 { print $1 }')
+if [ -z "$main_head" ]; then
+  printf '::error::Unable to resolve live refs/heads/main SHA from %s.\n' "$source_url" >&2
+  exit 1
+fi
+
+if [ "$source_sha" != "$main_head" ]; then
+  printf '::notice::Source commit %s is superseded by %s on main; skipping stale Wiki publish.\n' \
+    "${source_sha:0:7}" "${main_head:0:7}"
+  exit 0
+fi
+
+wiki_dir="$workdir/wiki"
+clone_err="$workdir/clone.err"
+if ! git_auth clone --depth 1 "$wiki_url" "$wiki_dir" 2>"$clone_err"; then
+  cat "$clone_err" >&2 || true
+  if grep -qiE 'authentication failed|permission denied|could not read|returned error: 401|returned error: 403|returned error: 5[0-9]{2}|timed out|connection refused|could not resolve host' "$clone_err"; then
+    printf '::error::Failed to clone %s due to authentication, network, or server error.\n' "$wiki_url" >&2
+    exit 1
+  fi
+  if grep -qiE 'repository not found|repository .* not found' "$clone_err"; then
+    write_summary "### GitHub Wiki Bootstrap Required"
+    write_summary ""
+    write_summary "The Wiki Git repository (\`${wiki_url}\`) has not been initialized yet."
+    write_summary "Create the first Wiki page once in the GitHub UI at ${bootstrap_url} to enable automatic publishing on pushes to \`main\`."
+    if [ "$event_name" = "workflow_dispatch" ]; then
+      printf '::error::Wiki repository %s is not initialized yet. Create the first Wiki page at %s before dispatching.\n' "$wiki_url" "$bootstrap_url" >&2
+      exit 1
+    fi
+    printf '::notice::GitHub Wiki repository %s is not initialized yet; create the first Wiki page at %s to enable auto-publishing.\n' "$wiki_url" "$bootstrap_url"
+    exit 0
+  fi
+  printf '::error::Failed to clone %s (unrecognized error).\n' "$wiki_url" >&2
+  exit 1
+fi
+
+"$build_wiki_bin" "$wiki_dir"
+
+cd "$wiki_dir"
+if [ -z "$("$git_bin" status --porcelain)" ]; then
+  printf 'Wiki is already up to date.\n'
+  write_summary "Wiki is already up to date at \`${source_sha:0:7}\`."
+  exit 0
+fi
+
+"$git_bin" config user.name "github-actions[bot]"
+"$git_bin" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+"$git_bin" add -A
+"$git_bin" commit -m "docs(wiki): sync generated documentation from ${source_sha:0:7}"
+git_auth push origin HEAD
+write_summary "Published updated Wiki pages from \`${source_sha:0:7}\`."
