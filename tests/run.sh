@@ -245,7 +245,7 @@ lint() {
   local run=(docker run --rm --network none -v "$kit:/k:ro" -v "$good:/p:ro" -w /k "$RDC_IMAGE")
   expect shellcheck 0 '' shellcheck "${run[@]}" shellcheck -x "${shells[@]}"
   expect hadolint 0 '' hadolint "${run[@]}" hadolint --config template/.hadolint.yaml \
-    image/Dockerfile tools/copier/Dockerfile /p/.devcontainer/firewall/Dockerfile
+    .devcontainer/Dockerfile image/Dockerfile tools/copier/Dockerfile /p/.devcontainer/firewall/Dockerfile
   local workflows=() workflow_missing=() dir file before
   local had_nullglob=0 had_dotglob=0
   if shopt -q nullglob; then had_nullglob=1; fi
