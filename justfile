@@ -38,6 +38,10 @@ profile-image out=".reports/lsp-pprof":
 perf-render budget="180":
     python3 scripts/track-build-perf.py --name copier-render --budget-seconds {{ budget }} -- tests/render.sh
 
+# Check pinned release consistency and live GHCR manifest availability.
+health:
+    python3 scripts/check-release-health.py
+
 # Tools unit checks: lint tools/copier/Dockerfile with repository Hadolint config.
 check-tools:
     tests/lint-dockerfiles.sh

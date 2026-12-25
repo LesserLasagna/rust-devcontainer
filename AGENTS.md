@@ -66,5 +66,6 @@ reported as `INCOMPLETE` did not pass.
 - For releases, follow the [maintainer release workflow](README.md#releasing-the-kit-maintainer).
   Image publication and kit pinning use separate tags. Keep pin changes and
   publishing out of routine development checks. Use `scripts/rollback-pin`
-  (dry-run by default; `--apply` to write) when reverting template pins, and
-  `python3 scripts/track-build-perf.py` to record build/check timing budgets.
+  (dry-run by default; `--apply` to write) when reverting template pins,
+  `python3 scripts/check-release-health.py` to verify pinned release health,
+  and `python3 scripts/track-build-perf.py` to record build/check timing budgets.

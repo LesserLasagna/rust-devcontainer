@@ -1,0 +1,125 @@
+name: Scheduled health monitor
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  kit-health:
+    name: Kit health monitor
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run kit health checks
+        id: checks
+        shell: bash
+        run: |
+          set -o pipefail
+          log_file="${RUNNER_TEMP}/kit-health.log"
+          : > "${log_file}"
+          failed_step=""
+          for step_name in \
+            "scripts/run-pr-checks.sh" \
+            "tests/lint-workflows.sh" \
+            "tests/lint-dockerfiles.sh" \
+            "tests/render.sh"; do
+            printf '=== %s ===\n' "${step_name}" | tee -a "${log_file}"
+            if ! "${step_name}" 2>&1 | tee -a "${log_file}"; then
+              failed_step="${step_name}"
+              break
+            fi
+          done
+          if [ -z "${failed_step}" ]; then
+            echo "status=passed" >> "${GITHUB_OUTPUT}"
+            echo "summary=All kit health checks passed" >> "${GITHUB_OUTPUT}"
+          else
+            echo "status=failed" >> "${GITHUB_OUTPUT}"
+            echo "summary=Kit health check failed at ${failed_step}" >> "${GITHUB_OUTPUT}"
+          fi
+      - name: Update kit health alert issue
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHECK_STATUS: ${{ steps.checks.outputs.status || 'failed' }}
+          CHECK_SUMMARY: ${{ steps.checks.outputs.summary || 'Kit health monitor job failed before completion' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          python3 scripts/manage-alert-issue.py \
+            --status "${CHECK_STATUS}" \
+            --component kit \
+            --fingerprint kit-health-monitor \
+            --summary "${CHECK_SUMMARY}" \
+            --run-url "${RUN_URL}" \
+            --commit "${COMMIT_SHA}" \
+            --details-file "${RUNNER_TEMP}/kit-health.log"
+      - name: Enforce kit health result
+        if: steps.checks.outputs.status != 'passed'
+        run: exit 1
+
+  image-release-health:
+    name: Image and release health monitor
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run image and release health checks
+        id: checks
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+          log_file="${RUNNER_TEMP}/image-release-health.log"
+          : > "${log_file}"
+          failed_step=""
+          printf '=== tests/test-lsp-adapter.sh ===\n' | tee -a "${log_file}"
+          if ! RDC_REPORT_DIR=.reports tests/test-lsp-adapter.sh 2>&1 | tee -a "${log_file}"; then
+            failed_step="tests/test-lsp-adapter.sh"
+          else
+            printf '=== scripts/check-release-health.py ===\n' | tee -a "${log_file}"
+            if ! python3 scripts/check-release-health.py --check-github --output .reports/release-health.json 2>&1 | tee -a "${log_file}"; then
+              failed_step="scripts/check-release-health.py"
+            fi
+          fi
+          if [ -z "${failed_step}" ]; then
+            echo "status=passed" >> "${GITHUB_OUTPUT}"
+            echo "summary=Image LSP tests and release health checks passed" >> "${GITHUB_OUTPUT}"
+          else
+            echo "status=failed" >> "${GITHUB_OUTPUT}"
+            echo "summary=Image/release health check failed at ${failed_step}" >> "${GITHUB_OUTPUT}"
+          fi
+      - name: Update image and release alert issue
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHECK_STATUS: ${{ steps.checks.outputs.status || 'failed' }}
+          CHECK_SUMMARY: ${{ steps.checks.outputs.summary || 'Image/release health monitor job failed before completion' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          python3 scripts/manage-alert-issue.py \
+            --status "${CHECK_STATUS}" \
+            --component release \
+            --fingerprint image-release-health-monitor \
+            --summary "${CHECK_SUMMARY}" \
+            --run-url "${RUN_URL}" \
+            --commit "${COMMIT_SHA}" \
+            --details-file "${RUNNER_TEMP}/image-release-health.log"
+      - name: Enforce image and release health result
+        if: steps.checks.outputs.status != 'passed'
+        run: exit 1
