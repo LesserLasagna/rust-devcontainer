@@ -129,17 +129,33 @@ core() {
   local good=$work/good bad=$work/bad
   expect preflight 0 'preflight: ready' preflight "$good/scripts/in-container" just preflight
   expect gate-passes 0 'gate: PASSED, every step ran' gate "$good/scripts/in-container" --no-fetch just gate
+  # GATE_SNAPSHOT=1 must resolve gate's absolute path before cd + exec flock.
+  expect gate-snapshot-relative-subdir 0 'check: passed' gate-snapshot-rel \
+    "$good/scripts/in-container" --no-fetch bash -c 'cd scripts && GATE_SNAPSHOT=1 ./gate check'
 
   mkdir -p "$bad"
   (cd "$good" && tar --exclude=./.git -cf - .) | tar -xf - -C "$bad"
 
-  # Extensionless shell scripts must reach shellcheck via shebang detection.
+  # Extensionless bash and POSIX sh scripts (with or without flags) must reach
+  # ShellCheck via shebang detection, while non-shell tools like shfmt must not.
   cat <<'EOF' >"$bad/scripts/bad-helper"
 #!/usr/bin/env bash
 set -euo pipefail
 echo $1
 EOF
-  chmod +x "$bad/scripts/bad-helper"
+  cat <<'EOF' >"$bad/scripts/bad-posix-sh"
+#!/bin/sh -eu
+echo $1
+EOF
+  cat <<'EOF' >"$bad/scripts/bad-env-sh"
+#!/usr/bin/env sh -e
+echo $1
+EOF
+  cat <<'EOF' >"$bad/scripts/not-a-shell"
+#!/usr/bin/env shfmt
+echo $1
+EOF
+  chmod +x "$bad/scripts/bad-helper" "$bad/scripts/bad-posix-sh" "$bad/scripts/bad-env-sh" "$bad/scripts/not-a-shell"
   expect bad-extensionless-shell-fails-shellcheck 1 'shellcheck +FAIL' bad-shell \
     "$bad/scripts/in-container" --no-fetch just gate
   if grep -q 'bad-helper' "$work/bad-shell.log" && grep -q 'SC2086' "$work/bad-shell.log"; then
@@ -147,7 +163,17 @@ EOF
   else
     fail 'bad-extensionless-shell-names-sc2086'
   fi
-  rm -f "$bad/scripts/bad-helper"
+  if grep -q 'bad-posix-sh' "$work/bad-shell.log" && grep -q 'bad-env-sh' "$work/bad-shell.log"; then
+    pass 'bad-posix-sh-flags-flagged'
+  else
+    fail 'bad-posix-sh-flags-flagged'
+  fi
+  if grep -q 'not-a-shell' "$work/bad-shell.log"; then
+    fail 'shfmt-shebang-ignored' 'shellcheck unexpectedly linted #!/usr/bin/env shfmt'
+  else
+    pass 'shfmt-shebang-ignored'
+  fi
+  rm -f "$bad/scripts/bad-helper" "$bad/scripts/bad-posix-sh" "$bad/scripts/bad-env-sh" "$bad/scripts/not-a-shell"
 
   sed -i -f "$kit/tests/sample-crate/bad.sed" "$bad/src/lib.rs"
   if [ "$(diff "$good/src/lib.rs" "$bad/src/lib.rs" | grep -c '^>')" = 1 ]; then

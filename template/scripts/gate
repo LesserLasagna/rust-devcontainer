@@ -24,7 +24,9 @@
 # Runs where the tools are: inside the dev container, or on the host through
 # scripts/in-container. scripts/preflight.sh checks the tools first.
 set -uo pipefail
-cd "$(dirname "$0")/.." || exit 2
+script_dir=$(cd "$(dirname "$0")" && pwd) || exit 2
+self="$script_dir/$(basename "$0")"
+cd "$script_dir/.." || exit 2
 
 mode=${1:-full}
 case "$mode" in
@@ -49,7 +51,7 @@ esac
 if [ "${GATE_SNAPSHOT:-0}" = 1 ] && [ -z "${GATE_LOCKED:-}" ]; then
   mkdir -p "$target"
   export GATE_LOCKED=1
-  exec flock -w "${GATE_LOCK_WAIT:-1800}" "$target/.gate.lock" "$0" "$@"
+  exec flock -w "${GATE_LOCK_WAIT:-1800}" "$target/.gate.lock" "$self" "$@"
 fi
 
 reports=$target/gate-reports
@@ -116,7 +118,12 @@ shell_files() {
       *)
         IFS= read -r first <"$file" 2>/dev/null || continue
         case "$first" in
-          '#!'*/bash* | '#!'*/sh | '#!'*' sh' | '#!'*' bash'*) printf '%s\0' "$file" ;;
+          '#!'*/bash | '#!'*/bash[[:blank:]]* \
+            | '#!'*/sh | '#!'*/sh[[:blank:]]* \
+            | '#!'*[[:blank:]]sh | '#!'*[[:blank:]]sh[[:blank:]]* \
+            | '#!'*[[:blank:]]bash | '#!'*[[:blank:]]bash[[:blank:]]*)
+            printf '%s\0' "$file"
+            ;;
         esac
         ;;
     esac
