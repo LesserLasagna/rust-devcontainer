@@ -49,8 +49,10 @@ fi
 
 # HTTPS to each allowed host's current IPv4 addresses.
 count=0
+first=''
 for host in $allow; do
-  addresses=$(getent ahostsv4 "$host" | awk '{ print $1 }' | sort -u)
+  [ -n "$first" ] || first=$host
+  addresses=$(getent ahostsv4 "$host" | awk '{ print $1 }' | sort -u || true)
   [ -n "$addresses" ] || { say "cannot resolve $host"; exit 1; }
   for address in $addresses; do
     iptables -A OUTPUT -d "$address" -p tcp --dport 443 -j ACCEPT
@@ -58,6 +60,7 @@ for host in $allow; do
   done
   say "allowed $host: $(tr '\n' ' ' <<<"$addresses")"
 done
+[ "$count" -gt 0 ] || { say 'RDC_FIREWALL_ALLOW has no hosts'; exit 1; }
 
 iptables -A OUTPUT -j REJECT --reject-with icmp-admin-prohibited
 iptables -P INPUT DROP
@@ -82,7 +85,6 @@ if curl -fsS --max-time 5 -o /dev/null https://example.com 2>/dev/null; then
   say 'self-test: https://example.com is reachable, the allowlist is not in force'
   exit 1
 fi
-first=${allow%% *}
 # Any HTTP answer counts: the point is that the connection is let through.
 if ! curl -sS --max-time 10 -o /dev/null "https://$first/" 2>/dev/null; then
   say "self-test: warning, https://$first/ did not answer (offline?)"

@@ -262,6 +262,42 @@ firewall() {
   # dev holds no capability at all (bounding set empty): it cannot touch the rules.
   expect firewall-dev-has-no-caps 0 'CapBnd:\s+0+$' fw-caps "${compose[@]}" exec -T dev grep CapBnd /proc/self/status
   "${compose[@]}" down --remove-orphans >/dev/null 2>&1 || true
+
+  # Edge cases against the built firewall sidecar image:
+  local fw_run=(docker run --rm --read-only --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW
+    --tmpfs '/run:rw,noexec,nosuid,nodev,size=1m')
+  expect firewall-reports-dns-failure 1 'firewall: cannot resolve nonexistent\.invalid' fw-dns \
+    "${fw_run[@]}" --network none -e RDC_FIREWALL_ALLOW=nonexistent.invalid \
+    rust-devcontainer-firewall:local
+  # shellcheck disable=SC2016
+  expect firewall-rejects-blank-allowlist 1 'firewall: RDC_FIREWALL_ALLOW has no hosts' fw-blank \
+    "${fw_run[@]}" --network none -e 'RDC_FIREWALL_ALLOW=   ' \
+    rust-devcontainer-firewall:local \
+    bash -c '/usr/local/bin/init-firewall; rc=$?; [ ! -e /run/firewall-ready ] || exit 99; exit "$rc"'
+  # shellcheck disable=SC2016
+  expect firewall-parses-padded-allowlist 0 'firewall: ready:' fw-padded \
+    "${fw_run[@]}" -e $'RDC_FIREWALL_ALLOW=  index.crates.io\tcrates.io\ngithub.com' \
+    rust-devcontainer-firewall:local \
+    bash -c '
+      /usr/local/bin/init-firewall &
+      pid=$!
+      trap "kill $pid 2>/dev/null || true" EXIT
+      for _ in $(seq 1 100); do
+        if [ -f /run/firewall-ready ]; then exit 0; fi
+        kill -0 "$pid" 2>/dev/null || { wait "$pid"; exit $?; }
+        sleep 0.2
+      done
+      exit 1
+    '
+  if grep -q 'allowed index\.crates\.io:' "$work/fw-padded.log" \
+    && grep -q 'allowed crates\.io:' "$work/fw-padded.log" \
+    && grep -q 'allowed github\.com:' "$work/fw-padded.log" \
+    && ! grep -q 'self-test: warning' "$work/fw-padded.log"; then
+    pass firewall-padded-allowlist-smoke-ok
+  else
+    dump_log_tail firewall-padded-allowlist-smoke-ok "$work/fw-padded.log"
+    fail firewall-padded-allowlist-smoke-ok 'padded RDC_FIREWALL_ALLOW did not parse cleanly'
+  fi
 }
 
 lint() {
