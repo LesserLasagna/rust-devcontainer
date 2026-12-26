@@ -3,11 +3,10 @@
 import argparse
 import json
 from pathlib import Path
-import re
 import subprocess
 import sys
 
-from _git_checks import git_stdout, repo_root
+from _git_checks import git_stdout, parse_rust_pins, repo_root
 
 
 SURFACES = (
@@ -45,37 +44,6 @@ def classify_surfaces(files):
         if not matched:
             counts["other"].append(path)
     return counts
-
-
-def parse_rust_pins(root):
-    dockerfile = (root / "image" / "Dockerfile").read_text(encoding="utf-8")
-    mutants_match = re.search(
-        r"^FROM\s+rust:([0-9]+\.[0-9]+\.[0-9]+)-[^\s]+\s+AS\s+mutants\b",
-        dockerfile,
-        re.M,
-    )
-    dev_match = re.search(
-        r"^FROM\s+rust:([0-9]+\.[0-9]+\.[0-9]+)-[^\s]+\s+AS\s+dev\b",
-        dockerfile,
-        re.M,
-    )
-    toolchain = (root / "template" / "rust-toolchain.toml").read_text(encoding="utf-8")
-    tc_match = re.search(r'^channel\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', toolchain, re.M)
-    copier = (root / "copier.yml").read_text(encoding="utf-8")
-    msrv_match = re.search(
-        r'^msrv:\n(?:  [^\n]+\n)*?  default:\s*"([0-9]+\.[0-9]+\.[0-9]+)"',
-        copier,
-        re.M,
-    )
-    pins = {
-        "image/Dockerfile (AS mutants)": mutants_match.group(1) if mutants_match else "MISSING",
-        "image/Dockerfile (AS dev)": dev_match.group(1) if dev_match else "MISSING",
-        "template/rust-toolchain.toml": tc_match.group(1) if tc_match else "MISSING",
-        "copier.yml (default msrv)": msrv_match.group(1) if msrv_match else "MISSING",
-    }
-    values = set(pins.values())
-    aligned = len(values) == 1 and "MISSING" not in values
-    return aligned, pins
 
 
 def run_image_quality(root):
