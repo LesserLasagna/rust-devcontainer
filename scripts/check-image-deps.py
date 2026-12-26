@@ -1,11 +1,11 @@
-"""Verify image/Dockerfile, image/tools.lock, image/install-tools.sh, and Copier pin parity in template/scripts/kit-status."""
+"""Verify image/Dockerfile, image/tools.lock, image/install-tools.sh, and Copier/Rust pin parity."""
 
 import argparse
 from pathlib import Path
 import re
 import sys
 
-from _git_checks import repo_root
+from _git_checks import parse_rust_pins, repo_root
 
 
 FROM_STAGE_RE = re.compile(r"^FROM\s+\S+(?:\s+AS\s+([A-Za-z0-9_.-]+))?\s*$", re.I)
@@ -178,11 +178,25 @@ def check_copier_pin_parity(copier_dockerfile_path, kit_status_path):
     return copier_version, violations
 
 
+def check_rust_pin_parity(root):
+    """Verify all four tracked Rust toolchain version pins match."""
+    aligned, pins = parse_rust_pins(root)
+    if aligned:
+        return next(iter(pins.values())), []
+
+    summary = ", ".join(f"{loc}={ver}" for loc, ver in pins.items())
+    missing = [loc for loc, ver in pins.items() if ver == "MISSING"]
+    if missing:
+        detail = f"missing: {', '.join(missing)}"
+        return None, [f"Rust pin parity failed ({detail}): {summary}"]
+    return None, [f"Rust pin parity mismatch: {summary}"]
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         description=(
             "Check image/Dockerfile stages, image/tools.lock variables, apt-get packages, "
-            "and Copier pin parity between tools/copier/Dockerfile and template/scripts/kit-status."
+            "Copier pin parity, and 4-way Rust toolchain pin parity."
         ),
     )
     parser.add_argument(
@@ -217,8 +231,15 @@ def main(argv=None):
         copier_dockerfile_path,
         kit_status_path,
     )
+    rust_version, rust_violations = check_rust_pin_parity(root)
 
-    violations = [*stage_violations, *var_violations, *pkg_violations, *copier_violations]
+    violations = [
+        *stage_violations,
+        *var_violations,
+        *pkg_violations,
+        *copier_violations,
+        *rust_violations,
+    ]
     if violations:
         for item in violations:
             print(item, file=sys.stderr)
@@ -231,7 +252,8 @@ def main(argv=None):
     print(
         f"image-deps check OK: {stage_count} build stage(s), "
         f"{var_count} tools.lock variable(s), {pkg_count} apt package(s), "
-        f"Copier pin parity OK (copier=={copier_version}), 0 unused or duplicate"
+        f"Copier pin parity OK (copier=={copier_version}), "
+        f"Rust pin parity OK ({rust_version}), 0 unused or duplicate"
     )
     return 0
 
