@@ -13,7 +13,26 @@
 set -uo pipefail
 
 input=$(cat)
-if [ "$(jq -r '.stop_hook_active // false' <<<"$input" 2>/dev/null)" = true ]; then
+if command -v jq >/dev/null 2>&1; then
+  active=$(printf '%s' "$input" | jq -r '.stop_hook_active // false' 2>/dev/null || true)
+elif command -v python3 >/dev/null 2>&1; then
+  active=$(
+    printf '%s' "$input" | python3 -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read())
+except Exception:
+    data = None
+print("true" if isinstance(data, dict) and data.get("stop_hook_active") is True else "false")
+' 2>/dev/null || true
+  )
+# Drain stdin via >/dev/null instead of grep -q so large payloads do not hit SIGPIPE under pipefail.
+elif printf '%s' "$input" | grep -E '"stop_hook_active"[[:space:]]*:[[:space:]]*true([^[:alnum:]_]|$)' >/dev/null; then
+  active=true
+else
+  active=false
+fi
+if [ "$active" = true ]; then
   exit 0
 fi
 
