@@ -9,6 +9,8 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
+from urllib.parse import quote
 
 from _git_checks import git_stdout, positive_int, repo_root
 
@@ -17,6 +19,7 @@ SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 COMPOSE_IMAGE_RE = re.compile(r"^\s*image:\s*\$\{RDC_IMAGE:-([^}]+)\}\s*$", re.M)
 GH_REMOTE_RE = re.compile(r"github\.com[:/]([^/\s]+/[^/\s.]+?)(?:\.git)?$")
+HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b")
 SUMMARY_HEADER = "## Release Health Observability"
 
 
@@ -172,6 +175,33 @@ def detect_repo(root, explicit):
     return match.group(1) if match else ""
 
 
+class GitHubAPIError(RuntimeError):
+    """Error raised when a GitHub API lookup fails."""
+
+    def __init__(self, endpoint, detail, status_code=None):
+        super().__init__(f"gh api {endpoint} failed: {detail}")
+        self.endpoint = endpoint
+        self.detail = detail
+        self.status_code = status_code
+
+
+def _extract_http_status(stdout, stderr):
+    try:
+        payload = json.loads(stdout)
+    except (TypeError, ValueError):
+        payload = None
+    if isinstance(payload, dict):
+        raw_status = payload.get("status")
+        if isinstance(raw_status, int):
+            return raw_status
+        if isinstance(raw_status, str) and raw_status.isdigit():
+            return int(raw_status)
+    match = HTTP_STATUS_RE.search(stderr or "")
+    if match:
+        return int(match.group(1))
+    return None
+
+
 def gh_api_json(endpoint):
     proc = subprocess.run(
         ["gh", "api", endpoint],
@@ -183,8 +213,30 @@ def gh_api_json(endpoint):
     )
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-        raise RuntimeError(f"gh api {endpoint} failed: {detail}")
+        status_code = _extract_http_status(proc.stdout, proc.stderr)
+        raise GitHubAPIError(endpoint, detail, status_code=status_code)
     return json.loads(proc.stdout)
+
+
+def github_tag_exists(repo, tag):
+    endpoint = f"repos/{repo}/git/ref/tags/{quote(tag, safe='')}"
+    try:
+        data = gh_api_json(endpoint)
+    except GitHubAPIError as exc:
+        if exc.status_code == 404:
+            return False
+        raise
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return False
+        raise GitHubAPIError(endpoint, f"HTTP {exc.code} {exc.reason}", status_code=exc.code) from exc
+
+    expected_ref = f"refs/tags/{tag}"
+    if isinstance(data, dict):
+        return data.get("ref") == expected_ref
+    if isinstance(data, list):
+        return any(isinstance(item, dict) and item.get("ref") == expected_ref for item in data)
+    return False
 
 
 def check_github_release(repo, image_version, kit_version=None):
@@ -220,19 +272,29 @@ def check_github_release(repo, image_version, kit_version=None):
         "kit_tag": f"v{effective_kit}" if effective_kit else "",
         "image_tag": f"image-v{image_version}" if image_version else "",
     }
-    try:
-        tags_data = gh_api_json(f"repos/{repo}/tags?per_page=30")
-        tag_names = {item.get("name", "") for item in tags_data if isinstance(item, dict)}
-        kit_present = bool(effective_kit) and tags_info["kit_tag"] in tag_names
-        image_present = bool(image_version) and tags_info["image_tag"] in tag_names
-        tags_info["kit_tag_present"] = kit_present
-        tags_info["image_tag_present"] = image_present
-        if effective_kit and not kit_present:
-            errors.append(f"expected kit tag {tags_info['kit_tag']!r} not found")
-        if image_version and not image_present:
-            errors.append(f"expected image tag {tags_info['image_tag']!r} not found")
-    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
-        errors.append(str(exc))
+    for kind, version_val, tag_key, present_key in (
+        ("kit", effective_kit, "kit_tag", "kit_tag_present"),
+        ("image", image_version, "image_tag", "image_tag_present"),
+    ):
+        if not version_val:
+            tags_info[present_key] = False
+            continue
+        tag_name = tags_info[tag_key]
+        try:
+            present = github_tag_exists(repo, tag_name)
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            subprocess.TimeoutExpired,
+            json.JSONDecodeError,
+            urllib.error.URLError,
+        ) as exc:
+            errors.append(str(exc))
+            continue
+        tags_info[present_key] = present
+        if not present:
+            errors.append(f"expected {kind} tag {tag_name!r} not found")
 
     return {
         "ok": len(errors) == 0,
