@@ -44,10 +44,10 @@ and `with_lsp` (default true).
 and is never part of the gate. `scripts/kit-drift` runs offline in preflight
 (and with `KIT_DRIFT=strict` in CI). It compares four things:
 
-- the digest in `.kit-image-digest`;
+- the digest, image `version`, and `kit_version` in `.kit-image-digest`;
 - the image in `.devcontainer/compose.yaml`;
-- `_commit` in `.copier-answers.yml`;
-- the kit version baked into the running image, at `/etc/rust-devcontainer/version`.
+- `_commit` in `.copier-answers.yml` (compared against `v<kit_version>`);
+- the image version baked into the running image, at `/etc/rust-devcontainer/version` (compared against `version`).
 
 It also flags an `RDC_IMAGE` override.
 
@@ -58,11 +58,15 @@ There are two tags, so nothing points at itself:
 1. Push `image-vX.Y.Z`. `.github/workflows/publish.yml` builds `image/`,
    pushes `ghcr.io/<owner>/rust-devcontainer:X.Y.Z` with the OCI version label,
    and prints the digest in the job summary.
-2. Run `scripts/release X.Y.Z sha256:<digest> [--image ghcr.io/<owner>/rust-devcontainer]`.
-   It writes the digest into `template/.kit-image-digest` and
+2. Run `scripts/release VERSION [DIGEST] [--kit-version KVER] [--image ghcr.io/<owner>/rust-devcontainer] [--no-test]`.
+   If `DIGEST` is omitted, the script resolves it from GHCR for `VERSION`.
+   Pass `--kit-version KVER` for a template-only release that retains an
+   existing OCI image `VERSION` and digest without pushing a new `image-v*`
+   tag. It writes the pins into `template/.kit-image-digest` and
    `template/.devcontainer/compose.yaml.jinja`, runs `tests/run.sh core`
-   against that exact image, and prints the commit, tag (`vX.Y.Z`) and push
-   commands. It runs none of them itself.
+   against that exact image (unless `--no-test` is passed), and prints the
+   commit, tag (`vKVER`, defaulting to `vVERSION`) and push commands. It runs
+   none of them itself.
 
 Until the first release, the template holds a placeholder,
 `ghcr.io/OWNER/rust-devcontainer@sha256:000…`. kit-drift reports it as drift.
@@ -85,7 +89,7 @@ If a publish fails or a released image is bad, see the
 | `template/scripts/in-container` | Runs a command in the hardened `gate` service from the host: read-only tree, no network, after a networked `cargo fetch`. Inside the devcontainer it runs the command directly. |
 | `template/.githooks/` | `commit-msg` enforces Conventional Commits and rejects AI attribution. `pre-commit` runs `just check` on the staged snapshot. `pre-push` runs `just gate` on each pushed tip. `scripts/install-hooks` refuses to replace an existing hooks setup. |
 | `template/scripts/rust-lsp`, `.mcp.json`, `.claude/settings.json` | The agent's offline, read-only rust-analyzer over MCP. `edit_file` and `rename_symbol` are denied. `scripts/check-rust-lsp SYMBOL FILE` is the end-to-end smoke test. |
-| `template/AGENTS.md`, `CLAUDE.md` | Agent rules covering preflight, the gate, lint policy, LSP use, pitfalls in tests that spawn processes, and parallel worktrees. |
+| `template/AGENTS.md.jinja`, `CLAUDE.md` | Agent rules covering preflight, the gate, lint policy, LSP use, pitfalls in tests that spawn processes, and parallel worktrees. |
 | `template/*.toml`, `.editorconfig`, … | rustfmt (stable options only), clippy, deny, nextest, typos, taplo, gitleaks, hadolint. `Cargo.lints.toml` is a snippet to paste into Cargo.toml. |
 | `examples/claude-stop-hook/` | An optional Claude Code Stop hook that runs `just check` before the agent may stop. It is not installed anywhere. |
 | `tools/copier/Dockerfile` | Pinned copier (9.19.1) on a digest-pinned Python image, used by `install-into` and the self-test. |

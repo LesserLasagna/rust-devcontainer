@@ -29,13 +29,14 @@ Confirm every invariant touched by your surface before running tests:
 Start with fast host checks, then run only the container stages that cover your change:
 
 1. **Fast host and PR checks** (always run relevant ones first, no toolchain image build needed):
+   - Full fast PR suite: `scripts/run-pr-checks.sh` (or `just check` to also run workflow, Dockerfile, and Copier render checks).
    - Shell scripts touched: `shellcheck -x` over changed scripts (or all tracked shell scripts).
    - `AGENTS.md` or referenced scripts touched: `python3 scripts/check-agents.py`.
    - Any tracked/staged file changes: `python3 scripts/check-large-files.py`.
    - Workflows under `.github/workflows/` or `template/.github/workflows/`: `tests/lint-workflows.sh`.
-   - `image/Dockerfile`, `tools/copier/Dockerfile`, or `template/.hadolint.yaml`: `tests/lint-dockerfiles.sh`.
+   - Any tracked Dockerfile (`image/Dockerfile`, `tools/copier/Dockerfile`, `.devcontainer/Dockerfile`, `template/.devcontainer/{% if with_firewall %}firewall{% endif %}/Dockerfile`) or `template/.hadolint.yaml`: `tests/lint-dockerfiles.sh`.
    - `template/` or `copier.yml` changes: `tests/render.sh`.
-2. **Go LSP adapter changes (`image/rust-lsp/`):** run `docker build --target lsp-adapter image` to verify `image/rust-lsp/compatibility.patch` applies cleanly and `image/rust-lsp/transport_test.go` passes its `-count=100` regression run without building the full Rust image.
+2. **Go LSP adapter changes (`image/rust-lsp/`):** run `tests/test-lsp-adapter.sh` (or `docker build --target lsp-adapter image`) to verify `image/rust-lsp/compatibility.patch` applies cleanly and `image/rust-lsp/transport_test.go` passes its `-count=100` regression run without building the full Rust image.
 3. **Full harness stages (`tests/run.sh`):** run one harness invocation at a time per Docker daemon (fixed project and volume names), choosing only the stages covering the change:
    - `tests/run.sh core` — preflight, `just gate`, and downstream Git hooks
    - `tests/run.sh lint` — ShellCheck, Hadolint, Actionlint, JSON, and rendered Compose validation
