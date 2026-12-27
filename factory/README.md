@@ -30,11 +30,18 @@ Validate the manifest and all cross-file/label references offline with:
 python3 scripts/check-factory-spec.py
 ```
 
-`scripts/run-pr-checks.sh` (and `just check-kit`) runs this check on every pull
-request alongside ShellCheck, workflow lint, Dockerfile lint, label taxonomy
-tests, and Copier variant rendering (`tests/render.sh`). Changes to `image/`,
-`template/`, or sandbox services additionally run `tests/test-lsp-adapter.sh`
-and the relevant `./tests/run.sh <stage|all>` self-test stage(s).
+`scripts/run-pr-checks.sh` runs this check alongside ShellCheck, `AGENTS.md`
+and file-size checks, `docs/reference.md` freshness, debt-marker, duplicate,
+and test-convention checks, image dependency/quality checks, label taxonomy
+tests, and wiki build tests. Locally, `just check-kit` adds
+`tests/lint-workflows.sh` and `tests/render.sh`, while `just check` also runs
+`tests/lint-dockerfiles.sh` (and `just check-image` covers `image/` checks and
+`tests/test-lsp-adapter.sh`). On pull requests, `.github/workflows/pr-checks.yml`
+runs `scripts/run-pr-checks.sh` plus separate jobs for workflow lint,
+Dockerfile lint, Copier variant rendering (`tests/render.sh`), and Go LSP
+adapter unit tests (`tests/test-lsp-adapter.sh`). Changes to `image/`,
+`template/`, or sandbox services additionally run the relevant
+`./tests/run.sh <stage|all>` self-test stage(s).
 
 Standing repository guardrails apply to every worker and automation:
 
