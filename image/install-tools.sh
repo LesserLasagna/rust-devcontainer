@@ -8,6 +8,7 @@ set -euo pipefail
 
 CONSECUTIVE_FAILURES=0
 BREAKER_THRESHOLD=${INSTALL_TOOLS_BREAKER_THRESHOLD:-2}
+INSTALL_BREADCRUMBS=()
 
 scrub_text() {
   printf '%s' "$*" | sed -E \
@@ -17,20 +18,74 @@ scrub_text() {
     -e 's/\b(ghp|gho|ghs|ghu|ghr|github_pat)_[A-Za-z0-9_]+/[REDACTED]/g'
 }
 
+init_trace_id() {
+  if [ -z "${RDC_TRACE_ID:-}" ]; then
+    RDC_TRACE_ID=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+  fi
+  export RDC_TRACE_ID
+}
+
 log_event() {
   local level=$1
   shift
+  init_trace_id
   local ts scrubbed
   ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
   scrubbed=$(scrub_text "$*")
   if [ "${RDC_LOG_FORMAT:-text}" = "json" ]; then
     scrubbed=${scrubbed//\\/\\\\}
     scrubbed=${scrubbed//\"/\\\"}
-    printf '{"ts":"%s","level":"%s","component":"install-tools","msg":"%s"}\n' \
-      "$ts" "${level^^}" "$scrubbed" >&2
+    printf '{"ts":"%s","level":"%s","component":"install-tools","trace_id":"%s","msg":"%s"}\n' \
+      "$ts" "${level^^}" "$RDC_TRACE_ID" "$scrubbed" >&2
   else
-    printf '%s [%s] install-tools: %s\n' "$ts" "${level^^}" "$scrubbed" >&2
+    printf '%s [%s] install-tools trace_id=%s: %s\n' "$ts" "${level^^}" "$RDC_TRACE_ID" "$scrubbed" >&2
   fi
+}
+
+emit_metric() {
+  [ -n "${RDC_METRICS_FILE:-}" ] || return 0
+  local metric_ref=$1
+  [ -z "${5:-}" ] || metric_ref="$1{$5}"
+  mkdir -p "$(dirname "$RDC_METRICS_FILE")"
+  printf '# HELP %s %s\n# TYPE %s %s\n%s %s\n' "$1" "$4" "$1" "$2" "$metric_ref" "$3" >>"$RDC_METRICS_FILE"
+}
+
+add_breadcrumb() {
+  local entry
+  entry=$(scrub_text "$(date -u '+%Y-%m-%dT%H:%M:%SZ') $*")
+  INSTALL_BREADCRUMBS+=("$entry")
+}
+
+json_string_array() {
+  local first=1 item esc
+  printf '['
+  for item in "$@"; do
+    esc=${item//\\/\\\\}
+    esc=${esc//\"/\\\"}
+    [ "$first" -eq 0 ] && printf ','
+    printf '"%s"' "$esc"
+    first=0
+  done
+  printf ']'
+}
+
+capture_error_context() {
+  local exit_code=${1:-1} message=${2:-command failed}
+  init_trace_id
+  local ts scrubbed i stack=()
+  ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+  scrubbed=$(scrub_text "$message")
+  for ((i = 1; i < ${#FUNCNAME[@]}; i++)); do
+    stack+=("${BASH_SOURCE[$i]:-main}:${BASH_LINENO[$((i - 1))]:-0}:${FUNCNAME[$i]:-main}")
+  done
+  if [ -n "${RDC_ERROR_REPORT_FILE:-}" ]; then
+    mkdir -p "$(dirname "$RDC_ERROR_REPORT_FILE")"
+    printf '{"ts":"%s","trace_id":"%s","component":"install-tools","exit_code":%d,"msg":"%s","breadcrumbs":%s,"stack":%s}\n' \
+      "$ts" "$RDC_TRACE_ID" "$exit_code" "${scrubbed//\"/\\\"}" \
+      "$(json_string_array "${INSTALL_BREADCRUMBS[@]}")" \
+      "$(json_string_array "${stack[@]}")" >"$RDC_ERROR_REPORT_FILE"
+  fi
+  log_event ERROR "exit=${exit_code} ${scrubbed}"
 }
 
 download_archive() {
@@ -64,7 +119,9 @@ download_with_breaker() {
 # fetch NAME URL SHA256 BINARY: download URL, verify it, and install the file
 # named BINARY found anywhere in the tarball as /usr/local/bin/BINARY.
 fetch() {
-  local name=$1 url=$2 sum=$3 binary=$4 dir found
+  local name=$1 url=$2 sum=$3 binary=$4 dir found start_ts
+  start_ts=$(date +%s)
+  add_breadcrumb "fetch" "$name"
   dir=$work/$name
   mkdir -p "$dir/x"
   log_event INFO "downloading $name from $url"
@@ -77,10 +134,14 @@ fetch() {
     return 1
   fi
   install -m 0755 "$found" "/usr/local/bin/$binary"
+  emit_metric rdc_install_tool_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Install duration in seconds" "tool=\"$name\""
 }
 
 main() {
   local lock=${1:?usage: install-tools.sh TOOLS_LOCK}
+  init_trace_id
+  set -o errtrace
+  trap 'capture_error_context "$?" "command failed: ${BASH_COMMAND}"' ERR
   # shellcheck source-path=SCRIPTDIR source=tools.lock
   . "$lock"
 

@@ -25,7 +25,7 @@ docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-
     go vet ./...
     set +e
     go test -json -coverprofile=/out/cover.out -count=5 ./internal/lsp \
-      -run "TestConcurrentFramesStayAtomic|TestSavedChangesNotifyCheckOnSave" \
+      -run "TestConcurrentFramesStayAtomic|TestSavedChangesNotifyCheckOnSave|TestObservability" \
       > /out/test-events.json
     test_status=$?
     set -e
