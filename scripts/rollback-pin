@@ -17,8 +17,12 @@ kit=$(cd "$(dirname "$0")/.." && pwd)
 . "$kit/scripts/lib/log.sh"
 # shellcheck source=scripts/lib/retry.sh
 . "$kit/scripts/lib/retry.sh"
+# shellcheck source=scripts/lib/flags.sh
+. "$kit/scripts/lib/flags.sh"
 rdc_init_trace
-rdc_enable_error_context rollback-pin
+if rdc_flag_enabled contextual_error_reports; then
+  rdc_enable_error_context rollback-pin
+fi
 start_ts=$(date +%s)
 rdc_breadcrumb parse-args
 
@@ -126,8 +130,10 @@ rollback-pin: DRY RUN (no files modified; re-run with --apply to write pins)
   target:  version=${version} kit_version=${kit_version} image=${repo} digest=${digest}
   files:   template/.kit-image-digest, template/.devcontainer/compose.yaml.jinja, docs/reference.md
 EOF
-  rdc_metric_emit rdc_rollback_pin_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Wall-clock duration of scripts/rollback-pin in seconds"
-  rdc_metric_emit rdc_rollback_pin_status gauge 0 "Exit status of scripts/rollback-pin"
+  if rdc_flag_enabled prom_metrics_export; then
+    rdc_metric_emit rdc_rollback_pin_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Wall-clock duration of scripts/rollback-pin in seconds"
+    rdc_metric_emit rdc_rollback_pin_status gauge 0 "Exit status of scripts/rollback-pin"
+  fi
   exit 0
 fi
 
@@ -150,8 +156,10 @@ grep -qF "image: \${RDC_IMAGE:-${target_ref}}" "$compose" || {
   exit 1
 }
 
-rdc_metric_emit rdc_rollback_pin_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Wall-clock duration of scripts/rollback-pin in seconds"
-rdc_metric_emit rdc_rollback_pin_status gauge 0 "Exit status of scripts/rollback-pin"
+if rdc_flag_enabled prom_metrics_export; then
+  rdc_metric_emit rdc_rollback_pin_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Wall-clock duration of scripts/rollback-pin in seconds"
+  rdc_metric_emit rdc_rollback_pin_status gauge 0 "Exit status of scripts/rollback-pin"
+fi
 rdc_log INFO rollback-pin "verified rollback pins for image ${version} / kit ${kit_version} (${target_ref})"
 printf 'rollback-pin: applied %s (image %s, kit %s); verify with tests/render.sh and tag v%s after merge\n' \
   "$target_ref" "$version" "$kit_version" "$kit_version"

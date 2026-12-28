@@ -25,8 +25,12 @@ kit=$(cd "$(dirname "$0")/.." && pwd)
 . "$kit/scripts/lib/log.sh"
 # shellcheck source=scripts/lib/retry.sh
 . "$kit/scripts/lib/retry.sh"
+# shellcheck source=scripts/lib/flags.sh
+. "$kit/scripts/lib/flags.sh"
 rdc_init_trace
-rdc_enable_error_context release
+if rdc_flag_enabled contextual_error_reports; then
+  rdc_enable_error_context release
+fi
 start_ts=$(date +%s)
 rdc_breadcrumb parse-args
 pins=$kit/template/.kit-image-digest
@@ -116,8 +120,10 @@ if [ "$test" = 1 ]; then
   RDC_IMAGE=$ref "$kit/tests/run.sh" core
 fi
 
-rdc_metric_emit rdc_release_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Wall-clock duration of scripts/release in seconds"
-rdc_metric_emit rdc_release_status gauge 0 "Exit status of scripts/release"
+if rdc_flag_enabled prom_metrics_export; then
+  rdc_metric_emit rdc_release_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Wall-clock duration of scripts/release in seconds"
+  rdc_metric_emit rdc_release_status gauge 0 "Exit status of scripts/release"
+fi
 
 commit_msg="chore(release): pin image $version"
 if [ "$kit_version" != "$version" ]; then
