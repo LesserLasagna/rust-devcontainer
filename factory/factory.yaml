@@ -29,14 +29,14 @@ blueprint:
     spec:
       worker: architect
       inputs: Triage assessment and GitHub issue acceptance criteria.
-      outputs: Scoped design, boundary impact across image/template/scripts/tests, and verification checklist.
+      outputs: Scoped design, boundary impact across image/template/config/scripts/tests, and verification checklist.
       prompt: "file: stages/spec.md"
       gates:
         scope_approved:
           when: Always before advancing any work item from spec to implement.
           prompt: >-
             Verify the specification respects repository boundaries (image/ vs
-            template/ vs scripts/ vs tests/), preserves offline read-only gate
+            template/ vs config/ vs scripts/ vs tests/), preserves offline read-only gate
             and rust-lsp invariants, avoids unrequested publish.yml or tag
             changes, and names exact verification commands.
           outputs: "'approved' when scope and guardrails are clear, or 'revise' with blocking questions."
@@ -75,7 +75,8 @@ blueprint:
       outputs: >-
         Ready pull request targeting main with passing PR checks, Automated PR
         review, CodeQL, verified ./tests/run.sh coverage when applicable,
-        clean squash merge, closed issue, and passing scripts/audit-labels.
+        clean squash merge, closed issue, synced GitHub Project #5 status
+        (scripts/sync-project-board), and passing scripts/audit-labels.
       prompt: "file: stages/handoff.md"
       gates:
         verification_and_review:

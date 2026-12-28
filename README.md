@@ -20,7 +20,7 @@ project moves to a new kit release with `copier update`.
 
 ```sh
 # 1. Copy the template. copier runs in a container; nothing goes on the host.
-scripts/install-into --vcs-ref v0.2.3 /path/to/project   # -d with_firewall=true ...
+scripts/install-into --vcs-ref v0.2.3 /path/to/project   # or --channel stable, -d with_firewall=true ...
 
 # 2. In the project: merge Cargo.lints.toml into Cargo.toml, commit a Cargo.lock.
 docker login ghcr.io                     # only if the image package is private
@@ -71,6 +71,11 @@ There are two tags, so nothing points at itself:
 Until the first release, the template holds a placeholder,
 `ghcr.io/OWNER/rust-devcontainer@sha256:000…`. kit-drift reports it as drift.
 
+After tagging and publishing, promote the release across the progressive
+rollout channels (`canary`, `beta`, `stable`) in `config/rollout-channels.json`
+with `scripts/promote-channel <channel> v<kit-version> [--apply]` (dry-run by
+default; pass `--rollback <channel>` to revert to `previous_ref`).
+
 If a publish fails or a released image is bad, see the
 [image release recovery runbook](docs/runbooks/image-release-recovery.md).
 
@@ -95,8 +100,31 @@ If a publish fails or a released image is bad, see the
 | `tools/copier/Dockerfile` | Pinned copier (9.19.1) on a digest-pinned Python image, used by `install-into` and the self-test. |
 | `.devcontainer/` | Lightweight maintainer dev container for developing this repository itself (distinct from `template/.devcontainer/`). |
 | `justfile` | Root maintainer task runner orchestrating checks across the kit, `image/`, `tools/`, and generated docs (distinct from `template/justfile`). |
+| `config/` | Declarative `feature-flags.json` (checked by `scripts/check-feature-flags.py`) and `rollout-channels.json` (`canary`/`beta`/`stable` rings managed by `scripts/promote-channel`). |
+| `factory/` | [Open Factory Spec](factory/README.md) manifest, workers, stages, scorers, and automations (`scripts/check-factory-spec.py`). |
+| `.factory/` | Repo-local agent helpers: `droids/kit-reviewer.md` (PR review droid) and `skills/release-kit/SKILL.md` (release and rollback skill). |
+| `scripts/promote-channel`, `scripts/rollback-pin`, `scripts/sync-project-board` | Maintainer CLIs for rollout channel promotion/rollback, template pin rollback, and GitHub Project #5 board/label sync. |
 | `docs/reference.md` | Generated [repository reference](docs/reference.md) covering Copier options, pinned images, `image/tools.lock`, PR checks, and self-test stages (`scripts/generate-docs.py`). |
 | `tests/run.sh` | The kit's self-test. See below. |
+
+## Observability, feature flags, and rollout channels
+
+- **Observability:** Maintainer CLIs and the Go LSP adapter propagate
+  `RDC_TRACE_ID` (32-hex, auto-generated if unset), support
+  `RDC_LOG_FORMAT=text|json`, emit Prometheus/OpenMetrics counters when
+  `RDC_METRICS_FILE=<path>` is set, and write contextual JSON error reports
+  (breadcrumbs, trace ID, stack) when `RDC_ERROR_REPORT_FILE=<path>` is set.
+- **Opt-in local analytics:** Set `RDC_ANALYTICS_FILE=<path>` to record local
+  JSONL usage events from maintainer CLIs and the LSP adapter. When unset,
+  analytics is a strict no-op with zero network calls.
+- **Feature flags:** Flags are declared in `config/feature-flags.json` and
+  validated (including dead-flag detection) by `python3 scripts/check-feature-flags.py`.
+- **Rollout channels:** `config/rollout-channels.json` defines `canary`, `beta`,
+  and `stable` kit refs. Consumers can install from a channel with
+  `scripts/install-into --channel <canary|beta|stable> /path/to/project`;
+  maintainers promote or roll back rings with `scripts/promote-channel`.
+- **Project board sync:** `scripts/sync-project-board` synchronizes GitHub
+  Project #5 status fields and `stage:*` labels for issues and pull requests.
 
 ## Gate
 

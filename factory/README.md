@@ -14,7 +14,7 @@ Copier devcontainer kit (`template/`, `copier.yml`).
   runner environment matching [`.devcontainer/Dockerfile`](../.devcontainer/Dockerfile)
   with Docker Engine and Compose plugin access (no host Rust or Copier install required).
 - `workers/` — Role contracts (`foreman`, `architect`, `implementer`, `reviewer`)
-  scoped to `image/`, `template/`, `copier.yml`, `scripts/`, `tests/`, and `.github/`.
+  scoped to `image/`, `template/`, `copier.yml`, `config/`, `scripts/`, `tests/`, and `.github/`.
 - `stages/` — Stage prompt contracts (`triage`, `spec`, `implement`, `score`, `handoff`)
   mapped to `stage:*` labels.
 - `scorers/` — Evaluation rubrics (`code-quality`, `spec-conformance`) with a
@@ -32,8 +32,9 @@ python3 scripts/check-factory-spec.py
 
 `scripts/run-pr-checks.sh` runs this check alongside ShellCheck, `AGENTS.md`
 and file-size checks, `docs/reference.md` freshness, debt-marker, duplicate,
-and test-convention checks, image dependency/quality checks, label taxonomy
-tests, and wiki build tests. Locally, `just check-kit` adds
+test-convention, and feature-flag (`scripts/check-feature-flags.py`) checks,
+checker negative regressions (`tests/test-checkers.sh`), image
+dependency/quality checks, label taxonomy tests, and wiki build tests. Locally, `just check-kit` adds
 `tests/lint-workflows.sh` and `tests/render.sh`, while `just check` also runs
 `tests/lint-dockerfiles.sh` (and `just check-image` covers `image/` checks and
 `tests/test-lsp-adapter.sh`). On pull requests, `.github/workflows/pr-checks.yml`
@@ -51,7 +52,13 @@ Standing repository guardrails apply to every worker and automation:
   base images digest-pinned, and enforce `image/tools.lock` checksums and the
   seven-day release-age rule.
 - Preserve the offline, read-only `gate` and `rust-lsp` services and their
-  isolated Cargo caches.
+  isolated Cargo caches, and keep opt-in observability/analytics
+  (`RDC_TRACE_ID`, `RDC_METRICS_FILE`, `RDC_ERROR_REPORT_FILE`,
+  `RDC_ANALYTICS_FILE`) strictly local with zero network calls.
+- Declare feature flags in `config/feature-flags.json`, manage progressive
+  rollout channels (`canary`, `beta`, `stable`) in `config/rollout-channels.json`
+  via `scripts/promote-channel`, and keep GitHub Project #5 status synchronized
+  via `scripts/sync-project-board`.
 
 ## Consumer Copier Template Scope (`with_factory`)
 
