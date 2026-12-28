@@ -17,5 +17,5 @@ When an issue is opened or labeled `needs-triage` in `LesserLasagna/rust-devcont
    [`.github/labels.tsv`](../../../.github/labels.tsv).
 2. Classify missing `area: *` and priority (`P0`–`P3`) labels, removing
    `needs-triage` once prioritized.
-3. Verify affected boundaries (`image/`, `template/`, `scripts/`, `tests/`,
+3. Verify affected boundaries (`image/`, `template/`, `config/`, `scripts/`, `tests/`,
    `.github/`, `docs/`) before queuing for `feature-pipeline`.

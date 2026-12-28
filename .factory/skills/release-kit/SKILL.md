@@ -24,6 +24,12 @@ When `template/` or `copier.yml` changed and the existing OCI image (`version` +
    ```
 5. Merge the release PR into `main`, then create and push **only** the annotated kit tag `v<new-kit-version>` on the merge commit (never push an `image-v*` tag for a template-only release).
 6. Publish the GitHub Release (`gh release create v<new-kit-version> --generate-notes --notes-start-tag v<prev-kit-version>`).
+7. Promote the new kit tag across progressive rollout channels (`canary` -> `beta` -> `stable`) in `config/rollout-channels.json` (dry-run first, then `--apply` via PR):
+   ```sh
+   ./scripts/promote-channel canary v<new-kit-version>
+   ./scripts/promote-channel canary v<new-kit-version> --apply
+   ```
+   Use `./scripts/promote-channel --rollback <canary|beta|stable> [--apply]` to revert a ring to its `previous_ref`.
 
 ## 2. Verify Live Release Health
 
