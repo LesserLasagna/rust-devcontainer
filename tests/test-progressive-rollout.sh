@@ -20,6 +20,7 @@ if "$root/scripts/promote-channel" canary v9.9.9 --file "$channels" >/dev/null 2
 fi
 
 # 2. Dry-run with --skip-tag-check must not modify the file and should surface soak_hours
+orig_canary=$(get_ref "$channels" canary)
 out=$("$root/scripts/promote-channel" canary v0.2.4 --skip-tag-check --file "$channels")
 case "$out" in
   *DRY-RUN*v0.2.4*soak_hours=24h*) ;;
@@ -28,7 +29,7 @@ case "$out" in
     exit 1
     ;;
 esac
-[ "$(get_ref "$channels" canary)" = "v0.2.3" ] || {
+[ "$(get_ref "$channels" canary)" = "$orig_canary" ] || {
   printf 'FAIL: dry-run modified canary kit_ref\n' >&2
   exit 1
 }
