@@ -20,8 +20,12 @@ set -euo pipefail
 kit=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/lib/log.sh
 . "$kit/scripts/lib/log.sh"
+# shellcheck source=scripts/lib/flags.sh
+. "$kit/scripts/lib/flags.sh"
 rdc_init_trace
-rdc_enable_error_context install-into
+if rdc_flag_enabled contextual_error_reports; then
+  rdc_enable_error_context install-into
+fi
 start_ts=$(date +%s)
 rdc_breadcrumb parse-args
 
@@ -72,6 +76,9 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
   rdc_log INFO install-into "building ${image}"
   docker build -q -t "$image" "$kit/tools/copier" >&2
 fi
+if rdc_flag_enabled canary_ring_channel; then
+  rdc_log INFO install-into "canary_ring_channel enabled"
+fi
 rdc_breadcrumb copier-copy "target=${target} project_name=${name}"
 rdc_log INFO install-into "rendering kit into ${target} (project_name=${name})"
 
@@ -91,10 +98,14 @@ if [ "${#conflicts[@]}" -gt 0 ]; then
   printf 'install-into: %d existing file(s) differ and were left as they are; merge by hand:\n' \
     "${#conflicts[@]}" >&2
   printf '  %s\n' "${conflicts[@]}" >&2
-  rdc_metric_emit rdc_install_into_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Wall-clock duration of scripts/install-into in seconds"
-  rdc_metric_emit rdc_install_into_status gauge 3 "Exit status of scripts/install-into (0=ok, 3=conflicts)"
+  if rdc_flag_enabled prom_metrics_export; then
+    rdc_metric_emit rdc_install_into_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Wall-clock duration of scripts/install-into in seconds"
+    rdc_metric_emit rdc_install_into_status gauge 3 "Exit status of scripts/install-into (0=ok, 3=conflicts)"
+  fi
   exit 3
 fi
-rdc_metric_emit rdc_install_into_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Wall-clock duration of scripts/install-into in seconds"
-rdc_metric_emit rdc_install_into_status gauge 0 "Exit status of scripts/install-into (0=ok, 3=conflicts)"
+if rdc_flag_enabled prom_metrics_export; then
+  rdc_metric_emit rdc_install_into_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Wall-clock duration of scripts/install-into in seconds"
+  rdc_metric_emit rdc_install_into_status gauge 0 "Exit status of scripts/install-into (0=ok, 3=conflicts)"
+fi
 rdc_log INFO install-into "installed kit into ${target} with 0 conflicts"

@@ -1,0 +1,25 @@
+{
+  "flags": {
+    "prom_metrics_export": {
+      "default": true,
+      "status": "active",
+      "owner": "maintainers",
+      "added_on": "2026-12-28",
+      "description": "Enable Prometheus/OpenMetrics emission from maintainer CLI scripts when RDC_METRICS_FILE is configured."
+    },
+    "contextual_error_reports": {
+      "default": true,
+      "status": "active",
+      "owner": "maintainers",
+      "added_on": "2026-12-28",
+      "description": "Enable contextualized JSON error reports (breadcrumbs, trace ID, Bash stack) on script failures."
+    },
+    "canary_ring_channel": {
+      "default": false,
+      "status": "active",
+      "owner": "maintainers",
+      "added_on": "2026-12-28",
+      "description": "Opt in to canary ring release channel resolution for pre-release kit validation."
+    }
+  }
+}
