@@ -135,10 +135,15 @@ fi
 
 cat <<EOF
 
-Review, then finish the release:
+Review, verify docs, then finish the release:
 
+  python3 '$kit/scripts/generate-docs.py' --check
   git -C '$kit' add template/.kit-image-digest template/.devcontainer/compose.yaml.jinja
   git -C '$kit' commit -m '$commit_msg'
   git -C '$kit' tag -a 'v$kit_version' -m 'v$kit_version'
   git -C '$kit' push origin HEAD 'v$kit_version'
+
+After pushing v$kit_version, roll out progressively:
+
+  '$kit/scripts/promote-channel' canary 'v$kit_version' --apply
 EOF

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Test progressive rollout channels, promotion CLI, rollback, and install-into --channel.
+# Test progressive rollout channels, promotion CLI, soak enforcement, tag check, rollback, and install-into --channel.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -13,12 +13,18 @@ get_ref() {
   python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["channels"][sys.argv[2]]["kit_ref"])' "$1" "$2"
 }
 
-# 1. Dry-run must not modify the file
-out=$("$root/scripts/promote-channel" canary v0.2.4 --file "$channels")
+# 1. Default tag-existence check must reject non-existent tag
+if "$root/scripts/promote-channel" canary v9.9.9 --file "$channels" >/dev/null 2>&1; then
+  printf 'FAIL: expected non-existent tag v9.9.9 to fail without --skip-tag-check\n' >&2
+  exit 1
+fi
+
+# 2. Dry-run with --skip-tag-check must not modify the file and should surface soak_hours
+out=$("$root/scripts/promote-channel" canary v0.2.4 --skip-tag-check --file "$channels")
 case "$out" in
-  *DRY-RUN*v0.2.4*) ;;
+  *DRY-RUN*v0.2.4*soak_hours=24h*) ;;
   *)
-    printf 'FAIL: expected DRY-RUN output, got: %s\n' "$out" >&2
+    printf 'FAIL: expected DRY-RUN output with soak_hours=24h, got: %s\n' "$out" >&2
     exit 1
     ;;
 esac
@@ -27,29 +33,46 @@ esac
   exit 1
 }
 
-# 2. Direct jump to stable without beta must fail
-if "$root/scripts/promote-channel" stable v0.2.4 --apply --file "$channels" >/dev/null 2>&1; then
+# 3. Direct jump to stable without beta must fail
+if "$root/scripts/promote-channel" stable v0.2.4 --apply --skip-tag-check --file "$channels" >/dev/null 2>&1; then
   printf 'FAIL: expected direct jump canary->stable to fail\n' >&2
   exit 1
 fi
 
-# 3. Invalid SemVer must fail
-if "$root/scripts/promote-channel" canary 0.2.4 --apply --file "$channels" >/dev/null 2>&1; then
+# 4. Invalid SemVer must fail
+if "$root/scripts/promote-channel" canary 0.2.4 --apply --skip-tag-check --file "$channels" >/dev/null 2>&1; then
   printf 'FAIL: expected invalid SemVer 0.2.4 to fail\n' >&2
   exit 1
 fi
 
-# 4. Ordered promotion: canary -> beta -> stable
-"$root/scripts/promote-channel" canary v0.2.4 --apply --file "$channels" >/dev/null
+# 5. Ordered promotion with soak_hours enforcement and --force override
+"$root/scripts/promote-channel" canary v0.2.4 --apply --skip-tag-check --file "$channels" >/dev/null
 [ "$(get_ref "$channels" canary)" = "v0.2.4" ] || { printf 'FAIL: canary not updated\n' >&2; exit 1; }
 
-"$root/scripts/promote-channel" beta v0.2.4 --apply --file "$channels" >/dev/null
-[ "$(get_ref "$channels" beta)" = "v0.2.4" ] || { printf 'FAIL: beta not updated\n' >&2; exit 1; }
+# Immediate promotion to beta must fail due to 24h canary soak_hours
+if "$root/scripts/promote-channel" beta v0.2.4 --apply --skip-tag-check --file "$channels" >/dev/null 2>&1; then
+  printf 'FAIL: expected immediate canary->beta promotion to fail soak window check\n' >&2
+  exit 1
+fi
 
-"$root/scripts/promote-channel" stable v0.2.4 --apply --file "$channels" >/dev/null
-[ "$(get_ref "$channels" stable)" = "v0.2.4" ] || { printf 'FAIL: stable not updated\n' >&2; exit 1; }
+# --force overrides soak window
+"$root/scripts/promote-channel" beta v0.2.4 --apply --skip-tag-check --force --file "$channels" >/dev/null
+[ "$(get_ref "$channels" beta)" = "v0.2.4" ] || { printf 'FAIL: beta not updated with --force\n' >&2; exit 1; }
 
-# 5. Rollback dry-run vs --apply
+# Backdate beta promoted_at beyond 72h soak_hours so stable promotion passes without --force
+python3 - "$channels" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+d = json.loads(p.read_text(encoding="utf-8"))
+d["channels"]["beta"]["promoted_at"] = "2020-01-01T00:00:00Z"
+p.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
+PY
+
+"$root/scripts/promote-channel" stable v0.2.4 --apply --skip-tag-check --file "$channels" >/dev/null
+[ "$(get_ref "$channels" stable)" = "v0.2.4" ] || { printf 'FAIL: stable not updated after soak elapsed\n' >&2; exit 1; }
+
+# 6. Rollback dry-run vs --apply
 rb_out=$("$root/scripts/promote-channel" --rollback stable --file "$channels")
 case "$rb_out" in
   *DRY-RUN*v0.2.3*) ;;
@@ -63,7 +86,7 @@ esac
 "$root/scripts/promote-channel" --rollback stable --apply --file "$channels" >/dev/null
 [ "$(get_ref "$channels" stable)" = "v0.2.3" ] || { printf 'FAIL: rollback --apply did not revert stable\n' >&2; exit 1; }
 
-# 6. install-into --channel resolution and unknown channel rejection
+# 7. install-into --channel resolution and unknown channel rejection
 rc=0
 RDC_ROLLOUT_CHANNELS_FILE="$channels" "$root/scripts/install-into" --channel bogus "$tmp/out-bad" >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] || {
