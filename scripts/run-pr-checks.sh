@@ -36,5 +36,6 @@ python3 scripts/check-feature-flags.py
 tests/test-feature-flags.sh
 tests/test-progressive-rollout.sh
 tests/test-analytics.sh
+tests/test-checkers.sh
 python3 scripts/check-factory-spec.py
 scripts/test-build-wiki
