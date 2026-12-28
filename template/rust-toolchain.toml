@@ -1,4 +1,4 @@
-# The exact toolchain, matching the dev image's base (rust:1.98.1-bookworm,
+# The exact toolchain, matching the dev image's base (rust:1.100.1-bookworm,
 # pinned by digest in .devcontainer/Dockerfile). Bump both together;
 # scripts/preflight.sh fails when they differ.
 #
@@ -6,6 +6,6 @@
 # with RUSTUP_AUTO_INSTALL=0: a component listed here but missing there is an
 # error, never a download. On a host without the image, rustup installs them.
 [toolchain]
-channel = "1.98.1"
+channel = "1.100.1"
 components = ["rustfmt", "clippy", "rust-src", "rust-analyzer", "llvm-tools"]
 profile = "minimal"

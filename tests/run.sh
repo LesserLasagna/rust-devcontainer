@@ -367,7 +367,7 @@ distribution() {
     && grep -qx "digest=$digest_a" "$good/.kit-image-digest" \
     && grep -qF "image: \${RDC_IMAGE:-$fake_repo@$digest_a}" "$good/.devcontainer/compose.yaml" \
     && [ -f "$good/.devcontainer/compose.firewall.yaml" ] && [ -f "$good/.mcp.json" ] \
-    && grep -q 'msrv = "1.98.1"' "$good/clippy.toml"; then
+    && grep -q 'msrv = "1.100.1"' "$good/clippy.toml"; then
     pass copier-copy-renders-pins
   else
     fail copier-copy-renders-pins 'answers, pins or conditional files missing'
