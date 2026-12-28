@@ -31,11 +31,11 @@ type lspErrorReport struct {
 }
 
 type lspAnalyticsEvent struct {
-	Timestamp string `json:"timestamp"`
-	Component string `json:"component"`
-	Event     string `json:"event"`
-	TraceID   string `json:"trace_id"`
-	Detail    string `json:"detail"`
+	Timestamp  string            `json:"timestamp"`
+	Component  string            `json:"component"`
+	Event      string            `json:"event"`
+	TraceID    string            `json:"trace_id"`
+	Properties map[string]string `json:"properties"`
 }
 
 func resolveTraceID() string {
@@ -105,11 +105,11 @@ func recordAnalyticsEvent(event, detail string) {
 		return
 	}
 	payload := lspAnalyticsEvent{
-		Timestamp: time.Now().UTC().Format(time.RFC3339),
-		Component: "rust-lsp",
-		Event:     event,
-		TraceID:   resolveTraceID(),
-		Detail:    detail,
+		Timestamp:  time.Now().UTC().Format(time.RFC3339),
+		Component:  "rust-lsp",
+		Event:      event,
+		TraceID:    resolveTraceID(),
+		Properties: map[string]string{"detail": detail},
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {

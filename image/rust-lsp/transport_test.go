@@ -177,10 +177,10 @@ func TestAnalyticsEventRecording(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
 		t.Fatalf("invalid second analytics JSON: %v", err)
 	}
-	if first.Event != "lsp_write_message" || first.Detail != "initialized" || first.TraceID != traceID {
+	if first.Event != "lsp_write_message" || first.Properties["detail"] != "initialized" || first.TraceID != traceID {
 		t.Fatalf("unexpected first analytics event: %+v", first)
 	}
-	if second.Event != "lsp_write_error" || second.Detail != "textDocument/definition" || second.TraceID != traceID {
+	if second.Event != "lsp_write_error" || second.Properties["detail"] != "textDocument/definition" || second.TraceID != traceID {
 		t.Fatalf("unexpected second analytics event: %+v", second)
 	}
 }

@@ -155,6 +155,10 @@ services:
       CARGO_NET_OFFLINE: "true"
       LOG_LEVEL: ERROR
       RA_LOG: "off"
+      RDC_TRACE_ID: ${RDC_TRACE_ID:-}
+      RDC_LSP_METRICS_FILE: ${RDC_LSP_METRICS_FILE:-}
+      RDC_LSP_ERROR_REPORT_FILE: ${RDC_LSP_ERROR_REPORT_FILE:-}
+      RDC_LSP_ANALYTICS_FILE: ${RDC_LSP_ANALYTICS_FILE:-}
     volumes:
       - type: bind
         source: ${RDC_LSP_ROOT:-..}

@@ -45,9 +45,17 @@ PY
   prom_file="$tmp/kit.prom"
   export RDC_METRICS_FILE="$prom_file"
   rdc_metric_emit rdc_test_duration_seconds gauge 1.25 "Test duration in seconds" 'component="obs-test"'
-  grep -q '^# HELP rdc_test_duration_seconds Test duration in seconds$' "$prom_file"
-  grep -q '^# TYPE rdc_test_duration_seconds gauge$' "$prom_file"
+  rdc_metric_emit rdc_test_duration_seconds gauge 2.50 "Test duration in seconds" 'component="obs-test-2"'
+  [ "$(grep -c '^# HELP rdc_test_duration_seconds ' "$prom_file")" -eq 1 ] || {
+    printf 'FAIL: duplicate # HELP header in %s\n' "$prom_file" >&2
+    exit 1
+  }
+  [ "$(grep -c '^# TYPE rdc_test_duration_seconds ' "$prom_file")" -eq 1 ] || {
+    printf 'FAIL: duplicate # TYPE header in %s\n' "$prom_file" >&2
+    exit 1
+  }
   grep -q '^rdc_test_duration_seconds{component="obs-test"} 1\.25$' "$prom_file"
+  grep -q '^rdc_test_duration_seconds{component="obs-test-2"} 2\.50$' "$prom_file"
 )
 
 # 3. scripts/track-build-perf.py --prom-out

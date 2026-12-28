@@ -73,9 +73,15 @@ rdc_metric_emit() {
   local labels=${5:-}
   [ -n "${RDC_METRICS_FILE:-}" ] || return 0
   mkdir -p "$(dirname "$RDC_METRICS_FILE")"
+  local need_header=1
+  if [ -f "$RDC_METRICS_FILE" ] && grep -qF "# TYPE $name " "$RDC_METRICS_FILE"; then
+    need_header=0
+  fi
   {
-    printf '# HELP %s %s\n' "$name" "$help"
-    printf '# TYPE %s %s\n' "$name" "$mtype"
+    if [ "$need_header" -eq 1 ]; then
+      printf '# HELP %s %s\n' "$name" "$help"
+      printf '# TYPE %s %s\n' "$name" "$mtype"
+    fi
     if [ -n "$labels" ]; then
       printf '%s{%s} %s\n' "$name" "$labels" "$value"
     else
