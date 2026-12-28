@@ -84,6 +84,16 @@ def extract_fields(issue: dict[str, Any], open_pr_issues: set[int]) -> dict[str,
     return desired
 
 
+def resolve_option(options: dict[str, str], target_val: str) -> tuple[str, str] | None:
+    if target_val in options:
+        return (target_val, options[target_val])
+    target_lower = target_val.lower()
+    for name, opt_id in options.items():
+        if name.lower() == target_lower:
+            return (name, opt_id)
+    return None
+
+
 def load_field_map(owner: str, project: int) -> dict[str, tuple[str, dict[str, str]]]:
     raw = gh_json(["project", "field-list", str(project), "--owner", owner, "--format", "json"])
     field_map: dict[str, tuple[str, dict[str, str]]] = {}
@@ -150,14 +160,15 @@ def main() -> int:
             if field_name not in field_map:
                 continue
             field_id, options = field_map[field_name]
-            option_id = options.get(target_val)
-            if not option_id:
+            resolved = resolve_option(options, target_val)
+            if not resolved:
                 continue
+            canonical_val, option_id = resolved
             norm = field_name.lower().replace(" ", "")
             current_val = next((v for k, v in item.items() if k.lower().replace(" ", "").replace("_", "") == norm and isinstance(v, str)), "")
-            if current_val == target_val:
+            if current_val.lower() == canonical_val.lower():
                 continue
-            print(f"[{mode}] #{num}: {field_name}: '{current_val}' -> '{target_val}'")
+            print(f"[{mode}] #{num}: {field_name}: '{current_val}' -> '{canonical_val}'")
             updates += 1
             if args.apply:
                 run_gh(

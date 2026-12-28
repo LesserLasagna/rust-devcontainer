@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Promote or roll back a progressive rollout channel in config/rollout-channels.json.
 #
-#   scripts/promote-channel <canary|beta|stable> <vX.Y.Z> [--apply] [--file <path>]
+#   scripts/promote-channel <canary|beta|stable> <vX.Y.Z> [--apply] [--force] [--skip-tag-check] [--file <path>]
 #   scripts/promote-channel --rollback <canary|beta|stable> [--apply] [--file <path>]
 #
 # Dry-run by default; pass --apply to write changes.
@@ -25,13 +25,15 @@ rdc_breadcrumb parse-args
 usage() {
   cat >&2 <<'EOF'
 usage:
-  scripts/promote-channel <canary|beta|stable> <vX.Y.Z> [--apply] [--file <path>]
+  scripts/promote-channel <canary|beta|stable> <vX.Y.Z> [--apply] [--force] [--skip-tag-check] [--file <path>]
   scripts/promote-channel --rollback <canary|beta|stable> [--apply] [--file <path>]
 EOF
 }
 
 mode="promote"
 apply=0
+force=0
+skip_tag_check=0
 channels_file="${RDC_ROLLOUT_CHANNELS_FILE:-$kit/config/rollout-channels.json}"
 positional=()
 
@@ -43,6 +45,14 @@ while [ "$#" -gt 0 ]; do
       ;;
     --apply)
       apply=1
+      shift
+      ;;
+    --force)
+      force=1
+      shift
+      ;;
+    --skip-tag-check)
+      skip_tag_check=1
       shift
       ;;
     --file)
@@ -100,9 +110,17 @@ if [ ! -f "$channels_file" ]; then
   exit 1
 fi
 
-rdc_breadcrumb update-channel "mode=${mode} channel=${channel} apply=${apply}"
+if [ "$mode" = "promote" ] && [ "$skip_tag_check" -eq 0 ]; then
+  if ! git -C "$kit" rev-parse --verify --quiet "refs/tags/${target_ref}" >/dev/null 2>&1; then
+    printf 'promote-channel: git tag %s not found in %s (pass --skip-tag-check for offline/dry-run testing)\n' "$target_ref" "$kit" >&2
+    exit 1
+  fi
+fi
 
-python3 - "$channels_file" "$mode" "$channel" "$target_ref" "$apply" <<'PY'
+rdc_breadcrumb update-channel "mode=${mode} channel=${channel} apply=${apply} force=${force}"
+
+python3 - "$channels_file" "$mode" "$channel" "$target_ref" "$apply" "$force" <<'PY'
+from datetime import datetime, timezone
 import json
 import sys
 from pathlib import Path
@@ -112,6 +130,7 @@ mode = sys.argv[2]
 channel = sys.argv[3]
 target_ref = sys.argv[4]
 apply_flag = sys.argv[5] == "1"
+force_flag = sys.argv[6] == "1"
 
 data = json.loads(path.read_text(encoding="utf-8"))
 channels = data.get("channels")
@@ -122,10 +141,35 @@ if not isinstance(channels, dict) or channel not in channels:
 entry = channels[channel]
 current_ref = entry.get("kit_ref", "")
 previous_ref = entry.get("previous_ref", "")
+soak_hours = entry.get("soak_hours", 0)
+now_utc = datetime.now(timezone.utc)
+
+
+def check_upstream_soak(upstream_name: str, upstream_entry: dict) -> None:
+    req_hours = upstream_entry.get("soak_hours", 0) or 0
+    promoted_at = upstream_entry.get("promoted_at")
+    if req_hours <= 0 or not promoted_at or force_flag:
+        return
+    try:
+        ts = datetime.fromisoformat(promoted_at.replace("Z", "+00:00"))
+    except ValueError:
+        return
+    elapsed_hours = (now_utc - ts).total_seconds() / 3600.0
+    if elapsed_hours < req_hours:
+        remaining = req_hours - elapsed_hours
+        print(
+            f"promote-channel: cannot promote {channel} to {target_ref}; "
+            f"{upstream_name} soak window not met ({elapsed_hours:.1f}h/{req_hours}h elapsed, "
+            f"{remaining:.1f}h remaining; pass --force to override)",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
 
 if mode == "promote":
     if channel == "beta":
-        canary_ref = channels.get("canary", {}).get("kit_ref", "")
+        canary_entry = channels.get("canary", {})
+        canary_ref = canary_entry.get("kit_ref", "")
         if canary_ref != target_ref:
             print(
                 f"promote-channel: cannot promote beta to {target_ref}; "
@@ -133,8 +177,10 @@ if mode == "promote":
                 file=sys.stderr,
             )
             sys.exit(1)
+        check_upstream_soak("canary", canary_entry)
     elif channel == "stable":
-        beta_ref = channels.get("beta", {}).get("kit_ref", "")
+        beta_entry = channels.get("beta", {})
+        beta_ref = beta_entry.get("kit_ref", "")
         if beta_ref != target_ref:
             print(
                 f"promote-channel: cannot promote stable to {target_ref}; "
@@ -142,10 +188,12 @@ if mode == "promote":
                 file=sys.stderr,
             )
             sys.exit(1)
+        check_upstream_soak("beta", beta_entry)
 
     new_ref = target_ref
     new_prev = current_ref if current_ref != new_ref else previous_ref
-    action = f"promote {channel}: {current_ref} -> {new_ref}"
+    soak_note = f" [soak_hours={soak_hours}h]" if soak_hours else ""
+    action = f"promote {channel}: {current_ref} -> {new_ref}{soak_note}"
 else:
     if not previous_ref:
         print(f"promote-channel: channel '{channel}' has no previous_ref to roll back to", file=sys.stderr)
@@ -157,6 +205,7 @@ else:
 if apply_flag:
     entry["kit_ref"] = new_ref
     entry["previous_ref"] = new_prev
+    entry["promoted_at"] = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     print(f"APPLIED: {action} ({path})")
 else:
