@@ -1,0 +1,40 @@
+name: Project board sync
+
+on:
+  issues:
+    types: [opened, reopened, closed, labeled, unlabeled, assigned, unassigned]
+  pull_request:
+    types: [opened, reopened, closed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync-project-board:
+    name: Sync GitHub Project #5
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Sync issues and fields to Project #5
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          if [ -z "${GH_TOKEN:-}" ]; then
+            {
+              echo "### Project board sync skipped"
+              echo ""
+              echo "Add a Personal Access Token with the \`project\` scope as repository secret \`PROJECT_TOKEN\` to enable automatic GitHub Project v2 synchronization in GitHub Actions."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          args=(--owner LesserLasagna --project 5 --repo LesserLasagna/rust-devcontainer --apply)
+          if [ -n "${ISSUE_NUMBER:-}" ]; then
+            args+=(--issue "$ISSUE_NUMBER")
+          fi
+          python3 scripts/sync-project-board "${args[@]}"
