@@ -15,7 +15,7 @@ Refresh with `python3 scripts/generate-docs.py` and verify with
 | --- | --- | --- | --- | --- |
 | `project_name` | `str` | `my-project` | yes | Project name (also the compose project, image-cache and volume prefix) |
 | `project_slug` | `str` | `{{ project_name \| lower \| replace(' ', '-') \| replace('_', '-') \| replace('.', '-') }}` | no (derived) | Slug for compose names (derived from the project name) |
-| `msrv` | `str` | `1.98.1` | yes | Minimum supported Rust version (clippy.toml msrv) |
+| `msrv` | `str` | `1.100.1` | yes | Minimum supported Rust version (clippy.toml msrv) |
 | `coverage_min` | `int` | `90` | yes | Line-coverage floor the gate enforces, in percent |
 | `with_firewall` | `bool` | `false` | yes | Add the opt-in egress firewall sidecar (compose.firewall.yaml)? |
 | `with_lsp` | `bool` | `true` | yes | Add the offline rust-analyzer MCP server for agents (.mcp.json, scripts/rust-lsp)? |
@@ -45,8 +45,8 @@ Copied once on initial `copier copy` and never overwritten by `copier update`:
 | `image/Dockerfile` | `editorconfig` | `mstruebing/editorconfig-checker` | `4.0.2` | `sha256:2ba6232bfa0058f72f5f7d7816711590aa764afab1542af30b3ecb4553587918` |
 | `image/Dockerfile` | `gitleaks` | `ghcr.io/gitleaks/gitleaks` | `v8.30.1` | `sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f` |
 | `image/Dockerfile` | `taplo` | `tamasfe/taplo` | `0.10.0` | `sha256:e0e247250609d2c0f3a77bc8003dc21eaa16ffd1b07ef4bad16c35f6845eec2b` |
-| `image/Dockerfile` | `mutants` | `rust` | `1.98.1-bookworm` | `sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e` |
-| `image/Dockerfile` | `dev` | `rust` | `1.98.1-bookworm` | `sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e` |
+| `image/Dockerfile` | `mutants` | `rust` | `1.100.1-bookworm` | `sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d` |
+| `image/Dockerfile` | `dev` | `rust` | `1.100.1-bookworm` | `sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d` |
 | `tools/copier/Dockerfile` | - | `python` | `3.13-slim-bookworm` | `sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3` |
 | `.devcontainer/Dockerfile` | - | `debian` | `bookworm-slim` | `sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e` |
 | `template/.devcontainer/{% if with_firewall %}firewall{% endif %}/Dockerfile` | - | `debian` | `bookworm-slim` | `sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e` |
@@ -55,13 +55,13 @@ Copied once on initial `copier copy` and never overwritten by `copier update`:
 
 | Tool | Version | Checksum / Source |
 | --- | --- | --- |
-| `cargo-deny` | `0.20.2` | `SHA256` (`9f12ed4c4993...`) |
-| `cargo-machete` | `0.9.2` | `SHA256` (`48200087f54c...`) |
-| `cargo-llvm-cov` | `0.9.2` | `SHA256` (`8d863ab2df1f...`) |
-| `cargo-nextest` | `0.9.152` | `SHA256` (`521c5f790ed0...`) |
-| `typos` | `1.51.1` | `SHA256` (`93c301fd4120...`) |
-| `just` | `1.59.0` | `SHA256` (`409044617b6f...`) |
-| `cargo-hack` | `0.6.47` | `SHA256` (`9381f6449ed0...`) |
+| `cargo-deny` | `0.22.3` | `SHA256` (`f035cdae9465...`) |
+| `cargo-machete` | `0.10.1` | `SHA256` (`785d38198514...`) |
+| `cargo-llvm-cov` | `0.9.4` | `SHA256` (`bbb821cd0a04...`) |
+| `cargo-nextest` | `0.9.154` | `SHA256` (`20e8811cceb5...`) |
+| `typos` | `1.53.0` | `SHA256` (`e9f7ad767336...`) |
+| `just` | `1.60.0` | `SHA256` (`c8f0c3c43a4a...`) |
+| `cargo-hack` | `0.6.48` | `SHA256` (`8d9e71d81bba...`) |
 | `cargo-semver-checks` | `0.52.0` | `SHA256` (`4fc67b86b97d...`) |
 | `cargo-mutants` | `27.1.0` | Built from source (`cargo install --locked`) |
 | `wasm-bindgen` | `0.2.130` | `SHA256` (`9687f3bb551b...`) |

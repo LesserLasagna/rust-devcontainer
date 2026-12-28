@@ -49,10 +49,10 @@ project_slug:
 msrv:
   type: str
   help: Minimum supported Rust version (clippy.toml msrv)
-  default: "1.98.1"
+  default: "1.100.1"
   validator: >-
     {% if not (msrv | regex_search('^1\.[0-9]+(\.[0-9]+)?$')) %}
-    Use a Rust version such as 1.98.1.
+    Use a Rust version such as 1.100.1.
     {% endif %}
 
 coverage_min:
