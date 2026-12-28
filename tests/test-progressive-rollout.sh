@@ -83,9 +83,18 @@ exit 0
 STUB
 chmod 0755 "$fakebin/docker"
 
+rc=0
+RDC_ROLLOUT_CHANNELS_FILE="$channels" \
+  "$root/scripts/install-into" --channel canary "$tmp/out-canary-blocked" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || {
+  printf 'FAIL: expected exit 2 for --channel canary without canary_ring_channel flag, got %s\n' "$rc" >&2
+  exit 1
+}
+
 docker_args="$tmp/docker-args.txt"
 PATH="$fakebin:$PATH" \
   FAKE_DOCKER_ARGS_FILE="$docker_args" \
+  RDC_FLAG_CANARY_RING_CHANNEL=1 \
   RDC_ROLLOUT_CHANNELS_FILE="$channels" \
   "$root/scripts/install-into" --channel canary "$tmp/out-canary" >/dev/null 2>&1
 

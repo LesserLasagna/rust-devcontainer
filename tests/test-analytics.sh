@@ -22,12 +22,19 @@ export RDC_TRACE_ID="abcdef0123456789abcdef0123456789"
 
 rdc_track_event install-into kit_installed channel=canary token=ghp_SuperSecretToken1234567890
 rdc_track_event promote-channel channel_promoted ring=beta mode=apply
+# shellcheck source=image/install-tools.sh
+. "$root/image/install-tools.sh"
+track_image_event tool_installed cargo-deny
 
 python3 - "$analytics_file" <<'PY'
 import json, sys
 
 lines = [l for l in open(sys.argv[1], encoding="utf-8").read().splitlines() if l.strip()]
-assert len(lines) == 2, f"expected 2 JSONL events, got {len(lines)}"
+assert len(lines) == 3, f"expected 3 JSONL events, got {len(lines)}"
+for line in lines:
+    rec = json.loads(line)
+    assert set(rec.keys()) == {"timestamp", "component", "event", "trace_id", "properties"}, rec
+    assert isinstance(rec["properties"], dict), rec
 
 first = json.loads(lines[0])
 assert first["component"] == "install-into", first

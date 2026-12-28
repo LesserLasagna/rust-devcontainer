@@ -3,7 +3,7 @@
 # container (tools/copier), so the project gets .copier-answers.yml and can
 # later take kit releases with `copier update`.
 #
-#   scripts/install-into [--name NAME] [--vcs-ref REF] [-d KEY=VALUE]... TARGET_DIR
+#   scripts/install-into [--name NAME] [--vcs-ref REF] [--channel CHANNEL] [-d KEY=VALUE]... TARGET_DIR
 #
 # NAME defaults to TARGET_DIR's name; REF to the kit's latest release tag
 # (copier's default). -d passes any other answer (msrv, coverage_min,
@@ -45,6 +45,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --channel)
       channel_name=${2:?--channel needs a value}
+      if [ "$channel_name" = "canary" ] && ! rdc_flag_enabled canary_ring_channel; then
+        printf 'install-into: --channel canary requires canary_ring_channel flag (set RDC_FLAG_CANARY_RING_CHANNEL=1)\n' >&2
+        exit 2
+      fi
       channels_file="${RDC_ROLLOUT_CHANNELS_FILE:-$kit/config/rollout-channels.json}"
       resolved_ref=$(python3 - "$channels_file" "$channel_name" <<'PY'
 import json, sys
@@ -56,8 +60,7 @@ except Exception:
 print(ref)
 PY
 ) || {
-        printf 'install-into: unknown rollout channel: %s
-' "$channel_name" >&2
+        printf 'install-into: unknown rollout channel: %s\n' "$channel_name" >&2
         exit 2
       }
       args+=(--vcs-ref "$resolved_ref")
@@ -75,7 +78,7 @@ PY
   esac
 done
 [ "$#" -eq 1 ] || {
-  printf 'usage: scripts/install-into [--name NAME] [--vcs-ref REF] [-d KEY=VALUE]... TARGET_DIR\n' >&2
+  printf 'usage: scripts/install-into [--name NAME] [--vcs-ref REF] [--channel CHANNEL] [-d KEY=VALUE]... TARGET_DIR\n' >&2
   exit 2
 }
 mkdir -p "$1"
@@ -97,9 +100,6 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
   rdc_breadcrumb prepare-image "building ${image}"
   rdc_log INFO install-into "building ${image}"
   docker build -q -t "$image" "$kit/tools/copier" >&2
-fi
-if rdc_flag_enabled canary_ring_channel; then
-  rdc_log INFO install-into "canary_ring_channel enabled"
 fi
 rdc_breadcrumb copier-copy "target=${target} project_name=${name}"
 rdc_log INFO install-into "rendering kit into ${target} (project_name=${name})"

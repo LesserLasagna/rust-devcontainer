@@ -47,7 +47,14 @@ emit_metric() {
   local metric_ref=$1
   [ -z "${5:-}" ] || metric_ref="$1{$5}"
   mkdir -p "$(dirname "$RDC_METRICS_FILE")"
-  printf '# HELP %s %s\n# TYPE %s %s\n%s %s\n' "$1" "$4" "$1" "$2" "$metric_ref" "$3" >>"$RDC_METRICS_FILE"
+  local need_header=1
+  if [ -f "$RDC_METRICS_FILE" ] && grep -qF "# TYPE $1 " "$RDC_METRICS_FILE"; then
+    need_header=0
+  fi
+  {
+    [ "$need_header" -eq 0 ] || printf '# HELP %s %s\n# TYPE %s %s\n' "$1" "$4" "$1" "$2"
+    printf '%s %s\n' "$metric_ref" "$3"
+  } >>"$RDC_METRICS_FILE"
 }
 
 track_image_event() {
@@ -147,6 +154,7 @@ fetch() {
   fi
   install -m 0755 "$found" "/usr/local/bin/$binary"
   emit_metric rdc_install_tool_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Install duration in seconds" "tool=\"$name\""
+  track_image_event "tool_installed" "$name"
 }
 
 main() {
