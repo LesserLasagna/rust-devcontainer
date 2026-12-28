@@ -25,6 +25,10 @@ kit=$(cd "$(dirname "$0")/.." && pwd)
 . "$kit/scripts/lib/log.sh"
 # shellcheck source=scripts/lib/retry.sh
 . "$kit/scripts/lib/retry.sh"
+rdc_init_trace
+rdc_enable_error_context release
+start_ts=$(date +%s)
+rdc_breadcrumb parse-args
 pins=$kit/template/.kit-image-digest
 compose=$kit/template/.devcontainer/compose.yaml.jinja
 
@@ -78,6 +82,7 @@ case "$repo" in
     ;;
 esac
 if [ -z "$digest" ]; then
+  rdc_breadcrumb resolve-digest "${repo}:${version}"
   rdc_log INFO release "resolving manifest digest for ${repo}:${version}"
   digest=$(rdc_retry_with_breaker release docker buildx imagetools inspect "$repo:$version" --format '{{json .Manifest.Digest}}' | tr -d '"')
 fi
@@ -87,6 +92,7 @@ fi
 }
 ref=$repo@$digest
 
+rdc_breadcrumb write-pins "image=${version} kit=${kit_version}"
 # The two pins, rewritten in place; anything else in either file is kept.
 sed -i -e "s|^version=.*|version=$version|" -e "s|^image=.*|image=$repo|" \
   -e "s|^digest=.*|digest=$digest|" "$pins"
@@ -104,10 +110,14 @@ rdc_log INFO release "pinned ${ref} (image ${version}, kit ${kit_version})"
 printf 'release: pinned %s (image %s, kit %s)\n' "$ref" "$version" "$kit_version"
 
 if [ "$test" = 1 ]; then
+  rdc_breadcrumb self-test "core against ${ref}"
   rdc_log INFO release "running self-test (core) against ${ref}"
   printf 'release: self-test (core) against %s...\n' "$ref"
   RDC_IMAGE=$ref "$kit/tests/run.sh" core
 fi
+
+rdc_metric_emit rdc_release_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Wall-clock duration of scripts/release in seconds"
+rdc_metric_emit rdc_release_status gauge 0 "Exit status of scripts/release"
 
 commit_msg="chore(release): pin image $version"
 if [ "$kit_version" != "$version" ]; then
