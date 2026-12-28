@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# Promote or roll back a progressive rollout channel in config/rollout-channels.json.
+#
+#   scripts/promote-channel <canary|beta|stable> <vX.Y.Z> [--apply] [--file <path>]
+#   scripts/promote-channel --rollback <canary|beta|stable> [--apply] [--file <path>]
+#
+# Dry-run by default; pass --apply to write changes.
+set -euo pipefail
+
+kit=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/lib/log.sh
+. "$kit/scripts/lib/log.sh"
+# shellcheck source=scripts/lib/flags.sh
+. "$kit/scripts/lib/flags.sh"
+
+rdc_init_trace
+if rdc_flag_enabled contextual_error_reports; then
+  rdc_enable_error_context promote-channel
+fi
+start_ts=$(date +%s)
+rdc_breadcrumb parse-args
+
+usage() {
+  cat >&2 <<'EOF'
+usage:
+  scripts/promote-channel <canary|beta|stable> <vX.Y.Z> [--apply] [--file <path>]
+  scripts/promote-channel --rollback <canary|beta|stable> [--apply] [--file <path>]
+EOF
+}
+
+mode="promote"
+apply=0
+channels_file="${RDC_ROLLOUT_CHANNELS_FILE:-$kit/config/rollout-channels.json}"
+positional=()
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --rollback)
+      mode="rollback"
+      shift
+      ;;
+    --apply)
+      apply=1
+      shift
+      ;;
+    --file)
+      channels_file=${2:?--file needs a path}
+      shift 2
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    -*)
+      printf 'promote-channel: unknown option: %s\n' "$1" >&2
+      usage
+      exit 2
+      ;;
+    *)
+      positional+=("$1")
+      shift
+      ;;
+  esac
+done
+
+channel=""
+target_ref=""
+
+if [ "$mode" = "rollback" ]; then
+  if [ "${#positional[@]}" -ne 1 ]; then
+    usage
+    exit 2
+  fi
+  channel="${positional[0]}"
+else
+  if [ "${#positional[@]}" -ne 2 ]; then
+    usage
+    exit 2
+  fi
+  channel="${positional[0]}"
+  target_ref="${positional[1]}"
+  if [[ ! "$target_ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    printf 'promote-channel: invalid SemVer tag %s (expected vX.Y.Z)\n' "$target_ref" >&2
+    exit 2
+  fi
+fi
+
+case "$channel" in
+  canary | beta | stable) ;;
+  *)
+    printf 'promote-channel: unknown channel %s (expected canary, beta, or stable)\n' "$channel" >&2
+    exit 2
+    ;;
+esac
+
+if [ ! -f "$channels_file" ]; then
+  printf 'promote-channel: channels file not found: %s\n' "$channels_file" >&2
+  exit 1
+fi
+
+rdc_breadcrumb update-channel "mode=${mode} channel=${channel} apply=${apply}"
+
+python3 - "$channels_file" "$mode" "$channel" "$target_ref" "$apply" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+mode = sys.argv[2]
+channel = sys.argv[3]
+target_ref = sys.argv[4]
+apply_flag = sys.argv[5] == "1"
+
+data = json.loads(path.read_text(encoding="utf-8"))
+channels = data.get("channels")
+if not isinstance(channels, dict) or channel not in channels:
+    print(f"promote-channel: missing channel '{channel}' in {path}", file=sys.stderr)
+    sys.exit(1)
+
+entry = channels[channel]
+current_ref = entry.get("kit_ref", "")
+previous_ref = entry.get("previous_ref", "")
+
+if mode == "promote":
+    if channel == "beta":
+        canary_ref = channels.get("canary", {}).get("kit_ref", "")
+        if canary_ref != target_ref:
+            print(
+                f"promote-channel: cannot promote beta to {target_ref}; "
+                f"canary must be on {target_ref} first (currently {canary_ref})",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    elif channel == "stable":
+        beta_ref = channels.get("beta", {}).get("kit_ref", "")
+        if beta_ref != target_ref:
+            print(
+                f"promote-channel: cannot promote stable to {target_ref}; "
+                f"beta must be on {target_ref} first (currently {beta_ref})",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+    new_ref = target_ref
+    new_prev = current_ref if current_ref != new_ref else previous_ref
+    action = f"promote {channel}: {current_ref} -> {new_ref}"
+else:
+    if not previous_ref:
+        print(f"promote-channel: channel '{channel}' has no previous_ref to roll back to", file=sys.stderr)
+        sys.exit(1)
+    new_ref = previous_ref
+    new_prev = current_ref
+    action = f"rollback {channel}: {current_ref} -> {new_ref}"
+
+if apply_flag:
+    entry["kit_ref"] = new_ref
+    entry["previous_ref"] = new_prev
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    print(f"APPLIED: {action} ({path})")
+else:
+    print(f"DRY-RUN: {action} (pass --apply to write {path})")
+PY
+
+if rdc_flag_enabled prom_metrics_export; then
+  rdc_metric_emit rdc_promote_channel_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Wall-clock duration of scripts/promote-channel in seconds"
+fi
+rdc_log INFO promote-channel "completed mode=${mode} channel=${channel} apply=${apply}"

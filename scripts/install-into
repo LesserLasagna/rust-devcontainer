@@ -41,6 +41,26 @@ while [ "$#" -gt 0 ]; do
       args+=(--vcs-ref "${2:?--vcs-ref needs a value}")
       shift 2
       ;;
+    --channel)
+      channel_name=${2:?--channel needs a value}
+      channels_file="${RDC_ROLLOUT_CHANNELS_FILE:-$kit/config/rollout-channels.json}"
+      resolved_ref=$(python3 - "$channels_file" "$channel_name" <<'PY'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+    ref = data["channels"][sys.argv[2]]["kit_ref"]
+except Exception:
+    sys.exit(2)
+print(ref)
+PY
+) || {
+        printf 'install-into: unknown rollout channel: %s
+' "$channel_name" >&2
+        exit 2
+      }
+      args+=(--vcs-ref "$resolved_ref")
+      shift 2
+      ;;
     -d | --data)
       args+=(--data "${2:?-d needs KEY=VALUE}")
       shift 2
