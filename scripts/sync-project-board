@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Synchronize GitHub repository issues onto a GitHub Project v2 board.
+
+Usage:
+  scripts/sync-project-board [--owner LesserLasagna] [--project 5]
+                             [--repo LesserLasagna/rust-devcontainer]
+                             [--issue N] [--apply]
+
+Runs in dry-run mode by default; pass --apply to add missing items and update
+Status, Priority, Issue Type, and Area fields on the project board.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from typing import Any
+
+CLOSE_RE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b", re.IGNORECASE)
+PRIORITY_RE = re.compile(r"^(?:priority:\s*)?(p[0-3])$", re.IGNORECASE)
+
+
+def run_gh(args: list[str]) -> str:
+    proc = subprocess.run(["gh", *args], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"gh {' '.join(args)} failed ({proc.returncode}): {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def gh_json(args: list[str]) -> Any:
+    return json.loads(run_gh(args))
+
+
+def collect_open_pr_issues(repo: str) -> set[int]:
+    prs = gh_json(["pr", "list", "--repo", repo, "--state", "open", "--limit", "200", "--json", "number,body"])
+    linked: set[int] = set()
+    for pr in prs:
+        body = pr.get("body") or ""
+        for match in CLOSE_RE.finditer(body):
+            linked.add(int(match.group(1)))
+    return linked
+
+
+def extract_fields(issue: dict[str, Any], open_pr_issues: set[int]) -> dict[str, str]:
+    labels = [lbl.get("name", "") for lbl in issue.get("labels", [])]
+    labels_lower = {lbl.lower() for lbl in labels}
+    assignees = issue.get("assignees") or []
+    state = (issue.get("state") or "").upper()
+    number = int(issue["number"])
+
+    priority = ""
+    issue_type = ""
+    area = ""
+    for lbl in labels:
+        m = PRIORITY_RE.match(lbl.strip())
+        if m and not priority:
+            priority = m.group(1).upper()
+        elif lbl.lower().startswith("type:") and not issue_type:
+            issue_type = lbl.split(":", 1)[1].strip().lower()
+        elif lbl.lower().startswith("area:") and not area:
+            area = lbl.split(":", 1)[1].strip().lower()
+
+    if state == "CLOSED":
+        status = "Done"
+    elif number in open_pr_issues:
+        status = "In Review"
+    elif "status: in-progress" in labels_lower or len(assignees) > 0:
+        status = "In Progress"
+    elif "needs-triage" in labels_lower or not priority:
+        status = "Triage"
+    else:
+        status = "Todo"
+
+    desired = {"Status": status}
+    if priority:
+        desired["Priority"] = priority
+    if issue_type:
+        desired["Issue Type"] = issue_type
+    if area:
+        desired["Area"] = area
+    return desired
+
+
+def load_field_map(owner: str, project: int) -> dict[str, tuple[str, dict[str, str]]]:
+    raw = gh_json(["project", "field-list", str(project), "--owner", owner, "--format", "json"])
+    field_map: dict[str, tuple[str, dict[str, str]]] = {}
+    for field in raw.get("fields", []):
+        options = {opt["name"]: opt["id"] for opt in field.get("options", [])}
+        if options:
+            field_map[field["name"]] = (field["id"], options)
+    return field_map
+
+
+def load_project_items(owner: str, project: int) -> dict[int, dict[str, Any]]:
+    raw = gh_json(["project", "item-list", str(project), "--owner", owner, "--limit", "500", "--format", "json"])
+    by_issue: dict[int, dict[str, Any]] = {}
+    for item in raw.get("items", []):
+        content = item.get("content") or {}
+        if content.get("type") == "Issue" and "number" in content:
+            by_issue[int(content["number"])] = item
+    return by_issue
+
+
+def load_issues(repo: str, issue_num: int | None) -> list[dict[str, Any]]:
+    fields = "number,state,url,labels,assignees"
+    if issue_num is not None:
+        return [gh_json(["issue", "view", str(issue_num), "--repo", repo, "--json", fields])]
+    return gh_json(["issue", "list", "--repo", repo, "--state", "all", "--limit", "500", "--json", fields])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Sync repository issues with GitHub Project v2 board.")
+    parser.add_argument("--owner", default="LesserLasagna")
+    parser.add_argument("--project", type=int, default=5)
+    parser.add_argument("--repo", default="LesserLasagna/rust-devcontainer")
+    parser.add_argument("--issue", type=int, default=None)
+    parser.add_argument("--apply", action="store_true", help="Apply mutations (default is dry-run)")
+    args = parser.parse_args()
+
+    project_meta = gh_json(["project", "view", str(args.project), "--owner", args.owner, "--format", "json"])
+    project_id = project_meta["id"]
+    field_map = load_field_map(args.owner, args.project)
+    items_by_issue = load_project_items(args.owner, args.project)
+    open_pr_issues = collect_open_pr_issues(args.repo)
+    issues = sorted(load_issues(args.repo, args.issue), key=lambda i: int(i["number"]))
+
+    mode = "APPLY" if args.apply else "DRY-RUN"
+    updates = 0
+    for issue in issues:
+        num = int(issue["number"])
+        desired = extract_fields(issue, open_pr_issues)
+        item = items_by_issue.get(num)
+
+        if item is None:
+            print(f"[{mode}] #{num}: add to project #{args.project}")
+            updates += 1
+            if args.apply:
+                added = gh_json(
+                    ["project", "item-add", str(args.project), "--owner", args.owner, "--url", issue["url"], "--format", "json"]
+                )
+                item = {"id": added["id"]}
+            else:
+                item = {"id": "<new>"}
+
+        item_id = item["id"]
+        for field_name, target_val in desired.items():
+            if field_name not in field_map:
+                continue
+            field_id, options = field_map[field_name]
+            option_id = options.get(target_val)
+            if not option_id:
+                continue
+            norm = field_name.lower().replace(" ", "")
+            current_val = next((v for k, v in item.items() if k.lower().replace(" ", "").replace("_", "") == norm and isinstance(v, str)), "")
+            if current_val == target_val:
+                continue
+            print(f"[{mode}] #{num}: {field_name}: '{current_val}' -> '{target_val}'")
+            updates += 1
+            if args.apply:
+                run_gh(
+                    [
+                        "project",
+                        "item-edit",
+                        "--id",
+                        item_id,
+                        "--project-id",
+                        project_id,
+                        "--field-id",
+                        field_id,
+                        "--single-select-option-id",
+                        option_id,
+                    ]
+                )
+
+    print(f"sync-project-board ({mode}): {len(issues)} issue(s) inspected, {updates} change(s).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
