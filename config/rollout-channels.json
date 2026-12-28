@@ -1,0 +1,22 @@
+{
+  "channels": {
+    "canary": {
+      "rollout_percent": 10,
+      "kit_ref": "v0.2.3",
+      "soak_hours": 24,
+      "previous_ref": "v0.2.2"
+    },
+    "beta": {
+      "rollout_percent": 50,
+      "kit_ref": "v0.2.3",
+      "soak_hours": 72,
+      "previous_ref": "v0.2.2"
+    },
+    "stable": {
+      "rollout_percent": 100,
+      "kit_ref": "v0.2.3",
+      "soak_hours": 0,
+      "previous_ref": "v0.2.2"
+    }
+  }
+}
