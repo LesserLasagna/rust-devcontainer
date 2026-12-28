@@ -22,6 +22,8 @@ kit=$(cd "$(dirname "$0")/.." && pwd)
 . "$kit/scripts/lib/log.sh"
 # shellcheck source=scripts/lib/flags.sh
 . "$kit/scripts/lib/flags.sh"
+# shellcheck source=scripts/lib/analytics.sh
+. "$kit/scripts/lib/analytics.sh"
 rdc_init_trace
 if rdc_flag_enabled contextual_error_reports; then
   rdc_enable_error_context install-into
@@ -128,4 +130,5 @@ if rdc_flag_enabled prom_metrics_export; then
   rdc_metric_emit rdc_install_into_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Wall-clock duration of scripts/install-into in seconds"
   rdc_metric_emit rdc_install_into_status gauge 0 "Exit status of scripts/install-into (0=ok, 3=conflicts)"
 fi
+rdc_track_event install-into kit_installed "project=${name}" status=0
 rdc_log INFO install-into "installed kit into ${target} with 0 conflicts"
