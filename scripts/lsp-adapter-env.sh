@@ -66,18 +66,20 @@ lsp_adapter_prepare_workspace() {
     --env HOME=/tmp \
     --mount "type=bind,src=$scratch/src,dst=/work" \
     --mount "type=bind,src=$root/image/rust-lsp/compatibility.patch,dst=/patch/compatibility.patch,readonly" \
+    --mount "type=bind,src=$root/image/rust-lsp/observability.go,dst=/patch/observability.go,readonly" \
     --mount "type=bind,src=$root/image/rust-lsp/transport_test.go,dst=/patch/transport_test.go,readonly" \
     "$LSP_GO_IMAGE" bash -euo pipefail -c '
       git apply --unidiff-zero --check /patch/compatibility.patch
       git apply --unidiff-zero /patch/compatibility.patch
+      cp /patch/observability.go internal/lsp/rdc_observability.go
       cp /patch/transport_test.go internal/lsp/rdc_transport_test.go
-      unformatted=$(gofmt -l internal/lsp/rdc_transport_test.go)
+      unformatted=$(gofmt -l internal/lsp/rdc_observability.go internal/lsp/rdc_transport_test.go)
       if [[ -n "$unformatted" ]]; then
-        printf "lsp-adapter: image/rust-lsp/transport_test.go is not gofmt-formatted\n" >&2
+        printf "lsp-adapter: unformatted Go file(s) in image/rust-lsp/: %s\n" "$unformatted" >&2
         exit 1
       fi
       gofmt -w tools.go main.go internal/lsp/transport.go internal/lsp/client.go
-      remaining=$(gofmt -l tools.go main.go internal/lsp/transport.go internal/lsp/client.go internal/lsp/rdc_transport_test.go)
+      remaining=$(gofmt -l tools.go main.go internal/lsp/transport.go internal/lsp/client.go internal/lsp/rdc_observability.go internal/lsp/rdc_transport_test.go)
       if [[ -n "$remaining" ]]; then
         printf "lsp-adapter: unformatted Go files after gofmt: %s\n" "$remaining" >&2
         exit 1

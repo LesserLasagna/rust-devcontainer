@@ -52,7 +52,7 @@
 +
 -	"github.com/isaacphi/mcp-language-server/internal/logging"
 +	"github.com/isaacphi/mcp-language-server/internal/logging"
-@@ -17,6 +18,10 @@
+@@ -17,6 +18,11 @@
 -var processLogger = logging.NewLogger(logging.LSPProcess)
 +var processLogger = logging.NewLogger(logging.LSPProcess)
 -
@@ -62,7 +62,8 @@
 -// WriteMessage writes an LSP message to the given writer
 +// WriteMessage writes an LSP message to the given writer
 -func WriteMessage(w io.Writer, msg *Message) error {
-+func WriteMessage(w io.Writer, msg *Message) error {
++func WriteMessage(w io.Writer, msg *Message) (retErr error) {
++	defer func() { recordWriteResult(msg, retErr) }()
 +	writeMu.Lock()
 +	defer writeMu.Unlock()
 -	data, err := json.Marshal(msg)

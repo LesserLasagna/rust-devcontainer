@@ -23,14 +23,16 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN GOTOOLCHAIN=local \
     go mod download github.com/isaacphi/mcp-language-server@46e2950b7969334780675e7797e13f140d2d42ac
 COPY rust-lsp/compatibility.patch /tmp/compatibility.patch
+COPY rust-lsp/observability.go /tmp/rdc_observability.go
 COPY rust-lsp/transport_test.go /tmp/rdc_transport_test.go
 WORKDIR /go/pkg/mod/github.com/isaacphi/mcp-language-server@v0.1.1
 RUN chmod u+w tools.go main.go internal/lsp/transport.go internal/lsp/client.go internal/lsp \
     && git apply --unidiff-zero --check /tmp/compatibility.patch \
     && git apply --unidiff-zero /tmp/compatibility.patch \
+    && cp /tmp/rdc_observability.go internal/lsp/rdc_observability.go \
     && cp /tmp/rdc_transport_test.go internal/lsp/rdc_transport_test.go \
-    && gofmt -w tools.go main.go internal/lsp/transport.go internal/lsp/client.go \
-    && GOTOOLCHAIN=local go test ./internal/lsp -run 'TestConcurrentFramesStayAtomic|TestSavedChangesNotifyCheckOnSave' -count=100 \
+    && gofmt -w tools.go main.go internal/lsp/transport.go internal/lsp/client.go internal/lsp/rdc_observability.go \
+    && GOTOOLCHAIN=local go test ./internal/lsp -run 'TestConcurrentFramesStayAtomic|TestSavedChangesNotifyCheckOnSave|TestObservability' -count=100 \
     && GOTOOLCHAIN=local CGO_ENABLED=0 go build -mod=readonly -o /go/bin/mcp-language-server .
 
 # --- linters: static binaries copied out of their own pinned images ---------
