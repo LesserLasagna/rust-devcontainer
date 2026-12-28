@@ -71,3 +71,9 @@ reported as `INCOMPLETE` did not pass.
   (dry-run by default; `--apply` to write) when reverting template pins,
   `python3 scripts/check-release-health.py` to verify pinned release health,
   and `python3 scripts/track-build-perf.py` to record build/check timing budgets.
+- Feature flags, rollout channels, and board sync: declare flags in
+  `config/feature-flags.json` (verified by `python3 scripts/check-feature-flags.py`),
+  manage canary/beta/stable rings in `config/rollout-channels.json` with
+  `scripts/promote-channel`, and sync Project #5 with `scripts/sync-project-board`.
+- Repo-local agent helpers: `.factory/droids/kit-reviewer.md` (PR review droid)
+  and `.factory/skills/release-kit/SKILL.md` (template-only release skill).
