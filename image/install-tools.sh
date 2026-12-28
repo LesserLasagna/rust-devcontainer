@@ -50,6 +50,18 @@ emit_metric() {
   printf '# HELP %s %s\n# TYPE %s %s\n%s %s\n' "$1" "$4" "$1" "$2" "$metric_ref" "$3" >>"$RDC_METRICS_FILE"
 }
 
+track_image_event() {
+  [ -n "${RDC_ANALYTICS_FILE:-}" ] || return 0
+  init_trace_id
+  local ts event detail
+  ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+  event=$(scrub_text "$1")
+  detail=$(scrub_text "${2:-}")
+  mkdir -p "$(dirname "$RDC_ANALYTICS_FILE")"
+  printf '{"timestamp":"%s","component":"install-tools","event":"%s","trace_id":"%s","properties":{"detail":"%s"}}\n' \
+    "$ts" "${event//\"/\\\"}" "$RDC_TRACE_ID" "${detail//\"/\\\"}" >>"$RDC_ANALYTICS_FILE"
+}
+
 add_breadcrumb() {
   local entry
   entry=$(scrub_text "$(date -u '+%Y-%m-%dT%H:%M:%SZ') $*")

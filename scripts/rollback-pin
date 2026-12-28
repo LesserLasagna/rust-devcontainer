@@ -19,12 +19,15 @@ kit=$(cd "$(dirname "$0")/.." && pwd)
 . "$kit/scripts/lib/retry.sh"
 # shellcheck source=scripts/lib/flags.sh
 . "$kit/scripts/lib/flags.sh"
+# shellcheck source=scripts/lib/analytics.sh
+. "$kit/scripts/lib/analytics.sh"
 rdc_init_trace
 if rdc_flag_enabled contextual_error_reports; then
   rdc_enable_error_context rollback-pin
 fi
 start_ts=$(date +%s)
 rdc_breadcrumb parse-args
+rdc_track_event rollback-pin rollback_invoked
 
 pins=$kit/template/.kit-image-digest
 compose=$kit/template/.devcontainer/compose.yaml.jinja

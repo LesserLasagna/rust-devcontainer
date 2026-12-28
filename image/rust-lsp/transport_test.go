@@ -147,3 +147,40 @@ func TestObservabilityTraceMetricsAndErrorContext(t *testing.T) {
 		t.Fatalf("expected breadcrumbs and Go stack trace, got: %+v", report)
 	}
 }
+
+func TestAnalyticsEventRecording(t *testing.T) {
+	analyticsPath := filepath.Join(t.TempDir(), "lsp-analytics.jsonl")
+	const traceID = "fedcba9876543210fedcba9876543210"
+	t.Setenv("RDC_TRACE_ID", traceID)
+	t.Setenv("RDC_LSP_ANALYTICS_FILE", analyticsPath)
+
+	buf := &captureBuffer{}
+	if err := WriteMessage(buf, &Message{JSONRPC: "2.0", Method: "initialized"}); err != nil {
+		t.Fatalf("unexpected write error: %v", err)
+	}
+	if err := WriteMessage(&failingWriter{err: errors.New("eof")}, &Message{JSONRPC: "2.0", Method: "textDocument/definition"}); err == nil {
+		t.Fatal("expected write error")
+	}
+
+	raw, err := os.ReadFile(analyticsPath)
+	if err != nil {
+		t.Fatalf("failed to read analytics JSONL: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 analytics lines, got %d: %q", len(lines), string(raw))
+	}
+	var first, second lspAnalyticsEvent
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatalf("invalid first analytics JSON: %v", err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
+		t.Fatalf("invalid second analytics JSON: %v", err)
+	}
+	if first.Event != "lsp_write_message" || first.Detail != "initialized" || first.TraceID != traceID {
+		t.Fatalf("unexpected first analytics event: %+v", first)
+	}
+	if second.Event != "lsp_write_error" || second.Detail != "textDocument/definition" || second.TraceID != traceID {
+		t.Fatalf("unexpected second analytics event: %+v", second)
+	}
+}

@@ -12,6 +12,8 @@ kit=$(cd "$(dirname "$0")/.." && pwd)
 . "$kit/scripts/lib/log.sh"
 # shellcheck source=scripts/lib/flags.sh
 . "$kit/scripts/lib/flags.sh"
+# shellcheck source=scripts/lib/analytics.sh
+. "$kit/scripts/lib/analytics.sh"
 
 rdc_init_trace
 if rdc_flag_enabled contextual_error_reports; then
@@ -164,4 +166,5 @@ PY
 if rdc_flag_enabled prom_metrics_export; then
   rdc_metric_emit rdc_promote_channel_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Wall-clock duration of scripts/promote-channel in seconds"
 fi
+rdc_track_event promote-channel "channel_${mode}" "channel=${channel}" "apply=${apply}"
 rdc_log INFO promote-channel "completed mode=${mode} channel=${channel} apply=${apply}"

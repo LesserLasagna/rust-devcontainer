@@ -30,6 +30,14 @@ type lspErrorReport struct {
 	Stack       string   `json:"stack"`
 }
 
+type lspAnalyticsEvent struct {
+	Timestamp string `json:"timestamp"`
+	Component string `json:"component"`
+	Event     string `json:"event"`
+	TraceID   string `json:"trace_id"`
+	Detail    string `json:"detail"`
+}
+
 func resolveTraceID() string {
 	if envID := os.Getenv("RDC_TRACE_ID"); envID != "" {
 		return envID
@@ -91,15 +99,45 @@ func captureWriteError(method string, writeErr error) {
 	_ = os.WriteFile(reportPath, append(encoded, '\n'), 0600)
 }
 
+func recordAnalyticsEvent(event, detail string) {
+	analyticsPath := os.Getenv("RDC_LSP_ANALYTICS_FILE")
+	if analyticsPath == "" {
+		return
+	}
+	payload := lspAnalyticsEvent{
+		Timestamp: time.Now().UTC().Format(time.RFC3339),
+		Component: "rust-lsp",
+		Event:     event,
+		TraceID:   resolveTraceID(),
+		Detail:    detail,
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(analyticsPath), 0750); err != nil {
+		return
+	}
+	f, err := os.OpenFile(analyticsPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	_, _ = f.Write(append(encoded, '\n'))
+}
+
 func recordWriteResult(msg *Message, err error) {
 	lspMessagesTotal.Add(1)
+	method := "unknown"
+	if msg != nil && msg.Method != "" {
+		method = msg.Method
+	}
 	if err != nil {
 		lspWriteErrorsTotal.Add(1)
-		method := "unknown"
-		if msg != nil && msg.Method != "" {
-			method = msg.Method
-		}
 		captureWriteError(method, err)
+		recordAnalyticsEvent("lsp_write_error", method)
+	} else {
+		recordAnalyticsEvent("lsp_write_message", method)
 	}
 	if metricsPath := os.Getenv("RDC_LSP_METRICS_FILE"); metricsPath != "" {
 		_ = writePrometheusMetrics(metricsPath)
