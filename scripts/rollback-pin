@@ -17,6 +17,10 @@ kit=$(cd "$(dirname "$0")/.." && pwd)
 . "$kit/scripts/lib/log.sh"
 # shellcheck source=scripts/lib/retry.sh
 . "$kit/scripts/lib/retry.sh"
+rdc_init_trace
+rdc_enable_error_context rollback-pin
+start_ts=$(date +%s)
+rdc_breadcrumb parse-args
 
 pins=$kit/template/.kit-image-digest
 compose=$kit/template/.devcontainer/compose.yaml.jinja
@@ -106,6 +110,7 @@ target_ref="${repo}@${digest}"
 current_ref="${cur_repo}@${cur_digest}"
 
 if [ "$offline" -eq 0 ]; then
+  rdc_breadcrumb verify-manifest "${target_ref}"
   rdc_log INFO rollback-pin "verifying remote manifest ${target_ref}"
   rdc_retry_with_breaker rollback-pin docker manifest inspect "$target_ref" >/dev/null
   rdc_log INFO rollback-pin "verified remote manifest ${target_ref}"
@@ -121,9 +126,12 @@ rollback-pin: DRY RUN (no files modified; re-run with --apply to write pins)
   target:  version=${version} kit_version=${kit_version} image=${repo} digest=${digest}
   files:   template/.kit-image-digest, template/.devcontainer/compose.yaml.jinja, docs/reference.md
 EOF
+  rdc_metric_emit rdc_rollback_pin_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Wall-clock duration of scripts/rollback-pin in seconds"
+  rdc_metric_emit rdc_rollback_pin_status gauge 0 "Exit status of scripts/rollback-pin"
   exit 0
 fi
 
+rdc_breadcrumb apply-rollback "image=${version} kit=${kit_version}"
 rdc_log INFO rollback-pin "applying rollback from image ${cur_version} / kit ${cur_kit_version} to image ${version} / kit ${kit_version} (${target_ref})"
 "$kit/scripts/release" "$version" "$digest" --kit-version "$kit_version" --image "$repo" --no-test
 python3 "$kit/scripts/generate-docs.py"
@@ -142,6 +150,8 @@ grep -qF "image: \${RDC_IMAGE:-${target_ref}}" "$compose" || {
   exit 1
 }
 
+rdc_metric_emit rdc_rollback_pin_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Wall-clock duration of scripts/rollback-pin in seconds"
+rdc_metric_emit rdc_rollback_pin_status gauge 0 "Exit status of scripts/rollback-pin"
 rdc_log INFO rollback-pin "verified rollback pins for image ${version} / kit ${kit_version} (${target_ref})"
 printf 'rollback-pin: applied %s (image %s, kit %s); verify with tests/render.sh and tag v%s after merge\n' \
   "$target_ref" "$version" "$kit_version" "$kit_version"

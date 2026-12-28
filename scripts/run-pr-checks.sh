@@ -31,5 +31,6 @@ python3 scripts/check-test-conventions.py
 python3 scripts/check-image-deps.py
 python3 scripts/check-image-quality.py
 tests/test-labels.sh
+tests/test-observability.sh
 python3 scripts/check-factory-spec.py
 scripts/test-build-wiki

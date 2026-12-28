@@ -42,6 +42,12 @@ def parse_args(argv):
         help=f"JSON report path (default: $RDC_PERF_REPORT or {DEFAULT_REPORT_PATH}).",
     )
     parser.add_argument(
+        "--prom-out",
+        type=Path,
+        default=None,
+        help="Optional Prometheus/OpenMetrics output file path.",
+    )
+    parser.add_argument(
         "command",
         nargs=argparse.REMAINDER,
         help="Command to execute (optionally preceded by --).",
@@ -67,6 +73,24 @@ def append_json_record(report_path, record):
     records.append(record)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+
+def write_prometheus_metrics(prom_path, record):
+    step = record["name"].replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    within = 1 if record["within_budget"] else 0
+    lines = [
+        "# HELP rdc_build_step_duration_seconds Wall-clock duration of build/check step in seconds.",
+        "# TYPE rdc_build_step_duration_seconds gauge",
+        f'rdc_build_step_duration_seconds{{step="{step}"}} {record["duration_seconds"]}',
+        "# HELP rdc_build_step_exit_code Exit code of build/check step.",
+        "# TYPE rdc_build_step_exit_code gauge",
+        f'rdc_build_step_exit_code{{step="{step}"}} {record["exit_code"]}',
+        "# HELP rdc_build_step_within_budget Whether build/check step stayed within its time budget (1=yes, 0=no).",
+        "# TYPE rdc_build_step_within_budget gauge",
+        f'rdc_build_step_within_budget{{step="{step}"}} {within}',
+    ]
+    prom_path.parent.mkdir(parents=True, exist_ok=True)
+    prom_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
 
 def append_step_summary(record):
@@ -116,6 +140,8 @@ def main(argv=None):
         "exit_code": proc.returncode,
     }
     append_json_record(report_path, record)
+    if args.prom_out:
+        write_prometheus_metrics(args.prom_out, record)
     append_step_summary(record)
 
     if proc.returncode != 0:
