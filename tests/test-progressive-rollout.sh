@@ -21,6 +21,7 @@ fi
 
 # 2. Dry-run with --skip-tag-check must not modify the file and should surface soak_hours
 orig_canary=$(get_ref "$channels" canary)
+orig_stable=$(get_ref "$channels" stable)
 out=$("$root/scripts/promote-channel" canary v0.2.4 --skip-tag-check --file "$channels")
 case "$out" in
   *DRY-RUN*v0.2.4*soak_hours=24h*) ;;
@@ -76,16 +77,16 @@ PY
 # 6. Rollback dry-run vs --apply
 rb_out=$("$root/scripts/promote-channel" --rollback stable --file "$channels")
 case "$rb_out" in
-  *DRY-RUN*v0.2.3*) ;;
+  *"DRY-RUN"*"$orig_stable"*) ;;
   *)
-    printf 'FAIL: expected rollback DRY-RUN output, got: %s\n' "$rb_out" >&2
+    printf 'FAIL: expected rollback DRY-RUN output with %s, got: %s\n' "$orig_stable" "$rb_out" >&2
     exit 1
     ;;
 esac
 [ "$(get_ref "$channels" stable)" = "v0.2.4" ] || { printf 'FAIL: rollback dry-run modified stable\n' >&2; exit 1; }
 
 "$root/scripts/promote-channel" --rollback stable --apply --file "$channels" >/dev/null
-[ "$(get_ref "$channels" stable)" = "v0.2.3" ] || { printf 'FAIL: rollback --apply did not revert stable\n' >&2; exit 1; }
+[ "$(get_ref "$channels" stable)" = "$orig_stable" ] || { printf 'FAIL: rollback --apply did not revert stable\n' >&2; exit 1; }
 
 # 7. install-into --channel resolution and unknown channel rejection
 rc=0

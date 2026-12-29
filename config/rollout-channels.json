@@ -9,15 +9,17 @@
     },
     "beta": {
       "rollout_percent": 50,
-      "kit_ref": "v0.2.3",
+      "kit_ref": "v0.3.0",
       "soak_hours": 72,
-      "previous_ref": "v0.2.2"
+      "previous_ref": "v0.2.3",
+      "promoted_at": "2026-12-29T15:08:57Z"
     },
     "stable": {
       "rollout_percent": 100,
-      "kit_ref": "v0.2.3",
+      "kit_ref": "v0.3.0",
       "soak_hours": 0,
-      "previous_ref": "v0.2.2"
+      "previous_ref": "v0.2.3",
+      "promoted_at": "2026-12-29T15:08:58Z"
     }
   }
 }
