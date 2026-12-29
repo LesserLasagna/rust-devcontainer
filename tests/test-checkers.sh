@@ -246,6 +246,139 @@ assert gh_missing["status"] == "failed", gh_missing
 assert any("not found" in err for err in gh_missing["errors"]), gh_missing
 PY
 
+# 7g. check-release-health.py: --require-platforms pass, linux/arm64/v8 normalization, and missing-platform fail
+python3 - "$root/scripts" <<'PY'
+import json
+import sys
+from unittest import mock
+
+sys.path.insert(0, sys.argv[1])
+import importlib.util
+
+spec = importlib.util.spec_from_file_location(
+    "check_release_health", f"{sys.argv[1]}/check-release-health.py"
+)
+crh = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(crh)
+
+parsed = crh.parse_args(["--require-platforms", "linux/amd64,linux/arm64"])
+assert parsed.require_platforms == "linux/amd64,linux/arm64", parsed
+assert crh.parse_required_platforms(parsed.require_platforms) == ["linux/amd64", "linux/arm64"]
+assert crh.parse_required_platforms(None) == []
+
+for bad in ("linux", "linux/amd64,", ",linux/arm64", "linux/amd64/v8/extra", "bad platform"):
+    try:
+        crh.parse_required_platforms(bad)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"expected ValueError for {bad!r}")
+
+digest = "sha256:" + "b" * 64
+ref = f"ghcr.io/lesserlasagna/rust-devcontainer@{digest}"
+
+
+class FakeResponse:
+    def __init__(self, payload, content_type="application/vnd.oci.image.index.v1+json"):
+        self._body = json.dumps(payload).encode("utf-8")
+        self.headers = {"Content-Type": content_type}
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def make_fake_urlopen(platform_entries):
+    def fake_urlopen(req, timeout=30):
+        if req.full_url.startswith("https://ghcr.io/token?"):
+            return FakeResponse({"token": "anon-test-token"}, content_type="application/json")
+        return FakeResponse(
+            {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "manifests": [{"platform": p} for p in platform_entries],
+            }
+        )
+
+    return fake_urlopen
+
+
+# Pass when all required platforms are present (including linux/arm64/v8 matching linux/arm64)
+multi_urlopen = make_fake_urlopen(
+    [
+        {"os": "linux", "architecture": "amd64"},
+        {"os": "linux", "architecture": "arm64", "variant": "v8"},
+    ]
+)
+with mock.patch.object(crh.urllib.request, "urlopen", side_effect=multi_urlopen):
+    res_pass = crh.inspect_manifest(
+        ref, retries=1, use_docker=False, required_platforms=["linux/amd64", "linux/arm64"]
+    )
+assert res_pass["ok"] is True, res_pass
+assert res_pass["status"] == "ok", res_pass
+assert res_pass["missing_platforms"] == [], res_pass
+
+# Single-arch manifest passes by default (no --require-platforms), fails when arm64 is required
+single_urlopen = make_fake_urlopen([{"os": "linux", "architecture": "amd64"}])
+with mock.patch.object(crh.urllib.request, "urlopen", side_effect=single_urlopen):
+    res_default = crh.inspect_manifest(ref, retries=1, use_docker=False)
+    res_missing = crh.inspect_manifest(
+        ref, retries=1, use_docker=False, required_platforms=["linux/amd64", "linux/arm64"]
+    )
+assert res_default["ok"] is True, res_default
+assert res_missing["ok"] is False, res_missing
+assert res_missing["status"] == "failed", res_missing
+assert res_missing["missing_platforms"] == ["linux/arm64"], res_missing
+assert "linux/arm64" in res_missing["error"], res_missing
+PY
+
+# 7h. check-image-deps.py: multi-arch tools.lock validation (missing ARM64, duplicate var, unused var)
+reset_work
+cp "$root/image/tools.lock" "$work/image/tools.lock"
+cp "$root/image/install-tools.sh" "$work/image/install-tools.sh"
+cp "$root/image/Dockerfile" "$work/image/Dockerfile"
+python3 "$root/scripts/check-image-deps.py" --root "$work" >/dev/null
+
+# Missing ARM64 checksum
+python3 - "$work/image/tools.lock" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+lines = [l for l in p.read_text(encoding="utf-8").splitlines() if not l.startswith("JUST_SHA256_ARM64=")]
+p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+expect_fail "check-image-deps missing ARM64 checksum" python3 "$root/scripts/check-image-deps.py" --root "$work"
+
+# Duplicate variable in tools.lock
+cp "$root/image/tools.lock" "$work/image/tools.lock"
+printf '\nJUST_VERSION=1.60.0\n' >>"$work/image/tools.lock"
+expect_fail "check-image-deps duplicate tools.lock variable" python3 "$root/scripts/check-image-deps.py" --root "$work"
+
+# Unused variable in tools.lock
+cp "$root/image/tools.lock" "$work/image/tools.lock"
+printf '\nUNUSED_TOOL_VERSION=1.0.0\n' >>"$work/image/tools.lock"
+expect_fail "check-image-deps unused tools.lock variable" python3 "$root/scripts/check-image-deps.py" --root "$work"
+
+# 7i. image/install-tools.sh: TARGETARCH resolution and checksum selection
+(
+  # shellcheck source=image/install-tools.sh
+  . "$root/image/install-tools.sh"
+  [ "$(resolve_target_arch amd64)" = "amd64" ]
+  [ "$(resolve_target_arch x86_64)" = "amd64" ]
+  [ "$(resolve_target_arch arm64)" = "arm64" ]
+  [ "$(resolve_target_arch aarch64)" = "arm64" ]
+  [ "$(musl_triple_for_arch amd64)" = "x86_64-unknown-linux-musl" ]
+  [ "$(musl_triple_for_arch arm64)" = "aarch64-unknown-linux-musl" ]
+  [ "$(select_sha256 amd64 sum-amd64 sum-arm64)" = "sum-amd64" ]
+  [ "$(select_sha256 arm64 sum-amd64 sum-arm64)" = "sum-arm64" ]
+  expect_fail "install-tools unsupported target arch" resolve_target_arch s390x
+)
+
 # 8. scripts/bootstrap-maintainer-host: --help and --dry-run exit 0 with expected output
 bootstrap_help=$("$root/scripts/bootstrap-maintainer-host" --help)
 for expected in "--dry-run" "--apply" "--verify" "--help"; do

@@ -3,7 +3,7 @@
 # its sha256, and install it into /usr/local/bin. Any mismatch fails the
 # image build. Runs as root inside `docker build`, never on a host.
 #
-#   install-tools.sh TOOLS_LOCK
+#   install-tools.sh TOOLS_LOCK [TARGETARCH]
 set -euo pipefail
 
 CONSECUTIVE_FAILURES=0
@@ -157,8 +157,51 @@ fetch() {
   track_image_event "tool_installed" "$name"
 }
 
+resolve_target_arch() {
+  local raw=${1:-${TARGETARCH:-}}
+  if [ -z "$raw" ]; then
+    raw=$(uname -m)
+  fi
+  case "$raw" in
+    amd64 | x86_64)
+      printf 'amd64\n'
+      ;;
+    arm64 | aarch64)
+      printf 'arm64\n'
+      ;;
+    *)
+      log_event ERROR "unsupported target architecture: $raw (expected amd64 or arm64)"
+      return 1
+      ;;
+  esac
+}
+
+musl_triple_for_arch() {
+  case "$1" in
+    amd64) printf 'x86_64-unknown-linux-musl\n' ;;
+    arm64) printf 'aarch64-unknown-linux-musl\n' ;;
+    *)
+      log_event ERROR "unsupported target architecture: $1"
+      return 1
+      ;;
+  esac
+}
+
+select_sha256() {
+  local arch=$1 amd64_sum=$2 arm64_sum=$3
+  case "$arch" in
+    amd64) printf '%s\n' "$amd64_sum" ;;
+    arm64) printf '%s\n' "$arm64_sum" ;;
+    *)
+      log_event ERROR "unsupported target architecture: $arch"
+      return 1
+      ;;
+  esac
+}
+
 main() {
-  local lock=${1:?usage: install-tools.sh TOOLS_LOCK}
+  local lock=${1:?usage: install-tools.sh TOOLS_LOCK [TARGETARCH]}
+  local target_arch=${2:-${TARGETARCH:-}}
   init_trace_id
   set -o errtrace
   trap 'capture_error_context "$?" "command failed: ${BASH_COMMAND}"' ERR
@@ -169,35 +212,38 @@ main() {
   trap 'rm -rf "$work"' EXIT
 
   local gh=https://github.com
-  local musl=x86_64-unknown-linux-musl
+  local arch musl
+  arch=$(resolve_target_arch "$target_arch")
+  musl=$(musl_triple_for_arch "$arch")
+  log_event INFO "installing tools for target architecture $arch ($musl)"
 
   fetch cargo-deny \
     "$gh/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/cargo-deny-$CARGO_DENY_VERSION-$musl.tar.gz" \
-    "$CARGO_DENY_SHA256" cargo-deny
+    "$(select_sha256 "$arch" "$CARGO_DENY_SHA256_AMD64" "$CARGO_DENY_SHA256_ARM64")" cargo-deny
   fetch cargo-machete \
     "$gh/bnjbvr/cargo-machete/releases/download/v$CARGO_MACHETE_VERSION/cargo-machete-v$CARGO_MACHETE_VERSION-$musl.tar.gz" \
-    "$CARGO_MACHETE_SHA256" cargo-machete
+    "$(select_sha256 "$arch" "$CARGO_MACHETE_SHA256_AMD64" "$CARGO_MACHETE_SHA256_ARM64")" cargo-machete
   fetch cargo-llvm-cov \
     "$gh/taiki-e/cargo-llvm-cov/releases/download/v$CARGO_LLVM_COV_VERSION/cargo-llvm-cov-$musl.tar.gz" \
-    "$CARGO_LLVM_COV_SHA256" cargo-llvm-cov
+    "$(select_sha256 "$arch" "$CARGO_LLVM_COV_SHA256_AMD64" "$CARGO_LLVM_COV_SHA256_ARM64")" cargo-llvm-cov
   fetch cargo-nextest \
     "$gh/nextest-rs/nextest/releases/download/cargo-nextest-$CARGO_NEXTEST_VERSION/cargo-nextest-$CARGO_NEXTEST_VERSION-$musl.tar.gz" \
-    "$CARGO_NEXTEST_SHA256" cargo-nextest
+    "$(select_sha256 "$arch" "$CARGO_NEXTEST_SHA256_AMD64" "$CARGO_NEXTEST_SHA256_ARM64")" cargo-nextest
   fetch typos \
     "$gh/crate-ci/typos/releases/download/v$TYPOS_VERSION/typos-v$TYPOS_VERSION-$musl.tar.gz" \
-    "$TYPOS_SHA256" typos
+    "$(select_sha256 "$arch" "$TYPOS_SHA256_AMD64" "$TYPOS_SHA256_ARM64")" typos
   fetch just \
     "$gh/casey/just/releases/download/$JUST_VERSION/just-$JUST_VERSION-$musl.tar.gz" \
-    "$JUST_SHA256" just
+    "$(select_sha256 "$arch" "$JUST_SHA256_AMD64" "$JUST_SHA256_ARM64")" just
   fetch cargo-hack \
     "$gh/taiki-e/cargo-hack/releases/download/v$CARGO_HACK_VERSION/cargo-hack-$musl.tar.gz" \
-    "$CARGO_HACK_SHA256" cargo-hack
+    "$(select_sha256 "$arch" "$CARGO_HACK_SHA256_AMD64" "$CARGO_HACK_SHA256_ARM64")" cargo-hack
   fetch cargo-semver-checks \
     "$gh/obi1kenobi/cargo-semver-checks/releases/download/v$CARGO_SEMVER_CHECKS_VERSION/cargo-semver-checks-$musl.tar.gz" \
-    "$CARGO_SEMVER_CHECKS_SHA256" cargo-semver-checks
+    "$(select_sha256 "$arch" "$CARGO_SEMVER_CHECKS_SHA256_AMD64" "$CARGO_SEMVER_CHECKS_SHA256_ARM64")" cargo-semver-checks
   fetch wasm-bindgen \
     "$gh/wasm-bindgen/wasm-bindgen/releases/download/$WASM_BINDGEN_VERSION/wasm-bindgen-$WASM_BINDGEN_VERSION-$musl.tar.gz" \
-    "$WASM_BINDGEN_SHA256" wasm-bindgen
+    "$(select_sha256 "$arch" "$WASM_BINDGEN_SHA256_AMD64" "$WASM_BINDGEN_SHA256_ARM64")" wasm-bindgen
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
