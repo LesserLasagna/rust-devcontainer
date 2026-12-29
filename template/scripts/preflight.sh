@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Preflight: prove the environment can run the gate before anyone trusts it.
 #
-#   scripts/preflight.sh        (or `just preflight`)
+#   scripts/preflight.sh [-p PKG]...  (or `just preflight` / `just preflight-pkg PKG`)
 #
 # - rustc is exactly the channel rust-toolchain.toml pins, and every component
 #   it lists is installed (rustup does not check them with auto-install off);
@@ -16,6 +16,33 @@
 # cache); the offline check still runs.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
+
+packages=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -p | --package)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        printf 'usage: scripts/preflight.sh [-p PKG]...\n' >&2
+        exit 2
+      fi
+      packages+=("$2")
+      shift 2
+      ;;
+    --package=*)
+      pkg=${1#--package=}
+      if [ -z "$pkg" ]; then
+        printf 'usage: scripts/preflight.sh [-p PKG]...\n' >&2
+        exit 2
+      fi
+      packages+=("$pkg")
+      shift
+      ;;
+    *)
+      printf 'usage: scripts/preflight.sh [-p PKG]...\n' >&2
+      exit 2
+      ;;
+  esac
+done
 
 problems=0
 ok() { printf '  ok       %s\n' "$*"; }
@@ -132,6 +159,23 @@ elif command -v cargo >/dev/null 2>&1; then
   fi
   if cargo metadata --locked --offline --format-version 1 >/dev/null; then
     ok 'cargo metadata --locked --offline: the workspace resolves with no network'
+    if command -v jq >/dev/null 2>&1; then
+      if ws_meta=$(cargo metadata --locked --offline --no-deps --format-version 1 2>/dev/null); then
+        mapfile -t ws_members < <(printf '%s\n' "$ws_meta" | jq -r '.packages[].name')
+        if [ "${#ws_members[@]}" -gt 1 ]; then
+          ok "multi-crate workspace (${#ws_members[@]} members): ${ws_members[*]}"
+        elif [ "${#ws_members[@]}" -eq 1 ]; then
+          ok "workspace member: ${ws_members[0]}"
+        fi
+        for pkg in "${packages[@]}"; do
+          if printf '%s\n' "${ws_members[@]}" | grep -qxF -- "$pkg"; then
+            ok "workspace package: $pkg"
+          else
+            bad "workspace package '$pkg' not found (available: ${ws_members[*]})"
+          fi
+        done
+      fi
+    fi
   else
     bad 'offline resolution (cargo metadata --locked --offline): fetch first'
   fi

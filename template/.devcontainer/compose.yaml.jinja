@@ -42,6 +42,9 @@ x-env: &env
   # The image actually running, for scripts/kit-drift.
   RDC_IMAGE_REF: ${RDC_IMAGE:-pinned}
   GATE_COVERAGE_MIN: ${GATE_COVERAGE_MIN:-{{ coverage_min }}}
+  # Optional Cargo build tuning for large multi-crate workspaces.
+  RDC_CARGO_BUILD_JOBS: ${RDC_CARGO_BUILD_JOBS:-}
+  RDC_CARGO_INCREMENTAL: ${RDC_CARGO_INCREMENTAL:-}
 
 # Offline services (gate{% if with_lsp %}, rust-lsp{% endif %}) mount cargo-home read-only and build an
 # ephemeral per-container CARGO_HOME in /tmp, symlinking fetched archives/index
@@ -171,15 +174,15 @@ services:
 
 volumes:
   cargo-home:
-    name: {{ project_slug }}-cargo-home
+    name: ${RDC_CARGO_HOME_VOLUME:-{{ project_slug }}-cargo-home}
   # Override per worktree (RDC_TARGET_VOLUME) when several dev containers of
   # one project build at once: cargo judges a local crate fresh by mtime, and
   # every worktree is mounted at the same /workspace.
   cargo-target:
     name: ${RDC_TARGET_VOLUME:-{{ project_slug }}-target}
   gate-target:
-    name: {{ project_slug }}-gate-target
+    name: ${RDC_GATE_TARGET_VOLUME:-{{ project_slug }}-gate-target}
 {%- if with_lsp %}
   lsp-target:
-    name: {{ project_slug }}-lsp-target
+    name: ${RDC_LSP_TARGET_VOLUME:-{{ project_slug }}-lsp-target}
 {%- endif %}

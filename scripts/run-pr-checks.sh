@@ -39,6 +39,7 @@ tests/test-project-sync.sh
 tests/test-factory-hooks.sh
 tests/test-analytics.sh
 tests/test-supply-chain.sh
+tests/test-workspace-dx.sh
 tests/test-checkers.sh
 python3 scripts/check-factory-spec.py
 scripts/test-build-wiki
