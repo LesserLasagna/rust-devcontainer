@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Create|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "root=$(git rev-parse --show-toplevel 2>/dev/null || printf %s \"${FACTORY_PROJECT_DIR:-.}\") && exec \"$root/.factory/hooks/protect-critical-files.sh\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
