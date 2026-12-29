@@ -176,6 +176,10 @@ CI job, never in the gate.
   reachable.
 - The toolchain cannot be modified from inside the container (`go-w`). A
   missing toolchain is an error, not a download.
+- For digest pinning, the seven-day release-age rule, SHA-256 verification in
+  `image/tools.lock`, and OCI provenance/SBOM attestation verification
+  (`scripts/verify-image-attestation`), see
+  [Supply-chain security and OCI attestations](docs/supply-chain.md).
 
 ## Self-test
 

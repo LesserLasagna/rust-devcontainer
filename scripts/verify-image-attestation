@@ -1,0 +1,719 @@
+#!/usr/bin/env python3
+"""Verify OCI image provenance and SBOM attestations for rust-devcontainer.
+
+Defaults to --dry-run (offline, no network or external binaries required).
+Pass --verify (or --apply) to inspect the OCI image index via Registry v2 HTTP
+without requiring Docker, and optionally --gh-attestation to run GitHub CLI
+attestation verification.
+"""
+
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+from urllib.parse import quote, urlencode
+import urllib.request
+
+
+DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
+COMPOSE_REF_PATTERN = re.compile(r"^\s*image:\s*\$\{RDC_IMAGE:-([^}]+)\}\s*$", re.MULTILINE)
+BEARER_PARAM_PATTERN = re.compile(r'([A-Za-z0-9_-]+)="([^"]*)"')
+
+ATTESTATION_REF_TYPE_KEY = "vnd.docker.reference.type"
+ATTESTATION_REF_DIGEST_KEY = "vnd.docker.reference.digest"
+ATTESTATION_REF_TYPE_VALUE = "attestation-manifest"
+PREDICATE_TYPE_KEY = "in-toto.io/predicate-type"
+
+OCI_INDEX_ACCEPT = ", ".join(
+    [
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+        "application/vnd.oci.image.manifest.v1+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+    ]
+)
+
+PROVENANCE_MARKERS = ("slsa.dev/provenance",)
+SBOM_MARKERS = (
+    ("spdx", "spdx.dev/Document"),
+    ("cyclonedx", "cyclonedx.org/bom"),
+)
+
+
+def find_repo_root(start=None):
+    base = Path(start).resolve() if start else Path(__file__).resolve().parent
+    for candidate in (base, *base.parents):
+        if (candidate / "copier.yml").is_file() or (candidate / ".git").exists():
+            return candidate
+    return Path.cwd().resolve()
+
+
+def parse_pins_file(path):
+    entries = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        k, v = stripped.split("=", 1)
+        entries[k.strip()] = v.strip()
+    return entries
+
+
+def read_copier_meta(root):
+    copier_yml = root / "copier.yml"
+    meta = {}
+    if copier_yml.is_file():
+        meta["copier_yml"] = str(copier_yml)
+        for line in copier_yml.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^_min_copier_version:\s*[\"']?([^\"']+)[\"']?\s*$", line.strip())
+            if m:
+                meta["min_copier_version"] = m.group(1)
+                break
+    answers = root / ".copier-answers.yml"
+    if answers.is_file():
+        meta["copier_answers"] = str(answers)
+    return meta
+
+
+def split_image_ref(reference):
+    if not reference or "@" not in reference:
+        raise ValueError(f"image reference must be digest-pinned (<registry>/<repo>@sha256:...): {reference!r}")
+    name_part, digest = reference.rsplit("@", 1)
+    if not DIGEST_PATTERN.match(digest):
+        raise ValueError(f"invalid sha256 digest: {digest!r}")
+    if "/" not in name_part:
+        raise ValueError(f"image reference missing registry/repository: {reference!r}")
+    registry, repository = name_part.split("/", 1)
+    tail = repository.rsplit("/", 1)[-1]
+    if ":" in tail:
+        repository = repository.rsplit(":", 1)[0]
+    if not registry or not repository:
+        raise ValueError(f"malformed image reference: {reference!r}")
+    owner = repository.split("/", 1)[0]
+    return {
+        "reference": f"{registry}/{repository}@{digest}",
+        "registry": registry,
+        "repository": repository,
+        "owner": owner,
+        "digest": digest,
+    }
+
+
+def resolve_image_target(image_arg=None, pins_file=None, root=None):
+    repo = find_repo_root(root)
+    copier_meta = read_copier_meta(repo)
+
+    if image_arg:
+        info = split_image_ref(image_arg.strip())
+        info["source"] = "--image"
+        info["version"] = None
+        info["kit_version"] = None
+        info["copier"] = copier_meta
+        return info
+
+    candidate_pins = []
+    if pins_file:
+        candidate_pins.append(Path(pins_file))
+    else:
+        cwd = Path.cwd().resolve()
+        candidate_pins.extend(
+            [
+                cwd / ".kit-image-digest",
+                repo / ".kit-image-digest",
+                repo / "template" / ".kit-image-digest",
+            ]
+        )
+
+    for path in candidate_pins:
+        if not path.is_file():
+            continue
+        fields = parse_pins_file(path)
+        img = fields.get("image", "")
+        dig = fields.get("digest", "")
+        if img and dig:
+            info = split_image_ref(f"{img}@{dig}")
+            info["source"] = str(path)
+            info["version"] = fields.get("version") or None
+            info["kit_version"] = fields.get("kit_version") or info["version"]
+            info["copier"] = copier_meta
+            return info
+
+    compose_candidates = [
+        Path.cwd().resolve() / ".devcontainer" / "compose.yaml",
+        repo / "template" / ".devcontainer" / "compose.yaml.jinja",
+    ]
+    for compose_path in compose_candidates:
+        if not compose_path.is_file():
+            continue
+        match = COMPOSE_REF_PATTERN.search(compose_path.read_text(encoding="utf-8"))
+        if match:
+            info = split_image_ref(match.group(1).strip())
+            info["source"] = str(compose_path)
+            info["version"] = None
+            info["kit_version"] = None
+            info["copier"] = copier_meta
+            return info
+
+    raise FileNotFoundError(
+        "could not locate .kit-image-digest or template/.kit-image-digest; pass --image <ref>"
+    )
+
+
+def planned_commands(target, include_gh=True):
+    ref = target["reference"]
+    owner = target["owner"]
+    cmds = [
+        {
+            "name": "oci-attestation-http",
+            "description": "Inspect OCI image index for BuildKit provenance and SBOM attestation manifests (no Docker required)",
+            "command": f"scripts/verify-image-attestation --verify --image {ref}",
+        },
+        {
+            "name": "buildx-imagetools",
+            "description": "Inspect OCI index and provenance/SBOM attestations via Docker Buildx",
+            "command": f"docker buildx imagetools inspect {ref} --format '{{{{json .Provenance}}}}'",
+        },
+        {
+            "name": "buildx-sbom",
+            "description": "Inspect attached SPDX/CycloneDX SBOM via Docker Buildx",
+            "command": f"docker buildx imagetools inspect {ref} --format '{{{{json .SBOM}}}}'",
+        },
+    ]
+    if include_gh:
+        cmds.insert(
+            0,
+            {
+                "name": "gh-attestation-verify",
+                "description": "Verify GitHub Artifact Attestations signature and provenance",
+                "command": f"gh attestation verify oci://{ref} --owner {owner}",
+            },
+        )
+    return cmds
+
+
+def _classify_predicate(predicate_type):
+    if not predicate_type:
+        return None, None
+    lower = predicate_type.lower()
+    for marker in PROVENANCE_MARKERS:
+        if marker in lower:
+            return "provenance", "slsa"
+    for fmt, marker in SBOM_MARKERS:
+        if marker.lower() in lower:
+            return "sbom", fmt
+    return None, None
+
+
+def analyze_attestation_manifest(manifest_doc):
+    """Extract provenance and SBOM predicate descriptors from an attestation manifest."""
+    provenance = []
+    sboms = []
+    predicates = []
+    if not isinstance(manifest_doc, dict):
+        return {"provenance": provenance, "sboms": sboms, "predicates": predicates}
+
+    layers = manifest_doc.get("layers")
+    if not isinstance(layers, list):
+        return {"provenance": provenance, "sboms": sboms, "predicates": predicates}
+
+    for layer in layers:
+        if not isinstance(layer, dict):
+            continue
+        annotations = layer.get("annotations")
+        if not isinstance(annotations, dict):
+            annotations = {}
+        pred = annotations.get(PREDICATE_TYPE_KEY, "")
+        media_type = layer.get("mediaType", "")
+        layer_digest = layer.get("digest", "")
+        if pred:
+            predicates.append(pred)
+        kind, fmt = _classify_predicate(pred)
+        item = {
+            "predicate_type": pred,
+            "format": fmt,
+            "media_type": media_type,
+            "digest": layer_digest,
+        }
+        if kind == "provenance":
+            provenance.append(item)
+        elif kind == "sbom":
+            sboms.append(item)
+
+    return {"provenance": provenance, "sboms": sboms, "predicates": predicates}
+
+
+def analyze_oci_index(index_doc, attestation_manifests=None):
+    """Parse an OCI image index (or single manifest) for attestation descriptors.
+
+    `attestation_manifests` is an optional dict mapping attestation manifest
+    digest -> parsed OCI manifest JSON object (for inspecting in-toto layers).
+    """
+    if not isinstance(index_doc, dict):
+        raise ValueError("OCI manifest payload must be a JSON object")
+
+    att_lookup = attestation_manifests or {}
+    media_type = index_doc.get("mediaType") or "unknown"
+    entries = index_doc.get("manifests")
+    is_index = isinstance(entries, list)
+
+    platforms = []
+    attestation_descriptors = []
+    provenance_items = []
+    sbom_items = []
+    inspected_layers = False
+
+    if is_index:
+        for desc in entries:
+            if not isinstance(desc, dict):
+                continue
+            annotations = desc.get("annotations")
+            if not isinstance(annotations, dict):
+                annotations = {}
+            ref_type = annotations.get(ATTESTATION_REF_TYPE_KEY, "")
+            plat = desc.get("platform")
+            if isinstance(plat, dict):
+                os_name = plat.get("os", "")
+                arch = plat.get("architecture", "")
+                variant = plat.get("variant", "")
+                if os_name and arch and not (os_name == "unknown" and arch == "unknown"):
+                    label = f"{os_name}/{arch}/{variant}" if variant else f"{os_name}/{arch}"
+                    if label not in platforms:
+                        platforms.append(label)
+
+            if ref_type == ATTESTATION_REF_TYPE_VALUE:
+                att_digest = desc.get("digest", "")
+                att_record = {
+                    "digest": att_digest,
+                    "media_type": desc.get("mediaType", ""),
+                    "subject_digest": annotations.get(ATTESTATION_REF_DIGEST_KEY, ""),
+                    "annotations": annotations,
+                }
+                if att_digest in att_lookup:
+                    inspected_layers = True
+                    layer_info = analyze_attestation_manifest(att_lookup[att_digest])
+                    att_record["predicates"] = layer_info["predicates"]
+                    provenance_items.extend(layer_info["provenance"])
+                    sbom_items.extend(layer_info["sboms"])
+                else:
+                    # Fallback: check descriptor-level predicate annotation if present
+                    pred = annotations.get(PREDICATE_TYPE_KEY, "")
+                    kind, fmt = _classify_predicate(pred)
+                    if kind == "provenance":
+                        provenance_items.append(
+                            {
+                                "predicate_type": pred,
+                                "format": fmt,
+                                "media_type": desc.get("mediaType", ""),
+                                "digest": att_digest,
+                            }
+                        )
+                    elif kind == "sbom":
+                        sbom_items.append(
+                            {
+                                "predicate_type": pred,
+                                "format": fmt,
+                                "media_type": desc.get("mediaType", ""),
+                                "digest": att_digest,
+                            }
+                        )
+                attestation_descriptors.append(att_record)
+
+    has_attestation_manifest = len(attestation_descriptors) > 0
+    has_provenance = len(provenance_items) > 0
+    has_sbom = len(sbom_items) > 0
+
+    return {
+        "media_type": media_type,
+        "schema_version": index_doc.get("schemaVersion"),
+        "is_index": is_index,
+        "platforms": platforms,
+        "has_attestation_manifest": has_attestation_manifest,
+        "attestation_count": len(attestation_descriptors),
+        "attestations": attestation_descriptors,
+        "inspected_attestation_layers": inspected_layers,
+        "has_provenance": has_provenance,
+        "provenance": provenance_items,
+        "has_sbom": has_sbom,
+        "sbom": sbom_items,
+    }
+
+
+def _http_json_get(url, headers=None, timeout=30):
+    merged = {"User-Agent": "rust-devcontainer-verify-attestation"}
+    if headers:
+        merged.update(headers)
+    request = urllib.request.Request(url, headers=merged, method="GET")
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        body = response.read().decode("utf-8")
+        ctype = response.headers.get("Content-Type", "")
+    return json.loads(body), ctype
+
+
+def _obtain_registry_token(realm, service, scope, timeout=30):
+    query = {}
+    if service:
+        query["service"] = service
+    if scope:
+        query["scope"] = scope
+    token_url = f"{realm}?{urlencode(query)}" if query else realm
+
+    headers = {}
+    gh_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    if gh_token and "ghcr.io" in realm:
+        basic = base64.b64encode(f"token:{gh_token}".encode("utf-8")).decode("ascii")
+        headers["Authorization"] = f"Basic {basic}"
+
+    try:
+        payload, _ = _http_json_get(token_url, headers=headers, timeout=timeout)
+    except urllib.error.HTTPError:
+        if not headers:
+            raise
+        # Retry anonymously for public GHCR packages if the ambient token lacks scope.
+        payload, _ = _http_json_get(token_url, timeout=timeout)
+
+    token = payload.get("token") or payload.get("access_token") or ""
+    if not token:
+        raise ValueError("registry token response did not include a token")
+    return token
+
+
+def fetch_oci_manifest(registry, repository, digest, timeout=30, token=None):
+    url = f"https://{registry}/v2/{quote(repository, safe='/')}/manifests/{digest}"
+    headers = {"Accept": OCI_INDEX_ACCEPT}
+
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+        doc, ctype = _http_json_get(url, headers=headers, timeout=timeout)
+        return doc, ctype, token
+
+    if registry == "ghcr.io":
+        tok = _obtain_registry_token(
+            "https://ghcr.io/token",
+            service="ghcr.io",
+            scope=f"repository:{repository}:pull",
+            timeout=timeout,
+        )
+        headers["Authorization"] = f"Bearer {tok}"
+        doc, ctype = _http_json_get(url, headers=headers, timeout=timeout)
+        return doc, ctype, tok
+
+    try:
+        doc, ctype = _http_json_get(url, headers=headers, timeout=timeout)
+        return doc, ctype, None
+    except urllib.error.HTTPError as err:
+        if err.code != 401:
+            raise
+        www_auth = err.headers.get("WWW-Authenticate", "") if err.headers else ""
+        if not www_auth.lower().startswith("bearer "):
+            raise
+        params = dict(BEARER_PARAM_PATTERN.findall(www_auth))
+        realm = params.get("realm")
+        if not realm:
+            raise
+        tok = _obtain_registry_token(
+            realm,
+            service=params.get("service"),
+            scope=params.get("scope") or f"repository:{repository}:pull",
+            timeout=timeout,
+        )
+        headers["Authorization"] = f"Bearer {tok}"
+        doc, ctype = _http_json_get(url, headers=headers, timeout=timeout)
+        return doc, ctype, tok
+
+
+def verify_oci_via_http(target, timeout=30):
+    registry = target["registry"]
+    repository = target["repository"]
+    digest = target["digest"]
+
+    index_doc, content_type, token = fetch_oci_manifest(
+        registry, repository, digest, timeout=timeout
+    )
+    if "mediaType" not in index_doc and content_type:
+        index_doc["mediaType"] = content_type.split(";", 1)[0].strip()
+
+    # Fetch each attestation manifest so we can inspect in-toto provenance/SBOM layers.
+    prelim = analyze_oci_index(index_doc)
+    att_manifests = {}
+    layer_errors = []
+    for att in prelim["attestations"]:
+        att_digest = att.get("digest", "")
+        if not DIGEST_PATTERN.match(att_digest):
+            continue
+        try:
+            att_doc, _, _ = fetch_oci_manifest(
+                registry, repository, att_digest, timeout=timeout, token=token
+            )
+            att_manifests[att_digest] = att_doc
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
+            layer_errors.append(f"{att_digest}: {exc}")
+
+    analysis = analyze_oci_index(index_doc, attestation_manifests=att_manifests)
+    if layer_errors:
+        analysis["layer_fetch_errors"] = layer_errors
+    return analysis
+
+
+def run_gh_attestation_verify(target, timeout=60):
+    gh_bin = shutil.which("gh")
+    cmd = ["gh", "attestation", "verify", f"oci://{target['reference']}", "--owner", target["owner"]]
+    if not gh_bin:
+        return {
+            "executed": False,
+            "ok": False,
+            "command": " ".join(cmd),
+            "error": "gh CLI not found in PATH",
+        }
+    try:
+        proc = subprocess.run(
+            cmd,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "executed": True,
+            "ok": False,
+            "command": " ".join(cmd),
+            "error": str(exc),
+        }
+    return {
+        "executed": True,
+        "ok": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "command": " ".join(cmd),
+        "stdout": proc.stdout.strip(),
+        "stderr": proc.stderr.strip(),
+    }
+
+
+def format_text_report(report):
+    lines = [
+        f"Mode:       {report['mode']}",
+        f"Image:      {report['target']['reference']}",
+        f"Digest:     {report['target']['digest']}",
+        f"Source:     {report['target']['source']}",
+    ]
+    if report["target"].get("version"):
+        lines.append(
+            f"Version:    image={report['target']['version']} kit={report['target'].get('kit_version')}"
+        )
+
+    if report["mode"] == "dry-run":
+        lines.append("")
+        lines.append("Verification commands (dry-run; nothing executed):")
+        for item in report["planned_commands"]:
+            lines.append(f"  - {item['description']}:")
+            lines.append(f"      {item['command']}")
+        lines.append("")
+        lines.append("Re-run with --verify (or --apply) to inspect the OCI manifest over Registry v2 HTTP.")
+        return "\n".join(lines)
+
+    oci = report.get("oci")
+    if oci:
+        lines.append("")
+        lines.append("OCI Attestation Inspection:")
+        lines.append(f"  Media type:            {oci['media_type']}")
+        lines.append(f"  Platforms:             {', '.join(oci['platforms']) or '(none)'}")
+        lines.append(
+            f"  Attestation manifests: {'present' if oci['has_attestation_manifest'] else 'missing'} "
+            f"({oci['attestation_count']})"
+        )
+        lines.append(
+            f"  Provenance (SLSA):     {'present' if oci['has_provenance'] else 'missing'}"
+        )
+        if oci["provenance"]:
+            preds = sorted({p["predicate_type"] for p in oci["provenance"] if p.get("predicate_type")})
+            lines.append(f"    Predicates:          {', '.join(preds)}")
+        lines.append(
+            f"  SBOM (SPDX/CycloneDX): {'present' if oci['has_sbom'] else 'missing'}"
+        )
+        if oci["sbom"]:
+            fmts = sorted({s["format"] or s["predicate_type"] for s in oci["sbom"]})
+            lines.append(f"    Formats:             {', '.join(fmts)}")
+
+    if report.get("error"):
+        lines.append("")
+        lines.append(f"Error: {report['error']}")
+
+    gh_res = report.get("gh_attestation")
+    if gh_res is not None:
+        lines.append("")
+        status = "passed" if gh_res.get("ok") else "failed"
+        lines.append(f"gh attestation verify: {status}")
+        lines.append(f"  Command: {gh_res['command']}")
+        if gh_res.get("error"):
+            lines.append(f"  Error:   {gh_res['error']}")
+        elif gh_res.get("stderr") and not gh_res.get("ok"):
+            lines.append(f"  Stderr:  {gh_res['stderr']}")
+
+    lines.append("")
+    lines.append(f"Result: {'OK' if report['ok'] else 'FAILED'}")
+    return "\n".join(lines)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="verify-image-attestation",
+        description=(
+            "Inspect and verify OCI provenance and SBOM attestations for "
+            "rust-devcontainer images. Runs in --dry-run mode by default."
+        ),
+    )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Print resolved image reference, digest, and verification commands without network calls (default).",
+    )
+    mode_group.add_argument(
+        "--verify",
+        "--apply",
+        dest="verify",
+        action="store_true",
+        default=False,
+        help="Query OCI Registry v2 over HTTPS to inspect provenance and SBOM attestation descriptors.",
+    )
+    parser.add_argument(
+        "--image",
+        default=None,
+        help="Explicit digest-pinned OCI image reference (e.g. ghcr.io/owner/repo@sha256:...).",
+    )
+    parser.add_argument(
+        "--pins-file",
+        default=None,
+        help="Path to .kit-image-digest file (defaults to .kit-image-digest or template/.kit-image-digest).",
+    )
+    parser.add_argument(
+        "--gh-attestation",
+        action="store_true",
+        default=False,
+        help="Also run `gh attestation verify` when --verify/--apply is enabled.",
+    )
+    parser.add_argument(
+        "--require-sbom",
+        action="store_true",
+        default=False,
+        help="Fail verification if no SPDX or CycloneDX SBOM attestation is attached.",
+    )
+    parser.add_argument(
+        "--inspect-index",
+        default=None,
+        help="Offline testing helper: inspect a local OCI index JSON file instead of querying a registry.",
+    )
+    parser.add_argument(
+        "--inspect-attestation",
+        action="append",
+        default=[],
+        help="Offline testing helper: pair DIGEST=PATH of a local attestation manifest JSON (repeatable).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=30,
+        help="HTTP timeout in seconds for registry calls (default: 30).",
+    )
+    parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        default=False,
+        help="Emit machine-readable JSON output.",
+    )
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        target = resolve_image_target(image_arg=args.image, pins_file=args.pins_file)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        if args.as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"verify-image-attestation: {exc}", file=sys.stderr)
+        return 2
+
+    if args.inspect_index:
+        index_doc = json.loads(Path(args.inspect_index).read_text(encoding="utf-8"))
+        att_map = {}
+        for pair in args.inspect_attestation:
+            if "=" not in pair:
+                raise ValueError(f"--inspect-attestation expects DIGEST=PATH, got {pair!r}")
+            dig, path = pair.split("=", 1)
+            att_map[dig] = json.loads(Path(path).read_text(encoding="utf-8"))
+        oci = analyze_oci_index(index_doc, attestation_manifests=att_map)
+        ok = oci["has_attestation_manifest"] and (not args.require_sbom or oci["has_sbom"])
+        report = {
+            "mode": "inspect-local",
+            "ok": ok,
+            "target": target,
+            "oci": oci,
+        }
+        if args.as_json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_text_report(report))
+        return 0 if ok else 1
+
+    if not args.verify:
+        report = {
+            "mode": "dry-run",
+            "ok": True,
+            "target": target,
+            "planned_commands": planned_commands(target, include_gh=True),
+        }
+        if args.as_json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_text_report(report))
+        return 0
+
+    report = {
+        "mode": "verify",
+        "ok": False,
+        "target": target,
+    }
+    try:
+        oci = verify_oci_via_http(target, timeout=args.timeout)
+        report["oci"] = oci
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
+        report["error"] = f"OCI registry inspection failed: {exc}"
+        if args.as_json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_text_report(report), file=sys.stderr)
+        return 1
+
+    ok = oci["has_attestation_manifest"] and (not args.require_sbom or oci["has_sbom"])
+    if args.gh_attestation:
+        gh_res = run_gh_attestation_verify(target)
+        report["gh_attestation"] = gh_res
+        ok = ok and gh_res["ok"]
+
+    report["ok"] = ok
+    if args.as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_text_report(report))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"verify-image-attestation: {exc}", file=sys.stderr)
+        sys.exit(1)
