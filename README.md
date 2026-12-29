@@ -104,6 +104,7 @@ If a publish fails or a released image is bad, see the
 | `factory/` | [Open Factory Spec](factory/README.md) manifest, workers, stages, scorers, and automations (`scripts/check-factory-spec.py`). |
 | `.factory/` | Repo-local agent helpers: `droids/kit-reviewer.md` (PR review droid) and `skills/release-kit/SKILL.md` (release and rollback skill). |
 | `scripts/promote-channel`, `scripts/rollback-pin`, `scripts/sync-project-board` | Maintainer CLIs for rollout channel promotion/rollback, template pin rollback, and GitHub Project #5 board/label sync. |
+| `docs/contract.md` | Frozen [public contract and v1.0.0 compatibility policy](docs/contract.md) covering `copier.yml`, `RDC_*` env vars, analytics JSONL schema, and upgrade/deprecation guarantees. |
 | `docs/reference.md` | Generated [repository reference](docs/reference.md) covering Copier options, pinned images, `image/tools.lock`, PR checks, and self-test stages (`scripts/generate-docs.py`). |
 | `tests/run.sh` | The kit's self-test. See below. |
 

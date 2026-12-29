@@ -1,0 +1,233 @@
+# Public Contract and v1.0.0 Compatibility Policy
+
+This document freezes the public interfaces of `rust-devcontainer` starting at
+`v1.0.0`: the Copier answer schema, `RDC_*` environment variables, the local
+opt-in analytics JSONL schema, and the release, upgrade, and semantic
+versioning policy for consumer repositories.
+
+Automated drift detection (`tests/test-contract.sh`, wired into
+`scripts/run-pr-checks.sh`) verifies that every public `copier.yml` question,
+every `RDC_*` environment variable referenced in `template/`, `image/`, and
+`scripts/`, and every required analytics JSONL field stays documented here.
+
+## 1. Copier Answer Schema (`copier.yml`)
+
+Consumer projects render the kit with `copier copy` (or `scripts/install-into`)
+and upgrade with `copier update`. Copier stores answers in
+`.copier-answers.yml` and requires Copier `>= 9.4.0` (`_min_copier_version:
+"9.4.0"`, `_subdirectory: template`, `_templates_suffix: .jinja`).
+
+### Public Questions
+
+| Key | Type | Default | Prompted | Validation | Purpose |
+| --- | --- | --- | --- | --- | --- |
+| `project_name` | `str` | `my-project` | yes | `^[A-Za-z0-9][A-Za-z0-9._ -]*$` | Project name; also prefixes Compose project, image-cache, and volume names. |
+| `project_slug` | `str` | `{{ project_name \| lower \| replace(' ', '-') \| replace('_', '-') \| replace('.', '-') }}` | no (`when: false`) | Derived from `project_name` | Normalized slug used for Docker Compose `name:` and default volume names. |
+| `msrv` | `str` | `1.100.1` | yes | `^1\.[0-9]+(\.[0-9]+)?$` | Minimum supported Rust version written to `clippy.toml`. |
+| `coverage_min` | `int` | `90` | yes | `0 <= coverage_min <= 100` | Line-coverage percentage floor enforced by `just gate`. |
+| `with_firewall` | `bool` | `false` | yes | Boolean | Render the opt-in egress firewall sidecar (`compose.firewall.yaml` and `.devcontainer/firewall/`). |
+| `with_lsp` | `bool` | `true` | yes | Boolean | Render the offline `rust-analyzer` MCP server (`.mcp.json`, `scripts/rust-lsp`, `rust-lsp` Compose service). |
+
+### File Ownership and Preservation (`_skip_if_exists` and `_exclude`)
+
+- **Project-owned files (`_skip_if_exists`):** Copied once during initial
+  `copier copy` and never overwritten by `copier update`:
+  - `AGENTS.md`
+  - `CLAUDE.md`
+  - `Cargo.lints.toml`
+  - `deny.toml`
+  - `_typos.toml`
+  - `.gitleaks.toml`
+  - `.config/nextest.toml`
+  - `.claude/settings.json`
+  - `.gitignore`
+- **Kit-owned files:** All other files under `template/` are managed by the kit
+  and updated via Copier's three-way merge during `copier update`. Local edits
+  in consumer repositories are preserved as merge conflicts rather than
+  silently overwritten.
+- **Excluded paths (`_exclude`):** `copier.yml`, `.git`, and `**/.DS_Store` are
+  never rendered into consumer projects.
+
+## 2. `RDC_*` Environment Variables
+
+All public environment variables use the `RDC_` prefix. Consumer-facing
+variables are stable under the v1.0.0 compatibility policy; maintainer-only
+variables apply to repository maintenance scripts and image builds; internal
+shell state variables are listed for completeness and are not user-configurable
+inputs.
+
+### Consumer-Facing Runtime, Compose, Workspace, LSP, and Firewall Variables
+
+| Variable | Scope | Default | Stability | Description |
+| --- | --- | --- | --- | --- |
+| `RDC_IMAGE` | Compose (`compose.yaml`), kit-drift, release/verify scripts | Digest-pinned `ghcr.io/<owner>/rust-devcontainer@sha256:...` | Stable | Override the pinned OCI image reference (for example, with a local build). Flagged as drift by `scripts/kit-drift`. |
+| `RDC_IMAGE_REF` | Compose container env, `scripts/kit-drift` | `${RDC_IMAGE:-pinned}` | Stable | Injected by Compose into containers so `scripts/kit-drift` can detect an `RDC_IMAGE` override. |
+| `RDC_PIDS_LIMIT` | Compose (`x-hardening`) | `4096` | Stable | Maximum process count (`pids_limit`) for container services. |
+| `RDC_MEM_LIMIT` | Compose (`x-hardening`) | `8g` | Stable | Memory limit (`mem_limit`) for container services. |
+| `RDC_CPUS` | Compose (`x-hardening`) | `4` | Stable | CPU quota (`cpus`) for container services. Lower on hosts with fewer CPUs. |
+| `RDC_TMP_SIZE` | Compose (`x-hardening`) | `2g` | Stable | Size of the `rw,exec,nosuid,nodev` `/tmp` tmpfs mount. |
+| `RDC_CARGO_BUILD_JOBS` | Compose (`x-env`), `scripts/gate` | Unset | Stable | Positive integer forwarded to `CARGO_BUILD_JOBS` in `scripts/gate` when `CARGO_BUILD_JOBS` is unset; bounds parallel `rustc` jobs in large workspaces. |
+| `RDC_CARGO_INCREMENTAL` | Compose (`x-env`), `scripts/gate` | Unset (`0` in `full`/snapshot, `1` in interactive `check`) | Stable | Forwarded to `CARGO_INCREMENTAL` in `scripts/gate` when `CARGO_INCREMENTAL` is unset. |
+| `RDC_CARGO_HOME_VOLUME` | Compose (`volumes.cargo-home`) | `<project_slug>-cargo-home` | Stable | Docker volume name for the shared Cargo registry/git download cache. |
+| `RDC_TARGET_VOLUME` | Compose (`volumes.cargo-target`) | `<project_slug>-target` | Stable | Docker volume name for the `dev` service target directory. Override per worktree when multiple dev containers build concurrently. |
+| `RDC_GATE_TARGET_VOLUME` | Compose (`volumes.gate-target`) | `<project_slug>-gate-target` | Stable | Docker volume name for the offline `gate` service target directory. |
+| `RDC_LSP_TARGET_VOLUME` | Compose (`volumes.lsp-target`, when `with_lsp=true`) | `<project_slug>-lsp-target` | Stable | Docker volume name for the offline `rust-lsp` service target directory. |
+| `RDC_TREE` | `scripts/in-container`, Compose (`fetch`, `gate`) | `..` | Stable | Host checkout path bind-mounted read-only at `/workspace` for `fetch` and `gate`. Exported automatically by `scripts/in-container`. |
+| `RDC_LSP_ROOT` | `scripts/rust-lsp`, Compose (`rust-lsp`, when `with_lsp=true`) | `..` (source) / `/workspace` (target) | Stable | Host checkout path mounted read-only at the identical absolute path inside `rust-lsp` so MCP file paths need no translation. Exported by `scripts/rust-lsp`. |
+| `RDC_FIREWALL_ALLOW` | Compose (`compose.firewall.yaml`), `init-firewall.sh` (when `with_firewall=true`) | `index.crates.io static.crates.io crates.io github.com static.rust-lang.org` | Stable | Space-separated HTTPS hostnames resolved once at firewall startup and permitted out of the `dev` network namespace. |
+| `RDC_TRACE_ID` | Compose (`rust-lsp`), `image/rust-lsp`, maintainer CLIs, `image/install-tools.sh` | Auto-generated 32-hex ID | Stable | Correlation trace ID propagated across logs, metrics, error reports, and local analytics events. |
+| `RDC_LSP_METRICS_FILE` | Compose (`rust-lsp`), `image/rust-lsp/observability.go` | Unset (disabled) | Stable | Optional local file path for Prometheus/OpenMetrics counters (`rdc_lsp_messages_total`, `rdc_lsp_write_errors_total`) written by `rust-lsp`. |
+| `RDC_LSP_ERROR_REPORT_FILE` | Compose (`rust-lsp`), `image/rust-lsp/observability.go` | Unset (disabled) | Stable | Optional local file path for JSON write-error reports (breadcrumbs, `trace_id`, Go stack) from `rust-lsp`. |
+| `RDC_LSP_ANALYTICS_FILE` | Compose (`rust-lsp`), `image/rust-lsp/observability.go` | Unset (strict no-op) | Stable | Optional local file path for opt-in JSONL analytics events emitted by `rust-lsp`. |
+
+### Maintainer CLI, Image-Build, and Hook Variables
+
+These variables configure kit maintainer scripts (`scripts/`), image build
+tooling (`image/install-tools.sh`), and repository-local hooks (`.factory/`).
+They are not required by consumer projects.
+
+| Variable | Scope | Default | Description |
+| --- | --- | --- | --- |
+| `RDC_LOG_FORMAT` | `scripts/lib/log.sh`, `image/install-tools.sh` | `text` | Structured logging format (`text` or `json`) written to stderr. |
+| `RDC_METRICS_FILE` | `scripts/lib/log.sh`, `image/install-tools.sh` | Unset (disabled) | Optional local file path for Prometheus/OpenMetrics counter/gauge output. |
+| `RDC_ERROR_REPORT_FILE` | `scripts/lib/log.sh`, `image/install-tools.sh` | Unset (disabled) | Optional local file path for contextual JSON error reports (breadcrumbs, `trace_id`, Bash call stack). |
+| `RDC_ANALYTICS_FILE` | `scripts/lib/analytics.sh`, `image/install-tools.sh` | Unset (strict no-op) | Optional local file path for opt-in JSONL usage events from maintainer CLIs and image tool installation. |
+| `RDC_FLAGS_FILE` | `scripts/lib/flags.sh` | `<repo>/config/feature-flags.json` | Override path to the declarative feature-flag registry. |
+| `RDC_FLAG_<UPPER>` | `scripts/lib/flags.sh`, `scripts/install-into` | Value from `config/feature-flags.json` | Per-flag environment override (`1`/`true` enables, `0`/`false` disables). For example, setting `RDC_FLAG_CANARY_RING_CHANNEL` to `1` enables `--channel canary` in `scripts/install-into`. |
+| `RDC_ROLLOUT_CHANNELS_FILE` | `scripts/install-into`, `scripts/promote-channel` | `<repo>/config/rollout-channels.json` | Override path to the progressive rollout channel manifest. |
+| `RDC_RETRY_MAX` | `scripts/lib/retry.sh` | `3` | Total attempts per retried command invocation. |
+| `RDC_RETRY_BASE_DELAY` | `scripts/lib/retry.sh` | `1` | Initial exponential backoff delay in seconds. |
+| `RDC_RETRY_MAX_DELAY` | `scripts/lib/retry.sh` | `8` | Maximum exponential backoff delay in seconds. |
+| `RDC_BREAKER_THRESHOLD` | `scripts/lib/retry.sh` | `3` | Consecutive failed invocations before opening the circuit breaker. |
+| `RDC_BREAKER_STATE_FILE` | `scripts/lib/retry.sh` | Unset (in-memory) | Optional file path to persist circuit-breaker failure counts across subshells. |
+| `RDC_PERF_REPORT` | `scripts/track-build-perf.py` | `.reports/build-perf.json` | Default JSON report path when `--report` is omitted. |
+| `RDC_ALLOW_PROTECTED_EDIT` | `.factory/hooks/protect-critical-files.sh` | Unset (blocked) | Set to `1` only with explicit maintainer authorization to edit protected files (`.github/workflows/publish.yml`, `.factory/readiness-report.json`). |
+
+### Internal Shell State Variables (Non-Public)
+
+The following variables are internal runtime state managed by `scripts/lib/`
+and are not part of the public configuration contract:
+
+- `RDC_BREADCRUMBS` (`scripts/lib/log.sh`): in-process Bash array of scrubbed error breadcrumbs.
+- `RDC_ERROR_COMPONENT` (`scripts/lib/log.sh`): component name captured by `rdc_enable_error_trap`.
+- `_RDC_BREAKER_FAILURES` (`scripts/lib/retry.sh`): in-memory consecutive failure counter.
+
+## 3. Local Opt-In Analytics JSONL Schema
+
+Analytics in `rust-devcontainer` is strictly opt-in, local-only, and never
+makes network calls. When `RDC_ANALYTICS_FILE` (for shell CLIs and
+`image/install-tools.sh`) or `RDC_LSP_ANALYTICS_FILE` (for `rust-lsp`) is unset
+or empty, every emitter is a strict no-op.
+
+### Unified Record Schema
+
+All three emitters (`scripts/lib/analytics.sh`, `image/install-tools.sh`, and
+`image/rust-lsp/observability.go`) append one UTF-8 JSON object per line
+(JSONL) with the exact same five required top-level fields:
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `timestamp` | `string` | yes | UTC RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`). |
+| `component` | `string` | yes | Emitting component identifier (`install-into`, `release`, `rollback-pin`, `promote-channel`, `install-tools`, `rust-lsp`). |
+| `event` | `string` | yes | `snake_case` event name (for example, `kit_installed`, `release_invoked`, `rollback_invoked`, `channel_promote`, `channel_rollback`, `tool_installed`, `lsp_write_message`, `lsp_write_error`). |
+| `trace_id` | `string` | yes | 32-hex correlation trace ID from `RDC_TRACE_ID` or auto-generated per invocation/process. |
+| `properties` | `object` (`map<string, string>`) | yes | Flat string-to-string key-value map of event metadata (always a JSON object, `{}` if empty; `install-tools` and `rust-lsp` emit `{"detail":"<value>"}`). |
+
+Example JSONL lines:
+
+```json
+{"timestamp":"2026-12-29T15:00:00Z","component":"install-into","event":"kit_installed","trace_id":"abcdef0123456789abcdef0123456789","properties":{"project":"my-project","status":"0"}}
+{"timestamp":"2026-12-29T15:00:01Z","component":"install-tools","event":"tool_installed","trace_id":"abcdef0123456789abcdef0123456789","properties":{"detail":"cargo-deny"}}
+{"timestamp":"2026-12-29T15:00:02Z","component":"rust-lsp","event":"lsp_write_message","trace_id":"abcdef0123456789abcdef0123456789","properties":{"detail":"textDocument/definition"}}
+```
+
+### Privacy and Security Guarantees
+
+- **Opt-in only:** Nothing is written unless the caller explicitly configures
+  `RDC_ANALYTICS_FILE` or `RDC_LSP_ANALYTICS_FILE`.
+- **Local file sink only:** Events are appended only to the caller-specified
+  local path; no telemetry endpoint exists in the kit or image.
+- **No PII and automatic secret scrubbing:** Shell emitters scrub keys and
+  values through `rdc_scrub` / `scrub_text` (redacting `*TOKEN*`, `*SECRET*`,
+  `*PASSWORD*`, `Authorization: Bearer ...`, `x-access-token:...`, and GitHub
+  `ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`/`github_pat_` tokens to `[REDACTED]`).
+  `rust-lsp` records only LSP JSON-RPC method names, never source code, file
+  paths, or symbol contents.
+
+## 4. Release, Upgrade, and Compatibility Policy (`v1.0.0+`)
+
+### Kit vs. OCI Image Decoupling
+
+Releases use two independent tag namespaces so template pins never point at
+themselves:
+
+- **OCI image tags (`image-vX.Y.Z`):** Trigger `.github/workflows/publish.yml`
+  to build and publish `ghcr.io/<owner>/rust-devcontainer:X.Y.Z` with an
+  immutable `sha256` digest and OCI provenance/SBOM attestations.
+- **Kit template tags (`vX.Y.Z`):** Written by `scripts/release`, pinning the
+  image digest and versions in `template/.kit-image-digest` and
+  `template/.devcontainer/compose.yaml.jinja`. Template-only releases can
+  advance `vX.Y.Z` (`--kit-version`) while retaining an existing OCI image
+  digest.
+- **Offline drift detection:** Consumer projects run `scripts/kit-drift` during
+  `just preflight` (`KIT_DRIFT=warn`) and in CI (`KIT_DRIFT=strict`), verifying
+  that `.kit-image-digest`, `.devcontainer/compose.yaml`, `.copier-answers.yml`
+  (`_commit`), `/etc/rust-devcontainer/version`, and `RDC_IMAGE_REF` all match.
+
+### `copier update` Preservation and Upgrade Verification
+
+Consumer upgrades follow a four-step contract:
+
+1. Start from a clean Git working tree outside an active agent session and run
+   `copier update`.
+2. Verify that project-owned files (`_skip_if_exists`) are untouched and
+   resolve any three-way merge conflicts in kit-owned files.
+3. Recreate or reopen containers so Docker pulls the new pinned image digest.
+4. Run `just gate` and verify exit status `0` (exit `3` / `INCOMPLETE` is never
+   green).
+
+Every `v1.0.0+` release is gated by `tests/run.sh distribution`, which tests
+`copier copy`, `_skip_if_exists` preservation, `copier update`, `copier
+check-update`, and `scripts/kit-drift` end to end.
+
+### Progressive Rollout Channels
+
+`config/rollout-channels.json` defines three progressive promotion rings
+managed by `scripts/promote-channel`:
+
+| Channel | Target Rollout | Minimum Soak | Access |
+| --- | --- | --- | --- |
+| `canary` | 10% | 24 hours | Opt-in via `RDC_FLAG_CANARY_RING_CHANNEL=1` (`scripts/install-into --channel canary`) |
+| `beta` | 50% | 72 hours | `scripts/install-into --channel beta` |
+| `stable` | 100% | 0 hours | `scripts/install-into --channel stable` |
+
+`scripts/promote-channel <channel> v<kit-version> --apply` updates `kit_ref`
+and records `previous_ref`; `scripts/promote-channel --rollback <channel>
+--apply` reverts to `previous_ref`.
+
+### Semantic Versioning and Deprecation Window
+
+Starting at `v1.0.0`, kit releases (`vX.Y.Z`) follow Semantic Versioning 2.0.0:
+
+- **MAJOR (`v2.0.0`, ...):** Any breaking change to the frozen public contract:
+  removing or renaming a `copier.yml` question, changing a question's type or
+  tightening its validator so previously valid answers fail, removing a file
+  from `_skip_if_exists`, removing or renaming a consumer-facing `RDC_*`
+  environment variable or changing its default in an incompatible way, or
+  removing/retyping a required top-level analytics JSONL field.
+- **MINOR (`v1.X.0`):** Backward-compatible additions: new optional
+  `copier.yml` questions with safe defaults, new optional `RDC_*` environment
+  variables, new analytics event names or optional `properties` keys, new
+  `_skip_if_exists` entries, or toolchain/linter bumps in a new `image-v*`
+  release (with any `msrv` default change called out in release notes).
+- **PATCH (`v1.X.Y`):** Backward-compatible bug fixes in template scripts or
+  configs, security/linter patch updates, and documentation fixes with no
+  public schema or environment-variable contract changes.
+- **Deprecation policy:** Before removing or breaking any stable `copier.yml`
+  key, consumer-facing `RDC_*` variable, or analytics JSONL field, maintainers
+  must:
+  1. Mark the item deprecated in `docs/contract.md` and the release notes,
+     naming the replacement and migration steps.
+  2. Keep the deprecated behavior working (with a warning where practical) for
+     at least **one full minor release cycle and at least 30 calendar days**.
+  3. Remove the deprecated item only in the next **MAJOR** release.
