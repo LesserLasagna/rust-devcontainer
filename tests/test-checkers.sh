@@ -79,4 +79,27 @@ p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 PY
 expect_fail "check-feature-flags dead flag" python3 "$root/scripts/check-feature-flags.py" --root "$work"
 
-printf 'PASS: negative regression suite verified all 5 validator failure modes\n'
+# 6. scripts/install-into: every long CLI flag parsed in the option loop appears in --help
+help_text=$("$root/scripts/install-into" --help)
+python3 - "$root/scripts/install-into" "$help_text" <<'PY'
+import re, sys
+from pathlib import Path
+
+script_text = Path(sys.argv[1]).read_text(encoding="utf-8")
+help_text = sys.argv[2]
+
+m = re.search(r'while \[ "\$#" -gt 0 \]; do.*?^done$', script_text, re.MULTILINE | re.DOTALL)
+assert m, "could not locate option loop in scripts/install-into"
+loop_text = m.group(0)
+
+flags = set()
+for line in loop_text.splitlines():
+    if re.match(r"^\s*-[^)]*\)\s*$", line):
+        flags.update(re.findall(r"--[a-z][a-z0-9-]*", line))
+
+assert flags, "expected at least one long flag in scripts/install-into option loop"
+missing = sorted(f for f in flags if f not in help_text)
+assert not missing, f"scripts/install-into --help missing flags: {missing}"
+PY
+
+printf 'PASS: negative regression suite verified all 5 validator failure modes and install-into --help flag parity\n'

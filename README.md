@@ -125,6 +125,10 @@ If a publish fails or a released image is bad, see the
   maintainers promote or roll back rings with `scripts/promote-channel`.
 - **Project board sync:** `scripts/sync-project-board` synchronizes GitHub
   Project #5 status fields and `stage:*` labels for issues and pull requests.
+  For `.github/workflows/project-board.yml` in GitHub Actions, set repository
+  secret `PROJECT_TOKEN` to a Personal Access Token with both `project` and
+  `read:org` scopes (`gh project view --owner` fails with `unknown owner type`
+  without `read:org`).
 
 ## Gate
 

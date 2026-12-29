@@ -113,4 +113,23 @@ assert "[REDACTED]" in rec["breadcrumbs"][0], rec
 assert any("failing_step" in frame for frame in rec["stack"]), rec
 PY
 
-printf 'observability test OK: trace propagation, Prometheus metrics, and contextual error capture verified\n'
+# 5. Every RDC_LSP_* env var referenced in image/rust-lsp/*.go is forwarded in compose.yaml.jinja
+python3 - "$root" <<'PY'
+import re, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+go_vars = set()
+for go_file in sorted((root / "image" / "rust-lsp").glob("*.go")):
+    go_vars.update(re.findall(r"\bRDC_LSP_[A-Z0-9_]+\b", go_file.read_text(encoding="utf-8")))
+
+assert go_vars, "expected at least one RDC_LSP_* env var in image/rust-lsp/*.go"
+compose_text = (root / "template" / ".devcontainer" / "compose.yaml.jinja").read_text(encoding="utf-8")
+missing = sorted(
+    v for v in go_vars
+    if not re.search(rf"^\s+{re.escape(v)}:\s*\$\{{{re.escape(v)}:-", compose_text, re.MULTILINE)
+)
+assert not missing, f"RDC_LSP_* env vars missing from compose.yaml.jinja: {missing}"
+PY
+
+printf 'observability test OK: trace propagation, Prometheus metrics, contextual error capture, and LSP env parity verified\n'

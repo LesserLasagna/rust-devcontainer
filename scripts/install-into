@@ -3,7 +3,7 @@
 # container (tools/copier), so the project gets .copier-answers.yml and can
 # later take kit releases with `copier update`.
 #
-#   scripts/install-into [--name NAME] [--vcs-ref REF] [--channel CHANNEL] [-d KEY=VALUE]... TARGET_DIR
+#   scripts/install-into [--name NAME] [--vcs-ref REF] [--channel CHANNEL] [-d|--data KEY=VALUE]... [-h|--help] TARGET_DIR
 #
 # NAME defaults to TARGET_DIR's name; REF to the kit's latest release tag
 # (copier's default). -d passes any other answer (msrv, coverage_min,
