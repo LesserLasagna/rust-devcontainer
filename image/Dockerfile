@@ -66,8 +66,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN rustup component add rustfmt clippy rust-src rust-analyzer llvm-tools \
     && rustup target add wasm32-unknown-unknown
 
+ARG TARGETARCH
 COPY tools.lock install-tools.sh /tmp/tools/
-RUN bash /tmp/tools/install-tools.sh /tmp/tools/tools.lock && rm -rf /tmp/tools
+RUN bash /tmp/tools/install-tools.sh /tmp/tools/tools.lock "${TARGETARCH}" && rm -rf /tmp/tools
 
 COPY --from=shellcheck /bin/shellcheck /usr/local/bin/shellcheck
 COPY --from=hadolint /bin/hadolint /usr/local/bin/hadolint

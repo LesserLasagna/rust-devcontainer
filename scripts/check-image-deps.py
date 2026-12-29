@@ -11,6 +11,9 @@ from _git_checks import parse_rust_pins, repo_root
 FROM_STAGE_RE = re.compile(r"^FROM\s+\S+(?:\s+AS\s+([A-Za-z0-9_.-]+))?\s*$", re.I)
 COPY_FROM_RE = re.compile(r"^COPY\s+.*--from=([A-Za-z0-9_.-]+)\b", re.I)
 LOCK_VAR_RE = re.compile(r"^([A-Z][A-Z0-9_]*)=(.+)$")
+LOCK_SHA_RE = re.compile(r"^([A-Z][A-Z0-9_]*)_SHA256(?:_([A-Z0-9_]+))?$")
+HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+REQUIRED_TOOL_ARCHES = ("AMD64", "ARM64")
 DIGEST_IMAGE_RE = re.compile(r"^[^\s'\"]+@sha256:[0-9a-f]{64}$")
 COPIER_FROM_RE = re.compile(r"^FROM\s+(\S+)(?:\s+AS\s+\S+)?\s*$", re.I)
 COPIER_ARG_RE = re.compile(r"^ARG\s+COPIER_VERSION=([0-9]+\.[0-9]+\.[0-9]+[^\s'\"]*)\s*$")
@@ -89,15 +92,47 @@ def check_apt_packages(logical_lines):
 
 def check_tools_lock(lock_path, consumers_text):
     defined = []
+    seen = {}
+    versions = set()
+    sha_by_tool = {}
+    violations = []
+
     for line_no, raw in enumerate(lock_path.read_text(encoding="utf-8").splitlines(), 1):
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
         match = LOCK_VAR_RE.match(stripped)
-        if match:
-            defined.append((line_no, match.group(1)))
+        if not match:
+            continue
+        var, value = match.group(1), match.group(2).strip()
+        if var in seen:
+            violations.append(
+                f"image/tools.lock:{line_no}: duplicate variable {var!r} "
+                f"(already defined at line {seen[var]})"
+            )
+            continue
+        seen[var] = line_no
+        defined.append((line_no, var))
 
-    violations = []
+        if var.endswith("_VERSION"):
+            versions.add(var[: -len("_VERSION")])
+            continue
+
+        sha_match = LOCK_SHA_RE.match(var)
+        if sha_match:
+            tool_key, arch = sha_match.group(1), sha_match.group(2)
+            if not HEX_SHA256_RE.match(value):
+                violations.append(
+                    f"image/tools.lock:{line_no}: variable {var!r} must be a 64-character lowercase hex SHA-256"
+                )
+            if arch is None:
+                violations.append(
+                    f"image/tools.lock:{line_no}: variable {var!r} must be architecture-qualified "
+                    f"({tool_key}_SHA256_AMD64 and {tool_key}_SHA256_ARM64)"
+                )
+            else:
+                sha_by_tool.setdefault(tool_key, {})[arch] = line_no
+
     for line_no, var in defined:
         ref_re = re.compile(rf"\$(?:\{{{re.escape(var)}\}}|{re.escape(var)}\b)")
         if not ref_re.search(consumers_text):
@@ -105,6 +140,20 @@ def check_tools_lock(lock_path, consumers_text):
                 f"image/tools.lock:{line_no}: variable {var!r} is not referenced in "
                 "image/install-tools.sh or image/Dockerfile"
             )
+
+    for tool_key, arch_lines in sorted(sha_by_tool.items()):
+        first_line = min(arch_lines.values())
+        if tool_key not in versions:
+            violations.append(
+                f"image/tools.lock:{first_line}: missing {tool_key}_VERSION for pinned SHA-256 checksum(s)"
+            )
+        for req_arch in REQUIRED_TOOL_ARCHES:
+            if req_arch not in arch_lines:
+                violations.append(
+                    f"image/tools.lock:{first_line}: missing {tool_key}_SHA256_{req_arch} "
+                    f"(multi-arch tools.lock requires both AMD64 and ARM64 checksums)"
+                )
+
     return len(defined), violations
 
 

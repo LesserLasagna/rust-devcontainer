@@ -29,6 +29,7 @@ OCI_ACCEPT_HEADER = (
     "application/vnd.oci.image.manifest.v1+json, "
     "application/vnd.docker.distribution.manifest.v2+json"
 )
+PLATFORM_RE = re.compile(r"^[a-z0-9._-]+/[a-z0-9._-]+(?:/[a-z0-9._-]+)?$")
 SUMMARY_HEADER = "## Release Health Observability"
 
 
@@ -115,6 +116,53 @@ def extract_platforms(manifest):
         if label not in platforms:
             platforms.append(label)
     return platforms
+
+
+def normalize_platform(label):
+    cleaned = label.strip().lower()
+    if cleaned == "linux/arm64/v8":
+        return "linux/arm64"
+    return cleaned
+
+
+def parse_required_platforms(raw):
+    if raw is None or not raw.strip():
+        return []
+    platforms = []
+    seen = set()
+    for part in raw.split(","):
+        item = part.strip().lower()
+        if not item or not PLATFORM_RE.match(item):
+            raise ValueError(
+                f"invalid platform in --require-platforms: {part!r} "
+                "(expected os/arch or os/arch/variant, e.g. linux/amd64,linux/arm64)"
+            )
+        if item not in seen:
+            seen.add(item)
+            platforms.append(item)
+    return platforms
+
+
+def verify_required_platforms(manifest_result, required_platforms):
+    if not required_platforms:
+        return manifest_result
+    if not manifest_result.get("ok") or manifest_result.get("status") == "skipped":
+        return manifest_result
+
+    found = manifest_result.get("platforms") or []
+    found_norm = {normalize_platform(p) for p in found}
+    missing = [req for req in required_platforms if normalize_platform(req) not in found_norm]
+    updated = dict(manifest_result)
+    updated["required_platforms"] = list(required_platforms)
+    updated["missing_platforms"] = missing
+    if missing:
+        found_desc = ", ".join(found) if found else "none"
+        updated["ok"] = False
+        updated["status"] = "failed"
+        updated["error"] = (
+            f"missing required platform(s): {', '.join(missing)} (found: {found_desc})"
+        )
+    return updated
 
 
 def parse_image_reference(reference):
@@ -304,14 +352,16 @@ def _inspect_manifest_docker(reference, retries):
     }
 
 
-def inspect_manifest(reference, retries, use_docker=None):
+def inspect_manifest(reference, retries, use_docker=None, required_platforms=None):
     if not reference:
         return {"ok": False, "status": "failed", "available": False, "error": "missing image reference"}
     if use_docker is None:
         use_docker = shutil.which("docker") is not None
     if use_docker:
-        return _inspect_manifest_docker(reference, retries)
-    return _inspect_manifest_http(reference, retries)
+        result = _inspect_manifest_docker(reference, retries)
+    else:
+        result = _inspect_manifest_http(reference, retries)
+    return verify_required_platforms(result, required_platforms)
 
 
 def detect_repo(root, explicit):
@@ -590,11 +640,17 @@ def parse_args(argv):
         default=3,
         help="Max attempts for manifest inspection (default: 3).",
     )
+    parser.add_argument(
+        "--require-platforms",
+        default=None,
+        help="Comma-separated OCI platforms required in the manifest (e.g. linux/amd64,linux/arm64).",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
+    required_platforms = parse_required_platforms(args.require_platforms)
     root = args.root.resolve() if args.root else repo_root()
 
     pins = read_pins(root)
@@ -602,7 +658,12 @@ def main(argv=None):
         manifest = {"ok": True, "status": "skipped", "available": None, "reason": "offline"}
     elif pins["ok"]:
         use_docker = False if args.no_docker else None
-        manifest = inspect_manifest(pins["reference"], args.retries, use_docker=use_docker)
+        manifest = inspect_manifest(
+            pins["reference"],
+            args.retries,
+            use_docker=use_docker,
+            required_platforms=required_platforms,
+        )
     else:
         manifest = {"ok": False, "status": "skipped", "available": False, "reason": "pins invalid"}
 

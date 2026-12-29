@@ -55,16 +55,16 @@ Copied once on initial `copier copy` and never overwritten by `copier update`:
 
 | Tool | Version | Checksum / Source |
 | --- | --- | --- |
-| `cargo-deny` | `0.22.3` | `SHA256` (`f035cdae9465...`) |
-| `cargo-machete` | `0.10.1` | `SHA256` (`785d38198514...`) |
-| `cargo-llvm-cov` | `0.9.4` | `SHA256` (`bbb821cd0a04...`) |
-| `cargo-nextest` | `0.9.154` | `SHA256` (`20e8811cceb5...`) |
-| `typos` | `1.53.0` | `SHA256` (`e9f7ad767336...`) |
-| `just` | `1.60.0` | `SHA256` (`c8f0c3c43a4a...`) |
-| `cargo-hack` | `0.6.48` | `SHA256` (`8d9e71d81bba...`) |
-| `cargo-semver-checks` | `0.52.0` | `SHA256` (`4fc67b86b97d...`) |
+| `cargo-deny` | `0.22.3` | `SHA256_AMD64` (`f035cdae9465...`), `SHA256_ARM64` (`7058ed596d0c...`) |
+| `cargo-machete` | `0.10.1` | `SHA256_AMD64` (`785d38198514...`), `SHA256_ARM64` (`32271da65eee...`) |
+| `cargo-llvm-cov` | `0.9.4` | `SHA256_AMD64` (`bbb821cd0a04...`), `SHA256_ARM64` (`b167ba9b715c...`) |
+| `cargo-nextest` | `0.9.154` | `SHA256_AMD64` (`20e8811cceb5...`), `SHA256_ARM64` (`175cfa276c1a...`) |
+| `typos` | `1.53.0` | `SHA256_AMD64` (`e9f7ad767336...`), `SHA256_ARM64` (`836dc050ba38...`) |
+| `just` | `1.60.0` | `SHA256_AMD64` (`c8f0c3c43a4a...`), `SHA256_ARM64` (`0f87f3faa0b6...`) |
+| `cargo-hack` | `0.6.48` | `SHA256_AMD64` (`8d9e71d81bba...`), `SHA256_ARM64` (`44b7ecb2ad7a...`) |
+| `cargo-semver-checks` | `0.52.0` | `SHA256_AMD64` (`4fc67b86b97d...`), `SHA256_ARM64` (`f340ac692d9f...`) |
 | `cargo-mutants` | `27.1.0` | Built from source (`cargo install --locked`) |
-| `wasm-bindgen` | `0.2.130` | `SHA256` (`9687f3bb551b...`) |
+| `wasm-bindgen` | `0.2.130` | `SHA256_AMD64` (`9687f3bb551b...`), `SHA256_ARM64` (`99ffc93ce800...`) |
 
 ## Verification Matrix
 
