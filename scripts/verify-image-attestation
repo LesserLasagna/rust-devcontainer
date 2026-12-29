@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import sys
 import urllib.error
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlparse
 import urllib.request
 
 
@@ -364,8 +364,9 @@ def _obtain_registry_token(realm, service, scope, timeout=30):
     token_url = f"{realm}?{urlencode(query)}" if query else realm
 
     headers = {}
+    parsed_realm = urlparse(realm)
     gh_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
-    if gh_token and "ghcr.io" in realm:
+    if gh_token and parsed_realm.scheme == "https" and parsed_realm.hostname == "ghcr.io":
         basic = base64.b64encode(f"token:{gh_token}".encode("utf-8")).decode("ascii")
         headers["Authorization"] = f"Basic {basic}"
 
