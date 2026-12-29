@@ -102,4 +102,148 @@ missing = sorted(f for f in flags if f not in help_text)
 assert not missing, f"scripts/install-into --help missing flags: {missing}"
 PY
 
-printf 'PASS: negative regression suite verified all 5 validator failure modes and install-into --help flag parity\n'
+# 7. check-release-health.py: Docker-less OCI HTTP fallback and GitHub 403/404 handling
+python3 - "$root/scripts" <<'PY'
+import io
+import json
+import sys
+import urllib.error
+from unittest import mock
+
+sys.path.insert(0, sys.argv[1])
+import importlib.util
+
+spec = importlib.util.spec_from_file_location(
+    "check_release_health", f"{sys.argv[1]}/check-release-health.py"
+)
+crh = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(crh)
+
+digest = "sha256:" + "a" * 64
+ref = f"ghcr.io/lesserlasagna/rust-devcontainer@{digest}"
+
+# 7a. parse_image_reference
+assert crh.parse_image_reference(ref) == ("ghcr.io", "lesserlasagna/rust-devcontainer", digest)
+assert crh.parse_image_reference(f"ghcr.io/org/repo:v0.3.0@{digest}") == ("ghcr.io", "org/repo", digest)
+assert crh.parse_image_reference(f"registry.local:5000/org/repo@{digest}") == (
+    "registry.local:5000",
+    "org/repo",
+    digest,
+)
+for bad in ("ghcr.io/org/repo", "ghcr.io/org/repo@sha256:short", f"repo@{digest}"):
+    try:
+        crh.parse_image_reference(bad)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"expected ValueError for {bad!r}")
+
+# 7b. --no-docker CLI flag
+parsed = crh.parse_args(["--no-docker"])
+assert parsed.no_docker is True
+
+# 7c. Docker-less OCI Registry v2 HTTP fallback (auto-fallback when docker is absent)
+class FakeResponse:
+    def __init__(self, payload, content_type="application/json"):
+        self._body = json.dumps(payload).encode("utf-8")
+        self.headers = {"Content-Type": content_type}
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+seen_requests = []
+
+
+def fake_urlopen(req, timeout=30):
+    seen_requests.append((req.full_url, dict(req.header_items())))
+    if req.full_url.startswith("https://ghcr.io/token?"):
+        assert "service=ghcr.io" in req.full_url, req.full_url
+        assert "repository%3Alesserlasagna%2Frust-devcontainer%3Apull" in req.full_url, req.full_url
+        return FakeResponse({"token": "anon-test-token"})
+    if req.full_url == f"https://ghcr.io/v2/lesserlasagna/rust-devcontainer/manifests/{digest}":
+        headers = {k.lower(): v for k, v in req.header_items()}
+        assert headers.get("authorization") == "Bearer anon-test-token", headers
+        assert "application/vnd.oci.image.index.v1+json" in headers.get("accept", ""), headers
+        return FakeResponse(
+            {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "manifests": [
+                    {"platform": {"os": "linux", "architecture": "amd64"}},
+                    {"platform": {"os": "linux", "architecture": "arm64"}},
+                    {"platform": {"os": "unknown", "architecture": "unknown"}},
+                ],
+            },
+            content_type="application/vnd.oci.image.index.v1+json",
+        )
+    raise AssertionError(f"unexpected URL: {req.full_url}")
+
+
+with mock.patch.object(crh.shutil, "which", return_value=None), mock.patch.object(
+    crh.urllib.request, "urlopen", side_effect=fake_urlopen
+):
+    res = crh.inspect_manifest(ref, retries=1)
+
+assert res["ok"] is True, res
+assert res["method"] == "oci-http", res
+assert res["media_type"] == "application/vnd.oci.image.index.v1+json", res
+assert res["platforms"] == ["linux/amd64", "linux/arm64"], res
+assert len(seen_requests) == 2, seen_requests
+
+# 7d. OCI HTTP 404 fails cleanly
+def fake_urlopen_404(req, timeout=30):
+    if req.full_url.startswith("https://ghcr.io/token?"):
+        return FakeResponse({"token": "anon-test-token"})
+    raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b""))
+
+
+with mock.patch.object(crh.urllib.request, "urlopen", side_effect=fake_urlopen_404):
+    res_404 = crh.inspect_manifest(ref, retries=1, use_docker=False)
+
+assert res_404["ok"] is False and res_404["status"] == "failed", res_404
+assert res_404["method"] == "oci-http" and "404" in res_404["error"], res_404
+
+# 7e. GitHub HTTP 403 rate-limit degrades gracefully without failing overall check
+def fake_gh_403(endpoint):
+    raise crh.GitHubAPIError(endpoint, "HTTP 403 API rate limit exceeded", status_code=403)
+
+
+with mock.patch.object(crh, "gh_api_json", side_effect=fake_gh_403):
+    gh_degraded = crh.check_github_release("LesserLasagna/rust-devcontainer", "0.3.0", "0.3.0")
+
+assert gh_degraded["ok"] is True, gh_degraded
+assert gh_degraded["status"] == "degraded", gh_degraded
+assert gh_degraded["errors"] == [], gh_degraded
+assert len(gh_degraded.get("warnings") or []) == 3, gh_degraded
+assert gh_degraded["tags"]["kit_tag_present"] is None, gh_degraded
+assert gh_degraded["tags"]["image_tag_present"] is None, gh_degraded
+
+# 7f. GitHub HTTP 404 missing tag still fails
+def fake_gh_404_tag(endpoint):
+    if "workflows/publish.yml/runs" in endpoint:
+        return {
+            "workflow_runs": [
+                {"id": 1, "status": "completed", "conclusion": "success", "head_branch": "image-v0.3.0"}
+            ]
+        }
+    if endpoint.endswith("/v0.3.0"):
+        raise crh.GitHubAPIError(endpoint, "HTTP 404 Not Found", status_code=404)
+    return {"ref": "refs/tags/image-v0.3.0"}
+
+
+with mock.patch.object(crh, "gh_api_json", side_effect=fake_gh_404_tag):
+    gh_missing = crh.check_github_release("LesserLasagna/rust-devcontainer", "0.3.0", "0.3.0")
+
+assert gh_missing["ok"] is False, gh_missing
+assert gh_missing["status"] == "failed", gh_missing
+assert any("not found" in err for err in gh_missing["errors"]), gh_missing
+PY
+
+printf 'PASS: negative regression suite verified all validator failure modes, install-into --help parity, and docker-less release-health fallback\n'

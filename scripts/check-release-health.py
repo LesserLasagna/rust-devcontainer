@@ -6,11 +6,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
 import urllib.error
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
+import urllib.request
 
 from _git_checks import git_stdout, positive_int, repo_root
 
@@ -20,6 +22,13 @@ DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 COMPOSE_IMAGE_RE = re.compile(r"^\s*image:\s*\$\{RDC_IMAGE:-([^}]+)\}\s*$", re.M)
 GH_REMOTE_RE = re.compile(r"github\.com[:/]([^/\s]+/[^/\s.]+?)(?:\.git)?$")
 HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b")
+AUTH_PARAM_RE = re.compile(r'([a-zA-Z0-9_-]+)="([^"]*)"')
+OCI_ACCEPT_HEADER = (
+    "application/vnd.oci.image.index.v1+json, "
+    "application/vnd.docker.distribution.manifest.list.v2+json, "
+    "application/vnd.oci.image.manifest.v1+json, "
+    "application/vnd.docker.distribution.manifest.v2+json"
+)
 SUMMARY_HEADER = "## Release Health Observability"
 
 
@@ -108,10 +117,141 @@ def extract_platforms(manifest):
     return platforms
 
 
-def inspect_manifest(reference, retries):
-    if not reference:
-        return {"ok": False, "status": "failed", "available": False, "error": "missing image reference"}
+def parse_image_reference(reference):
+    if not reference or "@" not in reference:
+        raise ValueError(f"image reference missing digest: {reference!r}")
+    name, digest = reference.rsplit("@", 1)
+    if not DIGEST_RE.match(digest):
+        raise ValueError(f"invalid sha256 digest in image reference: {digest!r}")
+    if "/" not in name:
+        raise ValueError(f"image reference missing registry/repository: {reference!r}")
+    registry, repo_part = name.split("/", 1)
+    # Strip optional :tag from the repository portion without touching registry:port.
+    if ":" in repo_part.rsplit("/", 1)[-1]:
+        repo_part = repo_part.rsplit(":", 1)[0]
+    if not registry or not repo_part:
+        raise ValueError(f"invalid image reference: {reference!r}")
+    return registry, repo_part, digest
 
+
+def _http_get_json(url, headers=None, timeout=30):
+    req_headers = {"User-Agent": "rust-devcontainer-release-health"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8")
+        content_type = resp.headers.get("Content-Type", "")
+    return json.loads(raw), content_type
+
+
+def _fetch_oci_bearer_token(realm, service=None, scope=None, timeout=30):
+    params = {}
+    if service:
+        params["service"] = service
+    if scope:
+        params["scope"] = scope
+    token_url = f"{realm}?{urlencode(params)}" if params else realm
+    payload, _ = _http_get_json(token_url, timeout=timeout)
+    if not isinstance(payload, dict):
+        raise ValueError("OCI token endpoint returned non-object JSON")
+    token = payload.get("token") or payload.get("access_token") or ""
+    if not token:
+        raise ValueError("OCI token endpoint response missing token")
+    return token
+
+
+def _fetch_oci_manifest_http(reference, timeout=30):
+    registry, repo, digest = parse_image_reference(reference)
+    manifest_url = f"https://{registry}/v2/{quote(repo, safe='/')}/manifests/{digest}"
+    headers = {"Accept": OCI_ACCEPT_HEADER}
+
+    if registry == "ghcr.io":
+        token = _fetch_oci_bearer_token(
+            "https://ghcr.io/token",
+            service="ghcr.io",
+            scope=f"repository:{repo}:pull",
+            timeout=timeout,
+        )
+        headers["Authorization"] = f"Bearer {token}"
+        return _http_get_json(manifest_url, headers=headers, timeout=timeout)
+
+    try:
+        return _http_get_json(manifest_url, headers=headers, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 401:
+            raise
+        challenge = exc.headers.get("WWW-Authenticate", "") if exc.headers else ""
+        if not challenge.lower().startswith("bearer "):
+            raise
+        params = dict(AUTH_PARAM_RE.findall(challenge))
+        realm = params.get("realm")
+        if not realm:
+            raise
+        token = _fetch_oci_bearer_token(
+            realm,
+            service=params.get("service"),
+            scope=params.get("scope") or f"repository:{repo}:pull",
+            timeout=timeout,
+        )
+        headers["Authorization"] = f"Bearer {token}"
+        return _http_get_json(manifest_url, headers=headers, timeout=timeout)
+
+
+def _inspect_manifest_http(reference, retries):
+    last_err = ""
+    for attempt in range(1, retries + 1):
+        try:
+            data, content_type = _fetch_oci_manifest_http(reference, timeout=30)
+        except urllib.error.HTTPError as exc:
+            last_err = f"HTTP {exc.code} {exc.reason}"
+            if exc.code in (400, 404):
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "available": False,
+                    "method": "oci-http",
+                    "attempts": attempt,
+                    "error": last_err,
+                }
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
+            last_err = str(exc)
+        else:
+            if not isinstance(data, dict):
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "available": False,
+                    "method": "oci-http",
+                    "attempts": attempt,
+                    "error": "invalid JSON object from OCI registry",
+                }
+            media_type = data.get("mediaType") or content_type.split(";", 1)[0].strip() or "unknown"
+            return {
+                "ok": True,
+                "status": "ok",
+                "available": True,
+                "method": "oci-http",
+                "media_type": media_type,
+                "schema_version": data.get("schemaVersion"),
+                "platforms": extract_platforms(data),
+                "attempts": attempt,
+            }
+
+        if attempt < retries:
+            time.sleep(min(2 ** (attempt - 1), 8))
+
+    return {
+        "ok": False,
+        "status": "failed",
+        "available": False,
+        "method": "oci-http",
+        "attempts": retries,
+        "error": last_err,
+    }
+
+
+def _inspect_manifest_docker(reference, retries):
     last_err = ""
     for attempt in range(1, retries + 1):
         try:
@@ -135,12 +275,14 @@ def inspect_manifest(reference, retries):
                     "ok": False,
                     "status": "failed",
                     "available": False,
+                    "method": "docker",
                     "error": f"invalid JSON from docker manifest inspect: {exc}",
                 }
             return {
                 "ok": True,
                 "status": "ok",
                 "available": True,
+                "method": "docker",
                 "media_type": data.get("mediaType", "unknown"),
                 "schema_version": data.get("schemaVersion"),
                 "platforms": extract_platforms(data),
@@ -156,9 +298,20 @@ def inspect_manifest(reference, retries):
         "ok": False,
         "status": "failed",
         "available": False,
+        "method": "docker",
         "attempts": retries,
         "error": last_err,
     }
+
+
+def inspect_manifest(reference, retries, use_docker=None):
+    if not reference:
+        return {"ok": False, "status": "failed", "available": False, "error": "missing image reference"}
+    if use_docker is None:
+        use_docker = shutil.which("docker") is not None
+    if use_docker:
+        return _inspect_manifest_docker(reference, retries)
+    return _inspect_manifest_http(reference, retries)
 
 
 def detect_repo(root, explicit):
@@ -203,19 +356,45 @@ def _extract_http_status(stdout, stderr):
 
 
 def gh_api_json(endpoint):
-    proc = subprocess.run(
-        ["gh", "api", endpoint],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=30,
-    )
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-        status_code = _extract_http_status(proc.stdout, proc.stderr)
-        raise GitHubAPIError(endpoint, detail, status_code=status_code)
-    return json.loads(proc.stdout)
+    if shutil.which("gh") is not None:
+        proc = subprocess.run(
+            ["gh", "api", endpoint],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            status_code = _extract_http_status(proc.stdout, proc.stderr)
+            raise GitHubAPIError(endpoint, detail, status_code=status_code)
+        return json.loads(proc.stdout)
+
+    url = f"https://api.github.com/{endpoint.lstrip('/')}"
+    headers = {"Accept": "application/vnd.github+json"}
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        data, _ = _http_get_json(url, headers=headers, timeout=30)
+        return data
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace").strip()
+        except OSError:
+            body = ""
+        detail = f"HTTP {exc.code} {exc.reason}" + (f": {body}" if body else "")
+        raise GitHubAPIError(endpoint, detail, status_code=exc.code) from exc
+
+
+def _is_github_rate_limit(exc):
+    if isinstance(exc, GitHubAPIError):
+        return exc.status_code == 403
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code == 403
+    return False
 
 
 def github_tag_exists(repo, tag):
@@ -245,6 +424,7 @@ def check_github_release(repo, image_version, kit_version=None):
 
     effective_kit = kit_version or image_version
     errors = []
+    warnings = []
     publish_info = {}
     try:
         runs_data = gh_api_json(f"repos/{repo}/actions/workflows/publish.yml/runs?per_page=1")
@@ -265,8 +445,18 @@ def check_github_release(repo, image_version, kit_version=None):
                 errors.append(
                     f"latest publish.yml run #{latest.get('id')} concluded with {latest.get('conclusion')!r}"
                 )
-    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
-        errors.append(str(exc))
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        subprocess.TimeoutExpired,
+        json.JSONDecodeError,
+        urllib.error.URLError,
+    ) as exc:
+        if _is_github_rate_limit(exc):
+            warnings.append(f"rate-limited (HTTP 403) checking publish.yml runs: {exc}")
+        else:
+            errors.append(str(exc))
 
     tags_info = {
         "kit_tag": f"v{effective_kit}" if effective_kit else "",
@@ -290,20 +480,34 @@ def check_github_release(repo, image_version, kit_version=None):
             json.JSONDecodeError,
             urllib.error.URLError,
         ) as exc:
-            errors.append(str(exc))
+            if _is_github_rate_limit(exc):
+                tags_info[present_key] = None
+                warnings.append(f"rate-limited (HTTP 403) checking {kind} tag {tag_name!r}: {exc}")
+            else:
+                errors.append(str(exc))
             continue
         tags_info[present_key] = present
         if not present:
             errors.append(f"expected {kind} tag {tag_name!r} not found")
 
-    return {
+    if errors:
+        status = "failed"
+    elif warnings:
+        status = "degraded"
+    else:
+        status = "ok"
+
+    result = {
         "ok": len(errors) == 0,
-        "status": "ok" if not errors else "failed",
+        "status": status,
         "repository": repo,
         "latest_publish_run": publish_info,
         "tags": tags_info,
         "errors": errors,
     }
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 def append_step_summary(report):
@@ -345,6 +549,10 @@ def append_step_summary(report):
 
     if gh["status"] == "skipped":
         lines.append("| GitHub publish & tags | SKIP | `--check-github` not set |")
+    elif gh["status"] == "degraded":
+        lines.append(
+            f"| GitHub publish & tags | WARN | `{'; '.join(gh.get('warnings') or ['rate-limited (HTTP 403)'])}` |"
+        )
     elif gh["ok"]:
         run = gh.get("latest_publish_run") or {}
         lines.append(
@@ -365,6 +573,11 @@ def parse_args(argv):
     parser.add_argument("--root", type=Path, default=None, help="Repository root directory.")
     parser.add_argument("--offline", action="store_true", help="Skip live GHCR manifest inspection.")
     parser.add_argument(
+        "--no-docker",
+        action="store_true",
+        help="Inspect GHCR OCI manifests via HTTPS instead of docker.",
+    )
+    parser.add_argument(
         "--check-github",
         action="store_true",
         help="Query latest publish.yml run and release tags via gh api (read-only).",
@@ -375,7 +588,7 @@ def parse_args(argv):
         "--retries",
         type=positive_int,
         default=3,
-        help="Max attempts for docker manifest inspect (default: 3).",
+        help="Max attempts for manifest inspection (default: 3).",
     )
     return parser.parse_args(argv)
 
@@ -388,7 +601,8 @@ def main(argv=None):
     if args.offline:
         manifest = {"ok": True, "status": "skipped", "available": None, "reason": "offline"}
     elif pins["ok"]:
-        manifest = inspect_manifest(pins["reference"], args.retries)
+        use_docker = False if args.no_docker else None
+        manifest = inspect_manifest(pins["reference"], args.retries, use_docker=use_docker)
     else:
         manifest = {"ok": False, "status": "skipped", "available": False, "reason": "pins invalid"}
 
@@ -419,11 +633,15 @@ def main(argv=None):
             if manifest["status"] == "skipped"
             else f"{manifest.get('media_type')} ({','.join(manifest.get('platforms') or [])})"
         )
-        gh_desc = (
-            "github=skipped"
-            if github["status"] == "skipped"
-            else f"publish={github['latest_publish_run'].get('conclusion')} ({github['latest_publish_run'].get('head_branch')})"
-        )
+        if github["status"] == "skipped":
+            gh_desc = "github=skipped"
+        elif github["status"] == "degraded":
+            gh_desc = "github=degraded (HTTP 403 rate-limited)"
+            for warn in github.get("warnings") or []:
+                print(f"release-health WARNING: {warn}", file=sys.stderr)
+        else:
+            run = github.get("latest_publish_run") or {}
+            gh_desc = f"publish={run.get('conclusion')} ({run.get('head_branch')})"
         kit_ver = pins.get("kit_version") or pins["version"]
         ver_label = f"v{kit_ver}" if kit_ver == pins["version"] else f"v{kit_ver} (image v{pins['version']})"
         print(
