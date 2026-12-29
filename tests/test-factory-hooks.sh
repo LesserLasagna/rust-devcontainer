@@ -112,7 +112,7 @@ area_field = next(f for f in plan["fields"] if f["name"] == "Area")
 assert area_field["options"] == ["core", "docs"], area_field
 view_names = [v["name"] for v in plan["views"]]
 assert view_names == ["All Issues", "Kanban", "Roadmap"], view_names
-assert plan["automation"]["secret"] == "PROJECT_TOKEN"
+assert plan["automation"]["token_name"] == "PROJECT_TOKEN"
 assert plan["automation"]["required_scopes"] == ["project", "read:org"]
 PY
 

@@ -118,7 +118,7 @@ def build_plan(
         "automation": {
             "sync_script": "scripts/sync-project-board",
             "workflow": ".github/workflows/project-board.yml",
-            "secret": "PROJECT_TOKEN",
+            "token_name": "PROJECT_TOKEN",
             "required_scopes": list(REQUIRED_TOKEN_SCOPES),
         },
     }
@@ -252,7 +252,7 @@ def render_dry_run(plan: dict[str, Any]) -> None:
         print(f"[DRY-RUN] manual UI view '{view['name']}' ({view['layout']}): {view['notes']}")
     scopes = " + ".join(plan["automation"]["required_scopes"])
     print(
-        f"[DRY-RUN] automation secret: {plan['automation']['secret']} "
+        f"[DRY-RUN] automation token: {plan['automation']['token_name']} "
         f"(scopes: {scopes}) with {plan['automation']['sync_script']} and {plan['automation']['workflow']}"
     )
     print(
