@@ -11,6 +11,7 @@ Docker Engine with the Compose plugin (`docker version`, `docker compose version
 Docker supplies Copier and the Rust tools; no host installation is needed.
 First builds need network access for base images and pinned dependencies.
 
+- Host bootstrap: `scripts/bootstrap-maintainer-host` checks required maintainer tools (dry-run by default; `--apply` installs missing apt packages, `--verify` runs PR checks).
 - Shell edits: `shellcheck -x image/install-tools.sh scripts/install-into scripts/release tests/run.sh`
   is a quick host check if ShellCheck is installed. Include any other changed
   shell files in the check.

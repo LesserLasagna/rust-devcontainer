@@ -246,4 +246,29 @@ assert gh_missing["status"] == "failed", gh_missing
 assert any("not found" in err for err in gh_missing["errors"]), gh_missing
 PY
 
-printf 'PASS: negative regression suite verified all validator failure modes, install-into --help parity, and docker-less release-health fallback\n'
+# 8. scripts/bootstrap-maintainer-host: --help and --dry-run exit 0 with expected output
+bootstrap_help=$("$root/scripts/bootstrap-maintainer-host" --help)
+for expected in "--dry-run" "--apply" "--verify" "--help"; do
+  case "$bootstrap_help" in
+    *"$expected"*) ;;
+    *)
+      printf 'FAIL: bootstrap-maintainer-host --help missing %s\n' "$expected" >&2
+      exit 1
+      ;;
+  esac
+done
+
+bootstrap_dry=$("$root/scripts/bootstrap-maintainer-host" --dry-run)
+for expected in "TOOL" "STATUS" "git" "python3" "shellcheck" "jq" "rg" "just" "gh" "go" "docker:" "gh auth:"; do
+  case "$bootstrap_dry" in
+    *"$expected"*) ;;
+    *)
+      printf 'FAIL: bootstrap-maintainer-host --dry-run missing %s\n' "$expected" >&2
+      exit 1
+      ;;
+  esac
+done
+
+expect_fail "bootstrap-maintainer-host unknown flag" "$root/scripts/bootstrap-maintainer-host" --unknown-flag
+
+printf 'PASS: negative regression suite verified all validator failure modes, install-into --help parity, docker-less release-health fallback, and maintainer host bootstrap\n'

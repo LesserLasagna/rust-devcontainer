@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# Check and optionally install host maintainer tools for rust-devcontainer.
+# Runs in --dry-run mode by default; pass --apply to install missing apt packages.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+
+usage() {
+  cat <<'USAGE'
+Usage: scripts/bootstrap-maintainer-host [OPTIONS]
+
+Check and optionally install host maintainer tools needed for fast PR checks
+on Debian/Ubuntu hosts. Runs in dry-run mode by default.
+
+Options:
+  --dry-run     Print tool status table and planned install commands (default)
+  --apply       Install missing required maintainer packages via apt-get
+  --verify      Run ./scripts/run-pr-checks.sh and python3 scripts/check-release-health.py
+                after checks/install (printed only in --dry-run mode)
+  -h, --help    Show this help message and exit
+
+Required tools (fast PR checks):
+  git, python3, shellcheck, jq, rg (ripgrep), just, gh, go (golang-go)
+
+Advisory checks (non-fatal):
+  docker        Docker-dependent suites require a Docker-enabled host or CI
+  gh auth       GitHub CLI authentication status (never prints tokens)
+USAGE
+}
+
+mode="dry-run"
+verify=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dry-run)
+      mode="dry-run"
+      shift
+      ;;
+    --apply)
+      mode="apply"
+      shift
+      ;;
+    --verify)
+      verify=1
+      shift
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      printf 'error: unknown option: %s\n\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+# Required maintainer tools: "command:apt-package"
+required_specs=(
+  "git:git"
+  "python3:python3"
+  "shellcheck:shellcheck"
+  "jq:jq"
+  "rg:ripgrep"
+  "just:just"
+  "gh:gh"
+  "go:golang-go"
+)
+
+missing_cmds=()
+missing_pkgs=()
+
+printf 'Maintainer host tool status (%s mode):\n\n' "$mode"
+printf '%-14s %-14s %-10s %s\n' "TOOL" "APT_PACKAGE" "STATUS" "PATH"
+printf '%-14s %-14s %-10s %s\n' "--------------" "--------------" "----------" "----"
+
+for spec in "${required_specs[@]}"; do
+  cmd=${spec%%:*}
+  pkg=${spec#*:}
+  if resolved=$(command -v "$cmd" 2>/dev/null); then
+    printf '%-14s %-14s %-10s %s\n' "$cmd" "$pkg" "present" "$resolved"
+  else
+    printf '%-14s %-14s %-10s %s\n' "$cmd" "$pkg" "missing" "-"
+    missing_cmds+=("$cmd")
+    missing_pkgs+=("$pkg")
+  fi
+done
+
+printf '\nAdvisory checks:\n'
+
+if docker_path=$(command -v docker 2>/dev/null); then
+  printf '  docker:  present (%s)\n' "$docker_path"
+else
+  printf '  docker:  absent (advisory: Docker-dependent suites tests/run.sh, tests/test-lsp-adapter.sh, and docker build require a Docker-enabled host or CI)\n'
+fi
+
+if command -v gh >/dev/null 2>&1; then
+  if gh auth status >/dev/null 2>&1; then
+    printf '  gh auth: authenticated\n'
+  else
+    printf '  gh auth: not authenticated (advisory: run "gh auth login" or set GH_TOKEN for PR and release-health API calls)\n'
+  fi
+else
+  printf '  gh auth: skipped (gh is not installed)\n'
+fi
+
+apt_prefix=()
+if [ "$(id -u)" -ne 0 ]; then
+  apt_prefix=(sudo)
+fi
+
+if [ "${#missing_pkgs[@]}" -eq 0 ]; then
+  printf '\nAll required maintainer tools are present.\n'
+else
+  printf '\nMissing required tools (%d): %s\n' "${#missing_cmds[@]}" "${missing_cmds[*]}"
+  printf 'Planned apt-get commands:\n'
+  printf '  %sapt-get update\n' "${apt_prefix[*]:+${apt_prefix[*]} }"
+  printf '  %sapt-get install -y %s\n' "${apt_prefix[*]:+${apt_prefix[*]} }" "${missing_pkgs[*]}"
+
+  if [ "$mode" = "apply" ]; then
+    if ! command -v apt-get >/dev/null 2>&1; then
+      printf 'error: apt-get is not available on this host; install missing tools manually: %s\n' "${missing_cmds[*]}" >&2
+      exit 1
+    fi
+    if [ "${#apt_prefix[@]}" -gt 0 ] && ! command -v sudo >/dev/null 2>&1; then
+      printf 'error: root privileges or sudo are required to run apt-get\n' >&2
+      exit 1
+    fi
+    printf '\nApplying package installation...\n'
+    "${apt_prefix[@]}" apt-get update
+    "${apt_prefix[@]}" apt-get install -y "${missing_pkgs[@]}"
+  else
+    printf '\nDry-run mode: no packages were installed. Re-run with --apply to install missing packages.\n'
+  fi
+fi
+
+if [ "$verify" -eq 1 ]; then
+  if [ "$mode" = "apply" ]; then
+    printf '\nRunning verification checks...\n'
+    (
+      cd "$root"
+      ./scripts/run-pr-checks.sh
+      python3 scripts/check-release-health.py
+    )
+  else
+    printf '\nPlanned verification commands (re-run with --apply --verify to execute):\n'
+    printf '  ./scripts/run-pr-checks.sh\n'
+    printf '  python3 scripts/check-release-health.py\n'
+  fi
+fi
