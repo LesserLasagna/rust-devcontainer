@@ -7,9 +7,8 @@
 # it never contains the template.
 #
 # A package pushed from a private repository is created private on ghcr.io;
-# set its visibility in the package settings to match the repository. No
-# third-party action: docker and buildx come with the runner, and the only
-# action is pinned by commit.
+# set its visibility in the package settings to match the repository. Every
+# action is pinned by commit SHA.
 name: publish
 
 on:
@@ -52,6 +51,9 @@ jobs:
           ACTOR: ${{ github.actor }}
         run: printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
 
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
       - name: Build and push
         id: push
         env:
@@ -63,12 +65,14 @@ jobs:
           repo="ghcr.io/${OWNER,,}/rust-devcontainer"
           docker buildx create --use --name publish
           docker buildx build image \
+            --platform linux/amd64,linux/arm64 \
             --build-arg "KIT_VERSION=$VERSION" \
             --label "org.opencontainers.image.version=$VERSION" \
             --label "org.opencontainers.image.source=$SOURCE" \
             --label "org.opencontainers.image.revision=$REVISION" \
             --tag "$repo:$VERSION" \
             --provenance=mode=max \
+            --sbom=true \
             --metadata-file metadata.json \
             --push
           digest=$(jq -r '."containerimage.digest"' metadata.json)
