@@ -3,23 +3,29 @@
 # one summary. `just gate` (full) and `just check` (the fast inner loop) both
 # land here, and so do the git hooks, CI and agents: there is no other list.
 #
-#   scripts/gate [full|check]
+#   scripts/gate [full|check] [-p PKG]...
 #
 # full   fmt taplo typos editorconfig gitleaks clippy test doc deny machete
 #        coverage, then shellcheck, actionlint and hadolint when the tree has
-#        files for them
-# check  fmt taplo typos gitleaks clippy test (no coverage instrumentation)
+#        files for them (always workspace-wide; rejects -p/--package)
+# check  fmt taplo typos gitleaks clippy test (no coverage instrumentation);
+#        optional -p/--package scopes clippy and tests to selected workspace
+#        member(s) for faster iteration in multi-crate workspaces
 #
 # Exit status: 0 every step passed; 1 a step failed; 3 the gate is
 # incomplete (a step could not run, e.g. its tool is missing). A skipped step
 # is never reported as green.
 #
 # Environment:
-#   GATE_COVERAGE_MIN  line-coverage floor in percent (default 90)
-#   GATE_KEEP_GOING=1  run every step even after a failure
-#   GATE_SNAPSHOT=1    the tree is an export (hooks, CI): serialize on the
-#                      target directory's lock and rebuild the workspace's own
-#                      crates, so another tree's build is never taken as fresh
+#   GATE_COVERAGE_MIN      line-coverage floor in percent (default 90)
+#   GATE_KEEP_GOING=1      run every step even after a failure
+#   GATE_SNAPSHOT=1        the tree is an export (hooks, CI): serialize on the
+#                          target directory's lock and rebuild the workspace's
+#                          own crates, so another tree's build is never taken
+#                          as fresh
+#   RDC_CARGO_BUILD_JOBS   positive integer passed to CARGO_BUILD_JOBS if unset
+#   RDC_CARGO_INCREMENTAL  passed to CARGO_INCREMENTAL if unset (defaults to 0
+#                          in full/snapshot runs, 1 in interactive check runs)
 #
 # Runs where the tools are: inside the dev container, or on the host through
 # scripts/in-container. scripts/preflight.sh checks the tools first.
@@ -28,14 +34,74 @@ script_dir=$(cd "$(dirname "$0")" && pwd) || exit 2
 self="$script_dir/$(basename "$0")"
 cd "$script_dir/.." || exit 2
 
-mode=${1:-full}
-case "$mode" in
-  full | check) ;;
-  *)
-    printf 'usage: scripts/gate [full|check]\n' >&2
-    exit 2
-    ;;
-esac
+orig_args=("$@")
+mode=full
+packages=()
+if [ "$#" -gt 0 ]; then
+  case "$1" in
+    full | check)
+      mode=$1
+      shift
+      ;;
+    *)
+      printf 'usage: scripts/gate [full|check] [-p PKG]...\n' >&2
+      exit 2
+      ;;
+  esac
+fi
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -p | --package)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        printf 'gate: %s requires a package name\n' "$1" >&2
+        exit 2
+      fi
+      packages+=("$2")
+      shift 2
+      ;;
+    --package=*)
+      pkg=${1#--package=}
+      if [ -z "$pkg" ]; then
+        printf 'gate: --package requires a package name\n' >&2
+        exit 2
+      fi
+      packages+=("$pkg")
+      shift
+      ;;
+    *)
+      printf 'usage: scripts/gate [full|check] [-p PKG]...\n' >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ "${#packages[@]}" -gt 0 ] && [ "$mode" != check ]; then
+  printf 'gate: package scoping (-p/--package) is only supported in check mode; full gate always checks the entire workspace\n' >&2
+  exit 2
+fi
+
+if [ -n "${RDC_CARGO_BUILD_JOBS:-}" ]; then
+  case "$RDC_CARGO_BUILD_JOBS" in
+    *[!0-9]* | 0)
+      printf 'gate: RDC_CARGO_BUILD_JOBS must be a positive integer, not %s\n' "$RDC_CARGO_BUILD_JOBS" >&2
+      exit 2
+      ;;
+  esac
+  if [ -z "${CARGO_BUILD_JOBS:-}" ]; then
+    export CARGO_BUILD_JOBS="$RDC_CARGO_BUILD_JOBS"
+  fi
+fi
+
+if [ -z "${CARGO_INCREMENTAL:-}" ]; then
+  if [ -n "${RDC_CARGO_INCREMENTAL:-}" ]; then
+    export CARGO_INCREMENTAL="$RDC_CARGO_INCREMENTAL"
+  elif [ "${GATE_SNAPSHOT:-0}" = 1 ] || [ "$mode" = full ]; then
+    export CARGO_INCREMENTAL=0
+  else
+    export CARGO_INCREMENTAL=1
+  fi
+fi
 
 target=${CARGO_TARGET_DIR:-target}
 coverage_min=${GATE_COVERAGE_MIN:-90}
@@ -51,7 +117,7 @@ esac
 if [ "${GATE_SNAPSHOT:-0}" = 1 ] && [ -z "${GATE_LOCKED:-}" ]; then
   mkdir -p "$target"
   export GATE_LOCKED=1
-  exec flock -w "${GATE_LOCK_WAIT:-1800}" "$target/.gate.lock" "$self" "$@"
+  exec flock -w "${GATE_LOCK_WAIT:-1800}" "$target/.gate.lock" "$self" "${orig_args[@]}"
 fi
 
 reports=$target/gate-reports
@@ -136,24 +202,70 @@ dockerfiles() {
   done
 }
 
+workspace_meta=
+load_workspace_meta() {
+  if [ -z "$workspace_meta" ]; then
+    workspace_meta=$(cargo metadata --locked --offline --no-deps --format-version 1) || return
+  fi
+}
+
+validate_packages() {
+  load_workspace_meta || return
+  local members pkg
+  members=$(printf '%s\n' "$workspace_meta" | jq -r '.packages[].name') || return
+  for pkg in "${packages[@]}"; do
+    if ! grep -qxF -- "$pkg" <<<"$members"; then
+      printf 'gate: unknown workspace package %s (available: %s)\n' \
+        "$pkg" "$(printf '%s\n' "$members" | paste -sd, -)" >&2
+      return 1
+    fi
+  done
+}
+
 has_lib() {
-  cargo metadata --locked --offline --no-deps --format-version 1 \
-    | jq -e '[.packages[].targets[].kind[] | select(. == "lib" or . == "proc-macro" or . == "rlib")] | length > 0' \
-      >/dev/null
+  load_workspace_meta || return
+  if [ "${#packages[@]}" -eq 0 ]; then
+    printf '%s\n' "$workspace_meta" \
+      | jq -e '[.packages[].targets[].kind[] | select(. == "lib" or . == "proc-macro" or . == "rlib")] | length > 0' \
+        >/dev/null
+  else
+    local pkgs_json
+    pkgs_json=$(printf '%s\n' "${packages[@]}" | jq -R . | jq -s .) || return
+    printf '%s\n' "$workspace_meta" \
+      | jq -e --argjson pkgs "$pkgs_json" \
+        '[.packages[] | select(.name as $n | $pkgs | index($n)) | .targets[].kind[] | select(. == "lib" or . == "proc-macro" or . == "rlib")] | length > 0' \
+        >/dev/null
+  fi
 }
 
 # Rebuild the workspace's own crates (GATE_SNAPSHOT): never its dependencies.
+# Pass all local workspace members in one `cargo clean` invocation to avoid
+# repeated manifest/lockfile scans in multi-crate workspaces.
 clean_local() {
-  local name
+  load_workspace_meta || return
+  local name clean_args=()
   while IFS= read -r name; do
-    cargo clean --locked --offline -p "$name" || return
-  done < <(cargo metadata --locked --offline --no-deps --format-version 1 | jq -r '.packages[].name')
-  cargo llvm-cov clean --workspace
+    [ -n "$name" ] && clean_args+=(-p "$name")
+  done < <(printf '%s\n' "$workspace_meta" | jq -r '.packages[].name')
+  if [ "${#clean_args[@]}" -gt 0 ]; then
+    cargo clean --locked --offline "${clean_args[@]}" || return
+  fi
+  if [ "$mode" = full ]; then
+    cargo llvm-cov clean --workspace
+  fi
 }
 
+cargo_scope_args=(--workspace)
+if [ "${#packages[@]}" -gt 0 ]; then
+  cargo_scope_args=()
+  for pkg in "${packages[@]}"; do
+    cargo_scope_args+=(-p "$pkg")
+  done
+fi
+
 tests_plain() {
-  cargo nextest run "${nextest_args[@]}" --workspace --all-features --locked || return
-  if has_lib; then cargo test --doc --workspace --all-features --locked; fi
+  cargo nextest run "${nextest_args[@]}" "${cargo_scope_args[@]}" --all-features --locked || return
+  if has_lib; then cargo test --doc "${cargo_scope_args[@]}" --all-features --locked; fi
 }
 
 # The tests under coverage instrumentation, through nextest's ci profile, with
@@ -185,8 +297,16 @@ gitleaks_args=(dir . --redact --no-banner --exit-code 1)
 mapfile -d '' shells < <(shell_files)
 mapfile -d '' docker_files < <(dockerfiles)
 
+if [ "${#packages[@]}" -gt 0 ]; then
+  step packages cargo jq -- validate_packages
+fi
+
 if [ "${GATE_SNAPSHOT:-0}" = 1 ]; then
-  step clean-local cargo cargo-llvm-cov jq -- clean_local
+  if [ "$mode" = full ]; then
+    step clean-local cargo cargo-llvm-cov jq -- clean_local
+  else
+    step clean-local cargo jq -- clean_local
+  fi
 fi
 
 step fmt cargo rustfmt -- cargo fmt --all --check
@@ -197,7 +317,7 @@ if [ "$mode" = full ]; then
 fi
 step gitleaks gitleaks -- gitleaks "${gitleaks_args[@]}"
 step clippy cargo cargo-clippy -- \
-  cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+  cargo clippy "${cargo_scope_args[@]}" --all-targets --all-features --locked -- -D warnings
 
 if [ "$mode" = check ]; then
   step test cargo cargo-nextest jq -- tests_plain
@@ -239,7 +359,11 @@ if [ -n "$incomplete" ]; then
   exit 3
 fi
 if [ "$mode" = check ]; then
-  printf 'check: passed (the fast loop only; just gate is the full gate)\n'
+  if [ "${#packages[@]}" -gt 0 ]; then
+    printf 'check (packages: %s): passed (scoped fast loop only; just gate is the full gate)\n' "${packages[*]}"
+  else
+    printf 'check: passed (the fast loop only; just gate is the full gate)\n'
+  fi
 else
   printf 'gate: PASSED, every step ran\n'
 fi

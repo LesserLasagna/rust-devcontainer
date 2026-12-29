@@ -19,9 +19,19 @@ file over habits from other projects.
 One command decides whether a change is done:
 
 ```sh
-just gate     # full gate; from the host: scripts/in-container just gate
-just check    # fast inner loop while editing
+just gate            # full gate (always workspace-wide); host: scripts/in-container just gate
+just check           # fast inner loop while editing
+just check-pkg PKG   # fast inner loop scoped to one workspace crate (clippy + tests)
+just preflight-pkg PKG  # preflight + offline check for a specific workspace crate
 ```
+
+In multi-crate workspaces, use `just check-pkg <pkg>` (or
+`just check -p <pkg1> -p <pkg2>`) during inner-loop iteration to scope clippy
+and tests to the crate(s) you are editing. `just gate` always checks the full
+workspace and refuses package scoping. Set `RDC_CARGO_BUILD_JOBS` to bound
+parallel `rustc` jobs when memory is tight, and `RDC_CARGO_HOME_VOLUME` /
+`RDC_TARGET_VOLUME` / `RDC_GATE_TARGET_VOLUME` / `RDC_LSP_TARGET_VOLUME` to
+share or isolate Docker cache volumes across worktrees.
 
 `just gate` runs, in order: `cargo fmt --check`, `taplo fmt --check`,
 `typos`, `editorconfig-checker`, `gitleaks`, `cargo clippy --workspace

@@ -12,16 +12,25 @@ coverage_min := env("GATE_COVERAGE_MIN", "90")
 default: check
 
 # Fast inner loop (no coverage, doc, deny, machete or linters).
-check:
-    scripts/check
+# Pass `-p <pkg>` to scope clippy and tests to specific workspace member(s).
+check *args:
+    scripts/check {{ args }}
+
+# Fast inner loop scoped to one workspace package (clippy + tests).
+check-pkg pkg:
+    scripts/check -p "{{ pkg }}"
 
 # The full gate. Not green unless every step ran and passed.
 gate:
     GATE_COVERAGE_MIN={{ coverage_min }} scripts/gate full
 
 # Toolchain, tools and offline readiness, before trusting anything else.
-preflight:
-    scripts/preflight.sh
+preflight *args:
+    scripts/preflight.sh {{ args }}
+
+# Preflight environment and offline resolution for one workspace package.
+preflight-pkg pkg:
+    scripts/preflight.sh -p "{{ pkg }}"
 
 # Format Rust and TOML in place.
 fmt:
