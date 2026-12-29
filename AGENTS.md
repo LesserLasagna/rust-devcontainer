@@ -77,3 +77,4 @@ reported as `INCOMPLETE` did not pass.
   `scripts/promote-channel`, and sync Project #5 with `scripts/sync-project-board`.
 - Repo-local agent helpers: `.factory/droids/kit-reviewer.md` (PR review droid)
   and `.factory/skills/release-kit/SKILL.md` (template-only release skill).
+- Canonical GitHub Project v2 board kit: `.factory/skills/canonical-board/SKILL.md` and `scripts/bootstrap-project-board`.

@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Bootstrap the canonical rust-devcontainer GitHub Project v2 board schema.
+
+Usage:
+  scripts/bootstrap-project-board --owner OWNER [--repo OWNER/REPO]
+                                  [--project NUMBER | --title TITLE]
+                                  [--areas a,b,c] [--dry-run | --apply] [--json]
+
+Runs in dry-run mode by default (no GitHub API mutations or credentials needed).
+Pass --apply to create/link the project and provision missing canonical fields
+(Status, Priority, Issue Type, Area, Start Date, Target Date) via `gh`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from typing import Any
+
+DEFAULT_OWNER = "LesserLasagna"
+DEFAULT_TITLE = "Canonical Engineering Board"
+DEFAULT_AREAS = ("image", "template", "firewall", "lsp", "ci", "docs", "factory")
+
+CANONICAL_STATUS_OPTIONS = ("Triage", "Todo", "In Progress", "In Review", "Done")
+CANONICAL_PRIORITY_OPTIONS = ("P0", "P1", "P2", "P3")
+CANONICAL_ISSUE_TYPE_OPTIONS = (
+    "bug",
+    "feature",
+    "chore",
+    "docs",
+    "security",
+    "refactor",
+    "test",
+    "perf",
+)
+CANONICAL_VIEWS = (
+    {
+        "name": "All Issues",
+        "layout": "TABLE",
+        "notes": "Table with Status, Priority, Issue Type, Area, Milestone, Assignees, Labels, Start Date, Target Date",
+    },
+    {
+        "name": "Kanban",
+        "layout": "BOARD",
+        "notes": "Board grouped by Status (Triage, Todo, In Progress, In Review, Done)",
+    },
+    {
+        "name": "Roadmap",
+        "layout": "ROADMAP",
+        "notes": "Roadmap timeline using Start Date and Target Date",
+    },
+)
+REQUIRED_TOKEN_SCOPES = ("project", "read:org")
+
+STATUS_COLORS = {
+    "Triage": "GRAY",
+    "Todo": "BLUE",
+    "In Progress": "YELLOW",
+    "In Review": "PURPLE",
+    "Done": "GREEN",
+}
+
+
+def build_canonical_fields(areas: list[str]) -> list[dict[str, Any]]:
+    return [
+        {"name": "Status", "data_type": "SINGLE_SELECT", "options": list(CANONICAL_STATUS_OPTIONS)},
+        {"name": "Priority", "data_type": "SINGLE_SELECT", "options": list(CANONICAL_PRIORITY_OPTIONS)},
+        {"name": "Issue Type", "data_type": "SINGLE_SELECT", "options": list(CANONICAL_ISSUE_TYPE_OPTIONS)},
+        {"name": "Area", "data_type": "SINGLE_SELECT", "options": list(areas)},
+        {"name": "Start Date", "data_type": "DATE", "options": []},
+        {"name": "Target Date", "data_type": "DATE", "options": []},
+    ]
+
+
+def parse_areas(raw: str) -> list[str]:
+    areas = [part.strip() for part in raw.split(",") if part.strip()]
+    if not areas:
+        raise ValueError("--areas must include at least one non-empty area name")
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for area in areas:
+        key = area.lower()
+        if key not in seen:
+            seen.add(key)
+            deduped.append(area)
+    return deduped
+
+
+def run_gh(args: list[str]) -> str:
+    proc = subprocess.run(["gh", *args], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"gh {' '.join(args)} failed ({proc.returncode}): {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def gh_json(args: list[str]) -> Any:
+    return json.loads(run_gh(args))
+
+
+def build_plan(
+    owner: str,
+    repo: str | None,
+    project: int | None,
+    title: str,
+    areas: list[str],
+) -> dict[str, Any]:
+    fields = build_canonical_fields(areas)
+    return {
+        "owner": owner,
+        "repo": repo,
+        "project": project,
+        "title": title,
+        "project_action": "configure_existing" if project is not None else "create_new",
+        "fields": fields,
+        "views": list(CANONICAL_VIEWS),
+        "automation": {
+            "sync_script": "scripts/sync-project-board",
+            "workflow": ".github/workflows/project-board.yml",
+            "secret": "PROJECT_TOKEN",
+            "required_scopes": list(REQUIRED_TOKEN_SCOPES),
+        },
+    }
+
+
+def update_status_options(field_id: str, desired_options: list[str]) -> None:
+    mutation = """
+    mutation($fieldId: ID!, $options: [ProjectV2SingleSelectFieldOptionInput!]!) {
+      updateProjectV2Field(input: {
+        fieldId: $fieldId,
+        singleSelectOptions: $options
+      }) {
+        projectV2Field {
+          ... on ProjectV2SingleSelectField {
+            id
+            name
+          }
+        }
+      }
+    }
+    """
+    payload_options = [
+        {
+            "name": name,
+            "color": STATUS_COLORS.get(name, "GRAY"),
+            "description": "",
+        }
+        for name in desired_options
+    ]
+    proc = subprocess.run(
+        ["gh", "api", "graphql", "--input", "-"],
+        input=json.dumps(
+            {
+                "query": mutation,
+                "variables": {
+                    "fieldId": field_id,
+                    "options": payload_options,
+                },
+            }
+        ),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"gh api graphql updateProjectV2Field failed ({proc.returncode}): {proc.stderr.strip()}")
+
+
+def apply_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    owner = plan["owner"]
+    repo = plan["repo"]
+    project = plan["project"]
+
+    if project is None:
+        created = gh_json(["project", "create", "--owner", owner, "--title", plan["title"], "--format", "json"])
+        project = int(created["number"])
+        print(f"[APPLY] created project #{project} ({plan['title']}) for owner {owner}")
+    else:
+        gh_json(["project", "view", str(project), "--owner", owner, "--format", "json"])
+        print(f"[APPLY] verified existing project #{project} for owner {owner}")
+
+    if repo:
+        repo_name = repo.split("/", 1)[1] if "/" in repo else repo
+        run_gh(["project", "link", str(project), "--owner", owner, "--repo", repo_name])
+        print(f"[APPLY] linked project #{project} to repository {repo}")
+
+    raw_fields = gh_json(["project", "field-list", str(project), "--owner", owner, "--format", "json"])
+    existing_by_name = {f["name"]: f for f in raw_fields.get("fields", [])}
+
+    created_fields: list[str] = []
+    updated_fields: list[str] = []
+    skipped_fields: list[str] = []
+
+    for spec in plan["fields"]:
+        name = spec["name"]
+        data_type = spec["data_type"]
+        options = spec["options"]
+        existing = existing_by_name.get(name)
+
+        if existing is None:
+            cmd = [
+                "project",
+                "field-create",
+                str(project),
+                "--owner",
+                owner,
+                "--name",
+                name,
+                "--data-type",
+                data_type,
+            ]
+            if data_type == "SINGLE_SELECT" and options:
+                cmd.extend(["--single-select-options", ",".join(options)])
+            run_gh(cmd)
+            created_fields.append(name)
+            print(f"[APPLY] created field '{name}' ({data_type})")
+            continue
+
+        if name == "Status" and data_type == "SINGLE_SELECT":
+            current_names = [opt["name"] for opt in existing.get("options", [])]
+            if current_names != options:
+                update_status_options(existing["id"], options)
+                updated_fields.append(name)
+                print(f"[APPLY] updated Status options -> {', '.join(options)}")
+            else:
+                skipped_fields.append(name)
+                print(f"[APPLY] field '{name}' already matches canonical options")
+            continue
+
+        skipped_fields.append(name)
+        print(f"[APPLY] field '{name}' already exists; skipping")
+
+    return {
+        "project": project,
+        "created_fields": created_fields,
+        "updated_fields": updated_fields,
+        "skipped_fields": skipped_fields,
+    }
+
+
+def render_dry_run(plan: dict[str, Any]) -> None:
+    if plan["project"] is None:
+        print(f"[DRY-RUN] create GitHub Project v2 '{plan['title']}' under owner '{plan['owner']}'")
+    else:
+        print(f"[DRY-RUN] configure existing GitHub Project v2 #{plan['project']} under owner '{plan['owner']}'")
+    if plan["repo"]:
+        print(f"[DRY-RUN] link project to repository '{plan['repo']}'")
+    for field in plan["fields"]:
+        opts = f" options=[{', '.join(field['options'])}]" if field["options"] else ""
+        print(f"[DRY-RUN] ensure field '{field['name']}' ({field['data_type']}){opts}")
+    for view in plan["views"]:
+        print(f"[DRY-RUN] manual UI view '{view['name']}' ({view['layout']}): {view['notes']}")
+    scopes = " + ".join(plan["automation"]["required_scopes"])
+    print(
+        f"[DRY-RUN] automation secret: {plan['automation']['secret']} "
+        f"(scopes: {scopes}) with {plan['automation']['sync_script']} and {plan['automation']['workflow']}"
+    )
+    print(
+        f"bootstrap-project-board (DRY-RUN): {len(plan['fields'])} canonical field(s), "
+        f"{len(plan['views'])} canonical view(s) planned."
+    )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Bootstrap the canonical GitHub Project v2 board schema (dry-run by default)."
+    )
+    parser.add_argument("--owner", default=DEFAULT_OWNER, help=f"GitHub user or org owner (default: {DEFAULT_OWNER})")
+    parser.add_argument("--repo", default=None, help="Repository to link (OWNER/REPO or REPO)")
+    parser.add_argument("--project", type=int, default=None, help="Existing Project v2 number to configure")
+    parser.add_argument("--title", default=DEFAULT_TITLE, help=f"Title for a newly created project (default: {DEFAULT_TITLE!r})")
+    parser.add_argument(
+        "--areas",
+        default=",".join(DEFAULT_AREAS),
+        help="Comma-separated Area single-select options",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Print the bootstrap plan without calling GitHub (default)")
+    mode.add_argument("--apply", action="store_true", help="Apply changes to GitHub via `gh project`")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit the plan/result as JSON")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    areas = parse_areas(args.areas)
+    plan = build_plan(
+        owner=args.owner,
+        repo=args.repo,
+        project=args.project,
+        title=args.title,
+        areas=areas,
+    )
+
+    if not args.apply:
+        if args.as_json:
+            print(json.dumps({"mode": "DRY-RUN", "plan": plan}, indent=2))
+        else:
+            render_dry_run(plan)
+        return 0
+
+    result = apply_plan(plan)
+    if args.as_json:
+        print(json.dumps({"mode": "APPLY", "plan": plan, "result": result}, indent=2))
+    else:
+        print(
+            f"bootstrap-project-board (APPLY): project #{result['project']} ready "
+            f"(created={len(result['created_fields'])}, updated={len(result['updated_fields'])}, "
+            f"skipped={len(result['skipped_fields'])})."
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (RuntimeError, ValueError) as exc:
+        print(f"bootstrap-project-board: {exc}", file=sys.stderr)
+        sys.exit(1)
