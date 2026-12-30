@@ -6,9 +6,8 @@
 #   install-tools.sh TOOLS_LOCK [TARGETARCH]
 set -euo pipefail
 
-CONSECUTIVE_FAILURES=0
-BREAKER_THRESHOLD=${INSTALL_TOOLS_BREAKER_THRESHOLD:-2}
 INSTALL_BREADCRUMBS=()
+ERROR_CAPTURED=0
 
 scrub_text() {
   printf '%s' "$*" | sed -E \
@@ -16,6 +15,19 @@ scrub_text() {
     -e 's/(Authorization:[[:space:]]*Bearer[[:space:]]+)[^[:space:]"'"'"']+/\1[REDACTED]/gI' \
     -e 's/(x-access-token:)[^[:space:]@"'"'"']+/\1[REDACTED]/g' \
     -e 's/\b(ghp|gho|ghs|ghu|ghr|github_pat)_[A-Za-z0-9_]+/[REDACTED]/g'
+}
+
+json_escape() {
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\b'/\\b}
+  s=${s//$'\f'/\\f}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\r'/\\r}
+  s=${s//$'\t'/\\t}
+  s=${s//[[:cntrl:]]/}
+  printf '%s' "$s"
 }
 
 init_trace_id() {
@@ -33,10 +45,8 @@ log_event() {
   ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
   scrubbed=$(scrub_text "$*")
   if [ "${RDC_LOG_FORMAT:-text}" = "json" ]; then
-    scrubbed=${scrubbed//\\/\\\\}
-    scrubbed=${scrubbed//\"/\\\"}
     printf '{"ts":"%s","level":"%s","component":"install-tools","trace_id":"%s","msg":"%s"}\n' \
-      "$ts" "${level^^}" "$RDC_TRACE_ID" "$scrubbed" >&2
+      "$ts" "${level^^}" "$(json_escape "$RDC_TRACE_ID")" "$(json_escape "$scrubbed")" >&2
   else
     printf '%s [%s] install-tools trace_id=%s: %s\n' "$ts" "${level^^}" "$RDC_TRACE_ID" "$scrubbed" >&2
   fi
@@ -66,7 +76,7 @@ track_image_event() {
   detail=$(scrub_text "${2:-}")
   mkdir -p "$(dirname "$RDC_ANALYTICS_FILE")"
   printf '{"timestamp":"%s","component":"install-tools","event":"%s","trace_id":"%s","properties":{"detail":"%s"}}\n' \
-    "$ts" "${event//\"/\\\"}" "$RDC_TRACE_ID" "${detail//\"/\\\"}" >>"$RDC_ANALYTICS_FILE"
+    "$ts" "$(json_escape "$event")" "$(json_escape "$RDC_TRACE_ID")" "$(json_escape "$detail")" >>"$RDC_ANALYTICS_FILE"
 }
 
 add_breadcrumb() {
@@ -76,19 +86,23 @@ add_breadcrumb() {
 }
 
 json_string_array() {
-  local first=1 item esc
+  local first=1 item
   printf '['
   for item in "$@"; do
-    esc=${item//\\/\\\\}
-    esc=${esc//\"/\\\"}
     [ "$first" -eq 0 ] && printf ','
-    printf '"%s"' "$esc"
+    printf '"%s"' "$(json_escape "$item")"
     first=0
   done
   printf ']'
 }
 
 capture_error_context() {
+  if [ "${ERROR_CAPTURED:-0}" -eq 1 ]; then
+    return 0
+  fi
+  ERROR_CAPTURED=1
+  trap - ERR
+
   local exit_code=${1:-1} message=${2:-command failed}
   init_trace_id
   local ts scrubbed i stack=()
@@ -100,7 +114,7 @@ capture_error_context() {
   if [ -n "${RDC_ERROR_REPORT_FILE:-}" ]; then
     mkdir -p "$(dirname "$RDC_ERROR_REPORT_FILE")"
     printf '{"ts":"%s","trace_id":"%s","component":"install-tools","exit_code":%d,"msg":"%s","breadcrumbs":%s,"stack":%s}\n' \
-      "$ts" "$RDC_TRACE_ID" "$exit_code" "${scrubbed//\"/\\\"}" \
+      "$ts" "$(json_escape "$RDC_TRACE_ID")" "$exit_code" "$(json_escape "$scrubbed")" \
       "$(json_string_array "${INSTALL_BREADCRUMBS[@]}")" \
       "$(json_string_array "${stack[@]}")" >"$RDC_ERROR_REPORT_FILE"
   fi
@@ -115,26 +129,6 @@ download_archive() {
     -o "$dest" "$url"
 }
 
-download_with_breaker() {
-  local url=$1 dest=$2 rc=0
-  if [ "$CONSECUTIVE_FAILURES" -ge "$BREAKER_THRESHOLD" ]; then
-    log_event ERROR "circuit breaker open (${CONSECUTIVE_FAILURES}/${BREAKER_THRESHOLD}); skipping $url"
-    return 75
-  fi
-  download_archive "$url" "$dest" || rc=$?
-  if [ "$rc" -eq 0 ]; then
-    CONSECUTIVE_FAILURES=0
-    return 0
-  fi
-  CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
-  log_event ERROR "download failed (exit $rc, consecutive ${CONSECUTIVE_FAILURES}/${BREAKER_THRESHOLD}) for $url"
-  if [ "$CONSECUTIVE_FAILURES" -ge "$BREAKER_THRESHOLD" ]; then
-    log_event ERROR "circuit breaker tripped after ${CONSECUTIVE_FAILURES} consecutive download failures"
-    return 75
-  fi
-  return "$rc"
-}
-
 # fetch NAME URL SHA256 BINARY: download URL, verify it, and install the file
 # named BINARY found anywhere in the tarball as /usr/local/bin/BINARY.
 fetch() {
@@ -144,9 +138,9 @@ fetch() {
   dir=$work/$name
   mkdir -p "$dir/x"
   log_event INFO "downloading $name from $url"
-  download_with_breaker "$url" "$dir/archive.tar.gz"
+  download_archive "$url" "$dir/archive.tar.gz"
   printf '%s  %s\n' "$sum" "$dir/archive.tar.gz" | sha256sum --check --strict -
-  tar -xzf "$dir/archive.tar.gz" -C "$dir/x"
+  tar --no-same-owner -xzf "$dir/archive.tar.gz" -C "$dir/x"
   found=$(find "$dir/x" -type f -name "$binary" -print -quit)
   if [ -z "$found" ]; then
     log_event ERROR "$binary not found in archive from $url"
@@ -202,6 +196,7 @@ select_sha256() {
 main() {
   local lock=${1:?usage: install-tools.sh TOOLS_LOCK [TARGETARCH]}
   local target_arch=${2:-${TARGETARCH:-}}
+  ERROR_CAPTURED=0
   init_trace_id
   set -o errtrace
   trap 'capture_error_context "$?" "command failed: ${BASH_COMMAND}"' ERR
@@ -212,9 +207,10 @@ main() {
   trap 'rm -rf "$work"' EXIT
 
   local gh=https://github.com
-  local arch musl
+  local arch musl linux_arch
   arch=$(resolve_target_arch "$target_arch")
   musl=$(musl_triple_for_arch "$arch")
+  linux_arch=${musl%%-*}
   log_event INFO "installing tools for target architecture $arch ($musl)"
 
   fetch cargo-deny \
@@ -244,6 +240,12 @@ main() {
   fetch wasm-bindgen \
     "$gh/wasm-bindgen/wasm-bindgen/releases/download/$WASM_BINDGEN_VERSION/wasm-bindgen-$WASM_BINDGEN_VERSION-$musl.tar.gz" \
     "$(select_sha256 "$arch" "$WASM_BINDGEN_SHA256_AMD64" "$WASM_BINDGEN_SHA256_ARM64")" wasm-bindgen
+  fetch mold \
+    "$gh/rui314/mold/releases/download/v$MOLD_VERSION/mold-$MOLD_VERSION-$linux_arch-linux.tar.gz" \
+    "$(select_sha256 "$arch" "$MOLD_SHA256_AMD64" "$MOLD_SHA256_ARM64")" mold
+  ln -sf mold /usr/local/bin/ld.mold
+  printf '#!/bin/sh\nexec cc -fuse-ld=mold "$@"\n' >/usr/local/bin/rdc-mold-cc
+  chmod 0755 /usr/local/bin/rdc-mold-cc
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

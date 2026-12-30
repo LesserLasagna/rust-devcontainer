@@ -15,6 +15,7 @@ import (
 
 var (
 	traceMu             sync.Mutex
+	obsMu               sync.Mutex
 	cachedTraceID       string
 	lspMessagesTotal    atomic.Int64
 	lspWriteErrorsTotal atomic.Int64
@@ -56,10 +57,64 @@ func resolveTraceID() string {
 	return cachedTraceID
 }
 
-func writePrometheusMetrics(path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
+func fallbackWriteExisting(path string, data []byte, primaryErr error) error {
+	// Support pre-created writable files in read-only dirs and single-file bind
+	// mounts where CreateTemp/Rename cannot operate in the parent directory.
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return primaryErr
+	}
+	return os.WriteFile(path, data, info.Mode().Perm())
+}
+
+func targetFileMode(path string) os.FileMode {
+	if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+		return info.Mode().Perm()
+	}
+	return 0600
+}
+
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0750); err != nil {
 		return err
 	}
+	mode := targetFileMode(path)
+	tmp, err := os.CreateTemp(dir, ".rdc-tmp-*")
+	if err != nil {
+		return fallbackWriteExisting(path, data, err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fallbackWriteExisting(path, data, err)
+	}
+	cleanup = false
+	return nil
+}
+
+func writePrometheusMetrics(path string) error {
+	obsMu.Lock()
+	defer obsMu.Unlock()
+	// Load errors before total so a concurrent error increment never yields errors > total.
+	writeErrors := lspWriteErrorsTotal.Load()
+	messagesTotal := lspMessagesTotal.Load()
 	content := fmt.Sprintf(
 		"# HELP rdc_lsp_messages_total Total LSP messages written by the adapter.\n"+
 			"# TYPE rdc_lsp_messages_total counter\n"+
@@ -67,10 +122,10 @@ func writePrometheusMetrics(path string) error {
 			"# HELP rdc_lsp_write_errors_total Total LSP message write errors.\n"+
 			"# TYPE rdc_lsp_write_errors_total counter\n"+
 			"rdc_lsp_write_errors_total %d\n",
-		lspMessagesTotal.Load(),
-		lspWriteErrorsTotal.Load(),
+		messagesTotal,
+		writeErrors,
 	)
-	return os.WriteFile(path, []byte(content), 0600)
+	return writeFileAtomic(path, []byte(content))
 }
 
 func captureWriteError(method string, writeErr error) {
@@ -91,12 +146,15 @@ func captureWriteError(method string, writeErr error) {
 	}
 	encoded, err := json.Marshal(report)
 	if err != nil {
+		processLogger.Error("LSP error report marshal failed trace_id=%s err=%v", traceID, err)
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(reportPath), 0750); err != nil {
-		return
+	obsMu.Lock()
+	err = writeFileAtomic(reportPath, append(encoded, '\n'))
+	obsMu.Unlock()
+	if err != nil {
+		processLogger.Error("LSP error report write failed trace_id=%s path=%s err=%v", traceID, reportPath, err)
 	}
-	_ = os.WriteFile(reportPath, append(encoded, '\n'), 0600)
 }
 
 func recordAnalyticsEvent(event, detail string) {
@@ -104,26 +162,37 @@ func recordAnalyticsEvent(event, detail string) {
 	if analyticsPath == "" {
 		return
 	}
+	traceID := resolveTraceID()
 	payload := lspAnalyticsEvent{
 		Timestamp:  time.Now().UTC().Format(time.RFC3339),
 		Component:  "rust-lsp",
 		Event:      event,
-		TraceID:    resolveTraceID(),
+		TraceID:    traceID,
 		Properties: map[string]string{"detail": detail},
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
+		processLogger.Error("LSP analytics marshal failed trace_id=%s err=%v", traceID, err)
 		return
 	}
+	obsMu.Lock()
+	defer obsMu.Unlock()
 	if err := os.MkdirAll(filepath.Dir(analyticsPath), 0750); err != nil {
+		processLogger.Error("LSP analytics mkdir failed trace_id=%s path=%s err=%v", traceID, analyticsPath, err)
 		return
 	}
 	f, err := os.OpenFile(analyticsPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
+		processLogger.Error("LSP analytics open failed trace_id=%s path=%s err=%v", traceID, analyticsPath, err)
 		return
 	}
-	defer func() { _ = f.Close() }()
-	_, _ = f.Write(append(encoded, '\n'))
+	_, writeErr := f.Write(append(encoded, '\n'))
+	closeErr := f.Close()
+	if writeErr != nil {
+		processLogger.Error("LSP analytics write failed trace_id=%s path=%s err=%v", traceID, analyticsPath, writeErr)
+	} else if closeErr != nil {
+		processLogger.Error("LSP analytics close failed trace_id=%s path=%s err=%v", traceID, analyticsPath, closeErr)
+	}
 }
 
 func recordWriteResult(msg *Message, err error) {
@@ -140,6 +209,8 @@ func recordWriteResult(msg *Message, err error) {
 		recordAnalyticsEvent("lsp_write_message", method)
 	}
 	if metricsPath := os.Getenv("RDC_LSP_METRICS_FILE"); metricsPath != "" {
-		_ = writePrometheusMetrics(metricsPath)
+		if writeErr := writePrometheusMetrics(metricsPath); writeErr != nil {
+			processLogger.Error("LSP metrics write failed trace_id=%s path=%s err=%v", resolveTraceID(), metricsPath, writeErr)
+		}
 	}
 }

@@ -1,10 +1,14 @@
 # Build and push the dev image when an image tag (image-vX.Y.Z) is pushed.
 #
-# The image goes to ghcr.io/<owner>/rust-devcontainer:X.Y.Z with the OCI
-# version label, and its digest is printed in the job summary; then
-# scripts/release X.Y.Z <digest> pins it into the template and prints the
-# commands for the template tag vX.Y.Z. The image is built from image/ only:
-# it never contains the template.
+# Each architecture builds natively (ubuntu-latest for linux/amd64 and
+# ubuntu-24.04-arm for linux/arm64) with per-arch GHCR BuildKit registry
+# caching for builder stages (--no-cache-filter dev ensures fresh apt
+# security updates and install-tools.sh SHA-256 verification on every
+# release), pushes by digest with SLSA provenance and SPDX SBOM attestations,
+# and merges into a single multi-arch OCI index at
+# ghcr.io/<owner>/rust-devcontainer:X.Y.Z. Then scripts/release X.Y.Z <digest>
+# pins it into the template and prints the commands for the template tag vX.Y.Z.
+# The image is built from image/ only: it never contains the template.
 #
 # A package pushed from a private repository is created private on ghcr.io;
 # set its visibility in the package settings to match the repository. Every
@@ -22,12 +26,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  image:
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,7 +58,13 @@ jobs:
             echo "::error::tag $TAG is not image-vX.Y.Z"
             exit 1
           fi
+          mutants_version=$(awk -F= '/^CARGO_MUTANTS_VERSION=/{print $2}' image/tools.lock)
+          if [ -z "$mutants_version" ]; then
+            echo "::error::CARGO_MUTANTS_VERSION missing from image/tools.lock"
+            exit 1
+          fi
           echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "mutants_version=$mutants_version" >>"$GITHUB_OUTPUT"
 
       - name: Log in to ghcr.io
         env:
@@ -51,33 +72,109 @@ jobs:
           ACTOR: ${{ github.actor }}
         run: printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-
-      - name: Build and push
+      - name: Build and push by digest
         id: push
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          MUTANTS_VERSION: ${{ steps.version.outputs.mutants_version }}
           OWNER: ${{ github.repository_owner }}
           SOURCE: ${{ github.server_url }}/${{ github.repository }}
           REVISION: ${{ github.sha }}
+          PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
         run: |
           repo="ghcr.io/${OWNER,,}/rust-devcontainer"
           docker buildx create --use --name publish
           docker buildx build image \
-            --platform linux/amd64,linux/arm64 \
+            --platform "$PLATFORM" \
             --build-arg "KIT_VERSION=$VERSION" \
+            --build-arg "CARGO_MUTANTS_VERSION=$MUTANTS_VERSION" \
             --label "org.opencontainers.image.version=$VERSION" \
             --label "org.opencontainers.image.source=$SOURCE" \
             --label "org.opencontainers.image.revision=$REVISION" \
-            --tag "$repo:$VERSION" \
+            --cache-from "type=registry,ref=$repo:buildcache-$ARCH" \
+            --cache-to "type=registry,ref=$repo:buildcache-$ARCH,mode=max,oci-mediatypes=true,image-manifest=true" \
+            --no-cache-filter dev \
             --provenance=mode=max \
             --sbom=true \
-            --metadata-file metadata.json \
-            --push
+            --output "type=image,name=$repo,push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file metadata.json
           digest=$(jq -r '."containerimage.digest"' metadata.json)
           if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo "::error::no digest in the build metadata"
+            exit 1
+          fi
+          printf '%s\n' "$digest" >"digest-${ARCH}.txt"
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+
+      - name: Upload platform digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digest-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Log out
+        if: always()
+        run: docker logout ghcr.io
+
+  merge:
+    name: Merge multi-arch manifest
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Version from the tag
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=${TAG#image-v}
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag $TAG is not image-vX.Y.Z"
+            exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+
+      - name: Download platform digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+
+      - name: Log in to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+
+      - name: Create and inspect multi-arch index
+        id: merge
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          repo="ghcr.io/${OWNER,,}/rust-devcontainer"
+          amd64_digest=$(tr -d '[:space:]' <digests/digest-amd64.txt)
+          arm64_digest=$(tr -d '[:space:]' <digests/digest-arm64.txt)
+          for d in "$amd64_digest" "$arm64_digest"; do
+            if ! [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::invalid platform digest: $d"
+              exit 1
+            fi
+          done
+          docker buildx imagetools create \
+            --tag "$repo:$VERSION" \
+            "$repo@$amd64_digest" \
+            "$repo@$arm64_digest"
+          digest=$(docker buildx imagetools inspect "$repo:$VERSION" --format '{{.Manifest.Digest}}')
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::no digest in the merged manifest inspect output"
             exit 1
           fi
           echo "digest=$digest" >>"$GITHUB_OUTPUT"
@@ -85,6 +182,9 @@ jobs:
             echo "### rust-devcontainer $VERSION"
             echo
             echo "\`$repo@$digest\`"
+            echo
+            echo "- \`linux/amd64\`: \`$repo@$amd64_digest\`"
+            echo "- \`linux/arm64\`: \`$repo@$arm64_digest\`"
             echo
             echo "Pin it: \`scripts/release $VERSION $digest --image $repo\`"
           } >>"$GITHUB_STEP_SUMMARY"

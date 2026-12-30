@@ -65,6 +65,7 @@ Copied once on initial `copier copy` and never overwritten by `copier update`:
 | `cargo-semver-checks` | `0.52.0` | `SHA256_AMD64` (`4fc67b86b97d...`), `SHA256_ARM64` (`f340ac692d9f...`) |
 | `cargo-mutants` | `27.1.0` | Built from source (`cargo install --locked`) |
 | `wasm-bindgen` | `0.2.130` | `SHA256_AMD64` (`9687f3bb551b...`), `SHA256_ARM64` (`99ffc93ce800...`) |
+| `mold` | `3.0.0` | `SHA256_AMD64` (`6c90d4a474c7...`), `SHA256_ARM64` (`52c759d3689b...`) |
 
 ## Verification Matrix
 

@@ -18,22 +18,26 @@
 # verified by the Go checksum database, with a small compatibility patch
 # (rust-lsp/compatibility.patch, see docs in README.md) applied fail-closed and
 # its regressions run 100 times each before the build is accepted.
-FROM golang:1.24.13-bookworm@sha256:1a6d4452c65dea36aac2e2d606b01b4a029ec90cc1ae53890540ce6173ea77ac AS lsp-adapter
+FROM --platform=$BUILDPLATFORM golang:1.24.13-bookworm@sha256:1a6d4452c65dea36aac2e2d606b01b4a029ec90cc1ae53890540ce6173ea77ac AS lsp-adapter
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG TARGETOS
+ARG TARGETARCH
 RUN GOTOOLCHAIN=local \
     go mod download github.com/isaacphi/mcp-language-server@46e2950b7969334780675e7797e13f140d2d42ac
+WORKDIR /go/pkg/mod/github.com/isaacphi/mcp-language-server@v0.1.1
+RUN GOTOOLCHAIN=local go mod download
 COPY rust-lsp/compatibility.patch /tmp/compatibility.patch
 COPY rust-lsp/observability.go /tmp/rdc_observability.go
 COPY rust-lsp/transport_test.go /tmp/rdc_transport_test.go
-WORKDIR /go/pkg/mod/github.com/isaacphi/mcp-language-server@v0.1.1
-RUN chmod u+w tools.go main.go internal/lsp/transport.go internal/lsp/client.go internal/lsp \
+RUN --mount=type=cache,id=go-build-${TARGETARCH},target=/root/.cache/go-build \
+    chmod u+w tools.go main.go internal/lsp/transport.go internal/lsp/client.go internal/lsp \
     && git apply --unidiff-zero --check /tmp/compatibility.patch \
     && git apply --unidiff-zero /tmp/compatibility.patch \
     && cp /tmp/rdc_observability.go internal/lsp/rdc_observability.go \
     && cp /tmp/rdc_transport_test.go internal/lsp/rdc_transport_test.go \
     && gofmt -w tools.go main.go internal/lsp/transport.go internal/lsp/client.go internal/lsp/rdc_observability.go \
-    && GOTOOLCHAIN=local go test ./internal/lsp -run 'TestConcurrentFramesStayAtomic|TestSavedChangesNotifyCheckOnSave|TestObservability' -count=100 \
-    && GOTOOLCHAIN=local CGO_ENABLED=0 go build -mod=readonly -o /go/bin/mcp-language-server .
+    && GOTOOLCHAIN=local go test ./internal/lsp -run 'TestConcurrentFramesStayAtomic|TestSavedChangesNotifyCheckOnSave|TestObservability|TestAnalyticsEventRecording' -count=100 \
+    && GOTOOLCHAIN=local CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-$(go env GOARCH)}" go build -mod=readonly -o /go/bin/mcp-language-server .
 
 # --- linters: static binaries copied out of their own pinned images ---------
 FROM koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d AS shellcheck
@@ -45,44 +49,47 @@ FROM ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9
 # pinned by digest, carries the same static binary.
 FROM tamasfe/taplo:0.10.0@sha256:e0e247250609d2c0f3a77bc8003dc21eaa16ffd1b07ef4bad16c35f6845eec2b AS taplo
 
-# --- cargo-mutants: no static release binary, so built from its lockfile ----
+# --- cargo-mutants: no Bookworm-compatible static binary, built from lockfile -
 FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS mutants
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-COPY tools.lock /tmp/tools.lock
-RUN . /tmp/tools.lock \
-    && cargo install --locked --root /opt/mutants cargo-mutants --version "${CARGO_MUTANTS_VERSION}"
+ARG TARGETARCH
+# Keep in sync with CARGO_MUTANTS_VERSION in tools.lock (verified by scripts/check-image-deps.py).
+ARG CARGO_MUTANTS_VERSION=27.1.0
+RUN --mount=type=cache,id=cargo-reg-${TARGETARCH},target=/usr/local/cargo/registry \
+    --mount=type=cache,id=mutants-target-${TARGETARCH},target=/tmp/mutants-target \
+    CARGO_TARGET_DIR=/tmp/mutants-target \
+    cargo install --locked --root /opt/mutants cargo-mutants --version "${CARGO_MUTANTS_VERSION}"
 
 # --- the dev image ------------------------------------------------------------
 FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS dev
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG TARGETARCH
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update && apt-get install -y --no-install-recommends \
       bash ca-certificates curl git jq procps util-linux \
     && rm -rf /var/lib/apt/lists/*
 
-# Every component rust-toolchain.toml names, installed now: the toolchain is
-# made read-only below and RUSTUP_AUTO_INSTALL=0, so a component missing here
-# fails loudly at run time instead of being fetched.
+# Every component rust-toolchain.toml names, installed now: the base image
+# leaves CARGO_HOME and RUSTUP_HOME writable by all, so we clear group/other
+# write bits in this same layer before tools.lock and COPY stages (avoiding
+# late overlayfs copy-up). RUSTUP_AUTO_INSTALL=0 fails loudly on missing items.
 RUN rustup component add rustfmt clippy rust-src rust-analyzer llvm-tools \
-    && rustup target add wasm32-unknown-unknown
+    && rustup target add wasm32-unknown-unknown \
+    && find /usr/local/cargo /usr/local/rustup /usr/local/bin ! -type l -perm /022 -exec chmod go-w {} +
 
-ARG TARGETARCH
 COPY tools.lock install-tools.sh /tmp/tools/
 RUN bash /tmp/tools/install-tools.sh /tmp/tools/tools.lock "${TARGETARCH}" && rm -rf /tmp/tools
 
-COPY --from=shellcheck /bin/shellcheck /usr/local/bin/shellcheck
-COPY --from=hadolint /bin/hadolint /usr/local/bin/hadolint
-COPY --from=actionlint /usr/local/bin/actionlint /usr/local/bin/actionlint
-COPY --from=editorconfig /usr/bin/editorconfig-checker /usr/local/bin/editorconfig-checker
-COPY --from=gitleaks /usr/bin/gitleaks /usr/local/bin/gitleaks
-COPY --from=taplo /taplo /usr/local/bin/taplo
-COPY --from=mutants /opt/mutants/bin/cargo-mutants /usr/local/bin/cargo-mutants
-COPY --from=lsp-adapter /go/bin/mcp-language-server /usr/local/bin/mcp-language-server
-
-# The base image leaves CARGO_HOME and RUSTUP_HOME writable by all: without
-# this, any process in the container could replace cargo, rustc or a
-# component for every later run of the image.
-RUN chmod -R go-w /usr/local/cargo /usr/local/rustup /usr/local/bin
+COPY --chmod=0755 --from=shellcheck /bin/shellcheck /usr/local/bin/shellcheck
+COPY --chmod=0755 --from=hadolint /bin/hadolint /usr/local/bin/hadolint
+COPY --chmod=0755 --from=actionlint /usr/local/bin/actionlint /usr/local/bin/actionlint
+COPY --chmod=0755 --from=editorconfig /usr/bin/editorconfig-checker /usr/local/bin/editorconfig-checker
+COPY --chmod=0755 --from=gitleaks /usr/bin/gitleaks /usr/local/bin/gitleaks
+COPY --chmod=0755 --from=taplo /taplo /usr/local/bin/taplo
+COPY --chmod=0755 --from=mutants /opt/mutants/bin/cargo-mutants /usr/local/bin/cargo-mutants
+COPY --chmod=0755 --from=lsp-adapter /go/bin/mcp-language-server /usr/local/bin/mcp-language-server
 
 # The unprivileged user, with the host's ids so files written to the bind
 # mount stay the host user's. -o: macOS gids such as 20 clash with Debian's.
@@ -92,7 +99,8 @@ RUN chmod -R go-w /usr/local/cargo /usr/local/rustup /usr/local/bin
 # and no sudo.
 ARG HOST_UID=1000
 ARG HOST_GID=1000
-RUN [ "${HOST_UID}" != 0 ] || { echo 'HOST_UID must not be 0' >&2; exit 1; } \
+RUN ([ "${HOST_UID}" != 0 ] || { echo 'HOST_UID must not be 0' >&2; exit 1; }) \
+    && ([ "${HOST_GID}" != 0 ] || { echo 'HOST_GID must not be 0' >&2; exit 1; }) \
     && groupadd -o --gid "${HOST_GID}" dev \
     && useradd -o --uid "${HOST_UID}" --gid "${HOST_GID}" --create-home --shell /bin/bash dev \
     && mkdir -p /cache/cargo /cache/target /workspace \
@@ -112,11 +120,15 @@ RUN mkdir -p /etc/rust-devcontainer \
 # volumes, off the bind mount; cargo, rustc and the proxies still come from
 # the read-only /usr/local/cargo/bin. RUSTUP_AUTO_INSTALL=0: a toolchain or
 # component the image lacks is an error, never a download.
+# On aarch64-unknown-linux-gnu (which still defaults to ld.bfd in Rust 1.100.1),
+# select mold via a cc wrapper rather than RUSTFLAGS so consumer [build]
+# rustflags and RUSTFLAGS still compose; x86_64 already defaults to rust-lld.
 ENV CARGO_HOME=/cache/cargo \
     CARGO_TARGET_DIR=/cache/target \
     RUSTUP_HOME=/usr/local/rustup \
     RUSTUP_AUTO_INSTALL=0 \
     CARGO_TERM_COLOR=auto \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=/usr/local/bin/rdc-mold-cc \
     RUST_DEVCONTAINER=1 \
     PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 

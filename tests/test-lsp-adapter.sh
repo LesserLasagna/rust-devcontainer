@@ -10,22 +10,31 @@ lsp_adapter_resolve_pins "$root"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/rdc-lsp-test.XXXXXX")
 trap 'chmod -R u+w -- "$scratch" 2>/dev/null || true; rm -rf -- "$scratch"' EXIT
 
-lsp_adapter_prepare_workspace "$root" "$scratch"
+lsp_adapter_resolve_cache_dirs "$scratch"
+mkdir -p "$scratch/src" "$scratch/out"
 
-# Run go vet and repeated regression tests with JSON events and coverage offline.
+# Container 1 (networked): fetch pinned module + transitive dependencies into cache.
+lsp_adapter_fetch_source "$scratch" "$LSP_GOMODCACHE" "$LSP_GOCACHE"
+
+# Container 2 (offline): apply compatibility patch, verify gofmt, run go vet + go test -race.
+patch_cmd=$(lsp_adapter_patch_snippet)
 docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
   --user "$(id -u):$(id -g)" --workdir /work \
   --tmpfs '/tmp:rw,nosuid,nodev,exec' \
-  --env HOME=/tmp --env GOTOOLCHAIN=local --env GOPATH=/gomod --env GOCACHE=/gocache \
+  --env HOME=/tmp --env GOTOOLCHAIN=local --env GOPATH=/tmp/gopath \
+  --env GOMODCACHE=/gomodcache --env GOCACHE=/gocache \
   --mount "type=bind,src=$scratch/src,dst=/work" \
-  --mount "type=bind,src=$scratch/gomod,dst=/gomod,readonly" \
-  --mount "type=bind,src=$scratch/gocache,dst=/gocache" \
+  --mount "type=bind,src=$LSP_GOMODCACHE,dst=/gomodcache,readonly" \
+  --mount "type=bind,src=$LSP_GOCACHE,dst=/gocache" \
   --mount "type=bind,src=$scratch/out,dst=/out" \
-  "$LSP_GO_IMAGE" bash -euo pipefail -c '
+  --mount "type=bind,src=$root/image/rust-lsp/compatibility.patch,dst=/patch/compatibility.patch,readonly" \
+  --mount "type=bind,src=$root/image/rust-lsp/observability.go,dst=/patch/observability.go,readonly" \
+  --mount "type=bind,src=$root/image/rust-lsp/transport_test.go,dst=/patch/transport_test.go,readonly" \
+  "$LSP_GO_IMAGE" bash -euo pipefail -c "$patch_cmd"'
     go vet ./...
     set +e
-    go test -json -coverprofile=/out/cover.out -count=5 ./internal/lsp \
-      -run "TestConcurrentFramesStayAtomic|TestSavedChangesNotifyCheckOnSave|TestObservability" \
+    go test -race -json -coverprofile=/out/cover.out -count=5 ./internal/lsp \
+      -run "TestConcurrentFramesStayAtomic|TestSavedChangesNotifyCheckOnSave|TestObservability|TestAnalyticsEventRecording" \
       > /out/test-events.json
     test_status=$?
     set -e
