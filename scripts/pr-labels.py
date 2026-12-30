@@ -35,10 +35,13 @@ LSP_EXACT_PATHS = frozenset(
         "template/scripts/check-rust-lsp",
     }
 )
-CI_PREFIXES = (".github/", "scripts/", "tests/", ".githooks/")
+TEMPLATE_PREFIXES = ("template/", "tools/")
+TEMPLATE_EXACT = frozenset({"copier.yml"})
+CI_PREFIXES = (".github/", "scripts/", "tests/", ".githooks/", "config/", ".devcontainer/")
 CI_EXACT = frozenset({"justfile"})
-DOCS_PREFIXES = ("docs/", ".claude/")
-DOCS_EXACT = frozenset({"README.md", "AGENTS.md"})
+DOCS_PREFIXES = ("docs/", ".claude/", "examples/")
+DOCS_EXACT = frozenset({"README.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md"})
+FACTORY_PREFIXES = ("factory/", ".factory/")
 
 
 def infer_title_labels(title):
@@ -94,13 +97,13 @@ def infer_path_labels(paths):
             or path == "template/.devcontainer/compose.firewall.yaml"
         ):
             inferred.add("area: firewall")
-        if path.startswith("template/") or path == "copier.yml":
+        if path.startswith(TEMPLATE_PREFIXES) or path in TEMPLATE_EXACT:
             inferred.add("area: template")
         if path.startswith(CI_PREFIXES) or path in CI_EXACT:
             inferred.add("area: ci")
         if path.startswith(DOCS_PREFIXES) or path in DOCS_EXACT:
             inferred.add("area: docs")
-        if path.startswith("factory/"):
+        if path.startswith(FACTORY_PREFIXES):
             inferred.add("area: factory")
     return inferred
 

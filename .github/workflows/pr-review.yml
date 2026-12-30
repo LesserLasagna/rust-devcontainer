@@ -9,6 +9,10 @@ permissions:
   issues: write
   pull-requests: write
 
+concurrency:
+  group: pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
 jobs:
   pr-review:
     name: Automated PR review
@@ -57,20 +61,27 @@ jobs:
             --base "${BASE_SHA}" \
             --head "${HEAD_SHA}" \
             --json)
+          title_edited="false"
           if [ "${PR_ACTION}" = "edited" ] && [ "${TITLE_CHANGED}" = "true" ]; then
-            current_json=$(gh api "repos/${REPO}/issues/${PR_NUMBER}/labels" --jq '[.[].name]')
+            title_edited="true"
+          fi
+          if [ "${title_edited}" = "true" ] || [[ "${labels_json}" == *'"type: '* ]]; then
+            current_json=$(gh api "repos/${REPO}/issues/${PR_NUMBER}/labels?per_page=100" --jq '[.[].name]')
             while IFS= read -r encoded; do
               [ -n "${encoded}" ] || continue
               gh api -X DELETE "repos/${REPO}/issues/${PR_NUMBER}/labels/${encoded}" >/dev/null || true
-            done < <(CURRENT_JSON="${current_json}" INFERRED_JSON="${labels_json}" python3 -c '
+            done < <(CURRENT_JSON="${current_json}" INFERRED_JSON="${labels_json}" TITLE_EDITED="${title_edited}" python3 -c '
           import json, os, urllib.parse
           current = json.loads(os.environ["CURRENT_JSON"])
           inferred = set(json.loads(os.environ["INFERRED_JSON"]))
+          title_edited = os.environ["TITLE_EDITED"] == "true"
           has_type = any(label.startswith("type: ") for label in inferred)
           for label in current:
               if label in inferred:
                   continue
-              if (label.startswith("type: ") and has_type) or label == "breaking":
+              if label.startswith("type: ") and (title_edited or has_type):
+                  print(urllib.parse.quote(label, safe=""))
+              elif label == "breaking" and title_edited:
                   print(urllib.parse.quote(label, safe=""))
           ')
           fi

@@ -8,6 +8,10 @@ permissions:
   contents: read
   issues: read
 
+concurrency:
+  group: label-audit-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
 jobs:
   audit-labels:
     name: Audit issue labels

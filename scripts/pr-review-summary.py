@@ -12,6 +12,12 @@ from _git_checks import git_stdout, parse_rust_pins, repo_root
 SURFACES = (
     ("image/", "image/"),
     ("template/", "template/"),
+    ("factory/", "factory/"),
+    (".factory/", ".factory/"),
+    ("config/", "config/"),
+    ("tools/", "tools/"),
+    (".devcontainer/", ".devcontainer/"),
+    ("examples/", "examples/"),
     (".github/", ".github/"),
     ("scripts/", "scripts/"),
     ("docs/", "docs/"),

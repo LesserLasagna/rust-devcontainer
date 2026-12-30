@@ -26,7 +26,7 @@ Create or verify these three views in the GitHub Project v2 UI:
 | --- | --- | --- |
 | `Status` | Single select | `Triage`, `Todo`, `In Progress`, `In Review`, `Done` |
 | `Priority` | Single select | `P0`, `P1`, `P2`, `P3` |
-| `Issue Type` | Single select | `bug`, `feature`, `chore`, `docs`, `security`, `refactor`, `test`, `perf` |
+| `Issue Type` | Single select | `bug`, `feature`, `chore`, `docs`, `security` |
 | `Area` | Single select | Repo-specific areas (default: `image`, `template`, `firewall`, `lsp`, `ci`, `docs`, `factory`; override with `--areas`) |
 | `Start Date` | Date | Roadmap start date |
 | `Target Date` | Date | Roadmap target/due date |
@@ -71,7 +71,7 @@ After `--apply`, open the project in GitHub and configure the `All Issues` (Tabl
 
 `scripts/sync-project-board` derives board fields deterministically from repository state:
 
-- **Status**: `CLOSED` -> `Done`; linked open PR closing the issue -> `In Review`; `status: in-progress` label or assigned -> `In Progress`; `needs-triage` label or missing priority -> `Triage`; otherwise -> `Todo`.
-- **Priority**: label `P0`–`P3` (or `priority: P0`–`P3`).
+- **Status**: `CLOSED` or `stage:done` -> `Done`; linked ready open PR closing the issue or `stage:handoff` -> `In Review`; `stage:spec`, `stage:implement`, `stage:score`, `stage:blocked`, linked draft open PR, or assigned -> `In Progress`; `stage:triage`, `needs-triage`, or missing priority -> `Triage`; otherwise -> `Todo`.
+- **Priority**: canonical labels `P0`–`P3`.
 - **Issue Type**: label `type: <value>` (matched case-insensitively to `Issue Type` options).
 - **Area**: label `area: <value>` (matched case-insensitively to `Area` options).

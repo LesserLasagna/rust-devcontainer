@@ -4,11 +4,15 @@ on:
   issues:
     types: [opened, reopened, closed, labeled, unlabeled, assigned, unassigned]
   pull_request:
-    types: [opened, reopened, closed]
+    types: [opened, reopened, closed, edited, ready_for_review, converted_to_draft]
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: project-board-sync-${{ github.event.issue.number || 'all' }}
+  cancel-in-progress: false
 
 jobs:
   sync-project-board:
@@ -18,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           persist-credentials: false
       - name: Sync issues and fields to Project #5
         shell: bash

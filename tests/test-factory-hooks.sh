@@ -74,6 +74,85 @@ assert_allowed '{"tool_name":"Create","tool_input":{"file_path":".github/workflo
 assert_allowed '{"tool_name":"Edit","tool_input":{"file_path":".github/workflows/publish.yml"}}' "1"
 assert_allowed '{"tool_name":"Edit","tool_input":{"path":".factory/readiness-report.json"}}' "1"
 assert_allowed '{}'
+assert_allowed ''
+
+# 3b. Hardening regressions: >150 KiB payloads, ./ dotfile normalization, symlinks, invalid JSON, missing python3
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/rdc-hook-test.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+# Large (>150 KiB) Create/Write payloads must not fail with E2BIG (Linux 128 KiB MAX_ARG_STRLEN)
+python3 - <<'PY' > "$tmp/large-allowed.json"
+import json
+print(json.dumps({"tool_name": "Create", "tool_input": {"file_path": "README.md", "content": "x" * 160_000}}))
+PY
+rc=0
+(unset RDC_ALLOW_PROTECTED_EDIT; "$hook" < "$tmp/large-allowed.json" >/dev/null 2>&1) || rc=$?
+if [[ "$rc" -ne 0 ]]; then
+  printf 'FAIL: expected exit 0 for >150 KiB unprotected Create payload, got %d\n' "$rc" >&2
+  exit 1
+fi
+
+python3 - <<'PY' > "$tmp/large-blocked.json"
+import json
+print(json.dumps({"tool_name": "Write", "tool_input": {"file_path": ".github/workflows/publish.yml", "content": "y" * 160_000}}))
+PY
+rc=0
+err=""
+err=$(unset RDC_ALLOW_PROTECTED_EDIT; "$hook" < "$tmp/large-blocked.json" 2>&1 >/dev/null) || rc=$?
+if [[ "$rc" -ne 2 || "$err" != *".github/workflows/publish.yml"* || "$err" != *"RDC_ALLOW_PROTECTED_EDIT=1"* ]]; then
+  printf 'FAIL: expected exit 2 for >150 KiB protected Write payload, got %d (stderr: %s)\n' "$rc" "$err" >&2
+  exit 1
+fi
+
+# Relative ./ dotfile paths must be blocked even when cwd != repo root and realpath has no protected suffix
+mkdir -p "$tmp/outside/.github/workflows"
+printf 'outside\n' > "$tmp/target.yml"
+ln -s "$tmp/target.yml" "$tmp/outside/.github/workflows/publish.yml"
+for rel_payload in \
+  '{"tool_name":"Edit","tool_input":{"file_path":"./.github/workflows/publish.yml"}}' \
+  '{"tool_name":"Edit","tool_input":{"file_path":"././.github/workflows/publish.yml"}}' \
+  '{"tool_name":"Edit","tool_input":{"file_path":".github/workflows/publish.yml"}}'; do
+  rc=0
+  err=""
+  err=$(cd "$tmp/outside" && unset RDC_ALLOW_PROTECTED_EDIT && printf '%s' "$rel_payload" | "$hook" 2>&1 >/dev/null) || rc=$?
+  if [[ "$rc" -ne 2 || "$err" != *".github/workflows/publish.yml"* ]]; then
+    printf 'FAIL: expected exit 2 for relative/symlink dotfile %s, got %d (stderr: %s)\n' "$rel_payload" "$rc" "$err" >&2
+    exit 1
+  fi
+done
+
+# Symlink pointing to the protected file must be blocked (both absolute and relative symlink path)
+ln -s "$root/.github/workflows/publish.yml" "$tmp/sneaky-link.yml"
+assert_blocked "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$tmp/sneaky-link.yml\"}}" ".github/workflows/publish.yml"
+rc=0
+err=""
+err=$(cd "$tmp" && unset RDC_ALLOW_PROTECTED_EDIT && printf '{"tool_name":"Edit","tool_input":{"file_path":"sneaky-link.yml"}}' | "$hook" 2>&1 >/dev/null) || rc=$?
+if [[ "$rc" -ne 2 || "$err" != *".github/workflows/publish.yml"* ]]; then
+  printf 'FAIL: expected exit 2 for relative symlink to publish.yml, got %d (stderr: %s)\n' "$rc" "$err" >&2
+  exit 1
+fi
+
+# Malformed JSON and non-object JSON must fail closed with exit 2
+for bad_json in '{not-valid-json' '["not","an","object"]'; do
+  rc=0
+  err=""
+  err=$(unset RDC_ALLOW_PROTECTED_EDIT; printf '%s' "$bad_json" | "$hook" 2>&1 >/dev/null) || rc=$?
+  if [[ "$rc" -ne 2 || "$err" != *"BLOCKED:"* ]]; then
+    printf 'FAIL: expected fail-closed exit 2 for invalid JSON %s, got %d (stderr: %s)\n' "$bad_json" "$rc" "$err" >&2
+    exit 1
+  fi
+done
+
+# Missing python3 must fail closed with exit 2
+mkdir -p "$tmp/no-python-bin"
+bash_bin=$(command -v bash)
+rc=0
+err=""
+err=$(unset RDC_ALLOW_PROTECTED_EDIT; PATH="$tmp/no-python-bin" "$bash_bin" "$hook" <<< '{"tool_name":"Edit","tool_input":{"file_path":"README.md"}}' 2>&1 >/dev/null) || rc=$?
+if [[ "$rc" -ne 2 || "$err" != *"python3"* ]]; then
+  printf 'FAIL: expected fail-closed exit 2 when python3 is missing, got %d (stderr: %s)\n' "$rc" "$err" >&2
+  exit 1
+fi
 
 # 4. Verify scripts/bootstrap-project-board --dry-run (text and JSON)
 dry_text=$("$bootstrap" --dry-run --owner acme --repo acme/widget --title "Widget Board" --areas "api,web,ci")
