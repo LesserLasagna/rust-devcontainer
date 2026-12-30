@@ -92,9 +92,11 @@ attestations, then promote the release across the progressive rollout channels
 - `python3 scripts/check-release-health.py --no-docker --require-platforms linux/amd64,linux/arm64 --check-github`
 - `scripts/verify-image-attestation --verify --require-sbom`
 - `scripts/promote-channel <channel> v<kit-version> [--apply]` (dry-run by
-  default; checks Git tag existence and upstream soak windows unless
-  `--skip-tag-check` / `--force` is passed; pass
-  `--rollback <channel> [--apply]` to revert to `previous_ref`; see `--help`).
+  default; enforces ring ordering — `canary` before `beta`, `beta` before
+  `stable` — and checks Git tag existence and upstream soak windows, where
+  `--skip-tag-check` overrides only the tag check and `--force` overrides only
+  the soak window; pass `--rollback <channel> [--apply]` to revert to
+  `previous_ref`; see `--help`).
 
 If a publish fails or a released image is bad, see the
 [image release recovery runbook](docs/runbooks/image-release-recovery.md).
@@ -118,7 +120,7 @@ If a publish fails or a released image is bad, see the
 | `template/*.toml`, `.editorconfig`, … | rustfmt (stable options only), clippy, deny (`x86_64` and `aarch64` targets), nextest, typos, taplo, gitleaks, hadolint. `Cargo.lints.toml` is a snippet to paste into `Cargo.toml`. |
 | `examples/claude-stop-hook/` | An optional Claude Code Stop hook that runs `just check` before the agent may stop. Not installed anywhere by default. |
 | `tools/copier/Dockerfile`, `tools/copier/requirements.txt` | Hash-pinned Copier (`9.19.1`) and its transitive Python wheel closure (`--require-hashes --only-binary=:all:`) on a digest-pinned Python image, used by `install-into` and the self-test. |
-| `.devcontainer/` | Lightweight maintainer dev container with Docker CLI and Compose plugin, pinned `just`, `gh`, `rg`, `jq`, `python3`, and `shellcheck` (distinct from `template/.devcontainer/`). |
+| `.devcontainer/` | Lightweight maintainer dev container with Docker CLI and Compose plugin, pinned `just`, `gh`, `rg`, `jq`, `python3`, and `shellcheck` for fast checks and non-Docker `just` recipes (distinct from `template/.devcontainer/`; run Docker-backed bind-mount checks on the host). |
 | `justfile` | Root maintainer task runner (`check`, `check-kit`, `check-image`, `check-tools`, `docs`, `docs-check`, `wiki`, `health`, `selftest`) delegating fast checks to `scripts/run-pr-checks.sh` (distinct from `template/justfile`). |
 | `config/` | Declarative `feature-flags.json` (checked by `scripts/check-feature-flags.py`) and `rollout-channels.json` (`canary`/`beta`/`stable` rings managed by `scripts/promote-channel`). |
 | `factory/` | [Open Factory Spec](factory/README.md) manifest, workers, stages, scorers, and automations (`scripts/check-factory-spec.py`). |
@@ -135,12 +137,16 @@ If a publish fails or a released image is bad, see the
 
 ## Observability, feature flags, and rollout channels
 
-- **Maintainer CLI observability:** Maintainer CLIs under `scripts/` (and
-  standalone `image/install-tools.sh` runs) propagate `RDC_TRACE_ID` (32-hex,
-  auto-generated if unset), support `RDC_LOG_FORMAT=text|json`, emit
-  Prometheus/OpenMetrics gauges when `RDC_METRICS_FILE=<path>` is set, and
-  write contextual JSON error reports (breadcrumbs, trace ID, Bash stack) when
-  `RDC_ERROR_REPORT_FILE=<path>` is set.
+- **Maintainer CLI observability:** Shell CLIs that source `scripts/lib/log.sh`
+  (`scripts/release`, `scripts/install-into`, `scripts/promote-channel`,
+  `scripts/rollback-pin`) and standalone `image/install-tools.sh` runs propagate
+  `RDC_TRACE_ID` (32-hex, auto-generated if unset), support
+  `RDC_LOG_FORMAT=text|json`, emit Prometheus/OpenMetrics gauges when
+  `RDC_METRICS_FILE=<path>` is set, and write contextual JSON error reports
+  (breadcrumbs, trace ID, Bash stack) when `RDC_ERROR_REPORT_FILE=<path>` is
+  set. Other scripts under `scripts/` (such as Python validators,
+  `verify-image-attestation`, `check-pr-comments`, `sync-project-board`, and
+  `bootstrap-maintainer-host`) do not read these variables.
 - **Go LSP adapter observability:** `rust-lsp` (`image/rust-lsp/observability.go`)
   propagates `RDC_TRACE_ID`, emits Prometheus/OpenMetrics counters
   (`rdc_lsp_messages_total`, `rdc_lsp_write_errors_total`) when
@@ -152,11 +158,12 @@ If a publish fails or a released image is bad, see the
   checkout `:ro`), point `RDC_LSP_*_FILE` under `/cache/target/...` to persist
   output across runs (see
   [docs/contract.md](docs/contract.md#2-rdc_-environment-variables)).
-- **Opt-in local analytics:** Set `RDC_ANALYTICS_FILE=<path>` for maintainer
-  CLIs (or standalone `image/install-tools.sh`), or
-  `RDC_LSP_ANALYTICS_FILE=<path>` for the Go LSP adapter, to record local JSONL
-  usage events. When unset, analytics is a strict no-op with zero network
-  calls.
+- **Opt-in local analytics:** Set `RDC_ANALYTICS_FILE=<path>` for shell CLIs
+  that source `scripts/lib/analytics.sh` (`scripts/release`,
+  `scripts/install-into`, `scripts/promote-channel`, `scripts/rollback-pin`) or
+  standalone `image/install-tools.sh` runs, or `RDC_LSP_ANALYTICS_FILE=<path>`
+  for the Go LSP adapter, to record local JSONL usage events. When unset,
+  analytics is a strict no-op with zero network calls.
 - **Feature flags:** Flags are declared in `config/feature-flags.json` and
   validated (including dead-flag detection) by `python3 scripts/check-feature-flags.py`.
 - **Rollout channels:** `config/rollout-channels.json` defines `canary`, `beta`,
@@ -166,8 +173,9 @@ If a publish fails or a released image is bad, see the
   or opt into `canary` with
   `RDC_FLAG_CANARY_RING_CHANNEL=1 scripts/install-into --channel canary /path/to/project`.
   Maintainers promote or roll back rings with `scripts/promote-channel`
-  (dry-run by default; `--apply` to write; `--force` / `--skip-tag-check` to
-  override soak/tag checks).
+  (dry-run by default; `--apply` to write; strictly enforces ring ordering
+  `canary` -> `beta` -> `stable`, while `--force` overrides only the upstream
+  soak window and `--skip-tag-check` overrides only Git tag verification).
 - **Project board sync:** `scripts/sync-project-board` synchronizes repository
   issues onto GitHub Project #5 (`Status`, `Priority`, `Issue Type`, and `Area`
   fields) using cursor-paginated GraphQL, deriving `Status` from issue state,

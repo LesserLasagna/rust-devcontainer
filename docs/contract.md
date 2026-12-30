@@ -79,7 +79,7 @@ completeness and are not public consumer inputs.
 | `RDC_TREE` | `scripts/in-container`, Compose (`fetch`, `gate`) | `..` | Stable | Host checkout path bind-mounted read-only at `/workspace` for `fetch` and `gate`. Exported automatically by `scripts/in-container`. |
 | `RDC_LSP_ROOT` | `scripts/rust-lsp`, Compose (`rust-lsp`, when `with_lsp=true`) | `..` (source) / `/workspace` (target) | Stable | Host checkout path mounted read-only at the identical absolute path inside `rust-lsp` so MCP file paths need no translation. Exported by `scripts/rust-lsp`. |
 | `RDC_FIREWALL_ALLOW` | Compose (`compose.firewall.yaml`), `init-firewall.sh` (when `with_firewall=true`) | `index.crates.io static.crates.io crates.io github.com static.rust-lang.org` | Stable | Space-separated HTTPS hostnames resolved once at firewall startup and permitted out of the `dev` network namespace. |
-| `RDC_TRACE_ID` | Compose (`rust-lsp`), `image/rust-lsp`, maintainer CLIs, `image/install-tools.sh` | Auto-generated 32-hex ID | Stable | Correlation trace ID propagated across logs, metrics, error reports, and local analytics events. |
+| `RDC_TRACE_ID` | Compose (`rust-lsp`), `image/rust-lsp`, `scripts/lib/log.sh` callers (`release`, `install-into`, `promote-channel`, `rollback-pin`), `image/install-tools.sh` | Auto-generated 32-hex ID | Stable | Correlation trace ID propagated across logs, metrics, error reports, and local analytics events. |
 | `RDC_LSP_METRICS_FILE` | Compose (`rust-lsp`), `image/rust-lsp/observability.go` | Unset (disabled) | Stable | Optional container-resolved file path for Prometheus/OpenMetrics counters (`rdc_lsp_messages_total`, `rdc_lsp_write_errors_total`) written by `rust-lsp` (use `/cache/target/...` in host container mode). |
 | `RDC_LSP_ERROR_REPORT_FILE` | Compose (`rust-lsp`), `image/rust-lsp/observability.go` | Unset (disabled) | Stable | Optional container-resolved file path for JSON write-error reports (breadcrumbs, `trace_id`, Go stack) from `rust-lsp` (use `/cache/target/...` in host container mode). |
 | `RDC_LSP_ANALYTICS_FILE` | Compose (`rust-lsp`), `image/rust-lsp/observability.go` | Unset (strict no-op) | Stable | Optional container-resolved file path for opt-in JSONL analytics events emitted by `rust-lsp` (use `/cache/target/...` in host container mode). |
@@ -108,9 +108,9 @@ stable non-prefixed environment variables:
 | `GATE_COVERAGE_MIN` | Compose (`x-env`), `template/justfile`, `scripts/gate` | `{{ coverage_min }}` in Compose (`90` default in `copier.yml` / `justfile` / `scripts/gate`) | Stable | Line-coverage percentage floor enforced by `just gate`. |
 | `GATE_KEEP_GOING` | Compose (`gate`), `scripts/gate` | `0` | Stable | Set to `1` to run every gate step even after an earlier step fails. |
 | `GATE_SNAPSHOT` | Compose (`gate`), `scripts/gate`, hooks/CI | `0` | Stable | Set to `1` when checking an exported tree (hooks, CI): cleans/rebuilds local workspace crates (`clean-local`), defaults `CARGO_INCREMENTAL=0`, and defaults `CARGO_PROFILE_DEV_DEBUG=line-tables-only` when unset. |
-| `KIT_DRIFT` | Compose (`gate`), `scripts/kit-drift`, `scripts/preflight.sh` | `warn` | Stable | Kit pin-drift enforcement mode: `warn` prints mismatches, `strict` exits non-zero on drift (used in CI). |
+| `KIT_DRIFT` | Compose (`gate`), `scripts/kit-drift`, `scripts/preflight.sh` | `warn` | Stable | Kit pin-drift enforcement mode: `warn` prints mismatches and exits `0`, `strict` exits `1` on drift (used in CI), `off` skips the check and exits `0`; any other value exits `2`. |
 | `PREFLIGHT_NO_FETCH` | `scripts/preflight.sh`, `scripts/in-container` | Unset (`0`) | Stable | Set to `1` to skip `cargo fetch --locked` in `scripts/preflight.sh` and host `scripts/in-container` (unless `--force-fetch` is passed) while still running offline metadata resolution. |
-| `HOST_UID`, `HOST_GID` | Compose (`fetch`, `gate`, `rust-lsp`), `image/Dockerfile` build args | `1000`, `1000` | Stable | Numeric host UID/GID used by tool services (and build-time `dev` user creation, where `0` is rejected). |
+| `HOST_UID`, `HOST_GID` | Compose (`fetch`, `gate`, `rust-lsp`), `scripts/in-container`, `scripts/rust-lsp`, `image/Dockerfile` build args | `$(id -u)` / `$(id -g)` via `scripts/in-container` and `scripts/rust-lsp`; `1000`, `1000` in bare Compose / `image/Dockerfile` builds | Stable | Numeric host UID/GID used by tool services (and build-time `dev` user creation, where `0` is rejected). |
 | `RUST_DEVCONTAINER` | `image/Dockerfile` (`ENV`), `scripts/in-container` | `1` inside the image; unset on host | Stable | Sentinel indicating execution inside the dev container so `scripts/in-container` runs commands directly instead of invoking Compose. |
 
 ### Maintainer CLI, Image-Build, and Hook Variables
@@ -119,14 +119,17 @@ These variables configure kit maintainer scripts (`scripts/`), image build
 tooling (`image/install-tools.sh` when invoked directly outside `docker build`,
 as `image/Dockerfile` does not forward them as `ARG`/`ENV`), and
 repository-local hooks (`.factory/`). They are not required by consumer
-projects.
+projects. The `scripts/lib/log.sh` and `scripts/lib/analytics.sh` variables
+below apply specifically to the four shell CLIs that source those libraries
+(`scripts/release`, `scripts/install-into`, `scripts/promote-channel`,
+`scripts/rollback-pin`) plus standalone `image/install-tools.sh` runs.
 
 | Variable | Scope | Default | Description |
 | --- | --- | --- | --- |
-| `RDC_LOG_FORMAT` | `scripts/lib/log.sh`, `image/install-tools.sh` | `text` | Structured logging format (`text` or `json`) written to stderr. |
-| `RDC_METRICS_FILE` | `scripts/lib/log.sh`, `image/install-tools.sh` | Unset (disabled) | Optional local file path for Prometheus/OpenMetrics counter/gauge output. |
-| `RDC_ERROR_REPORT_FILE` | `scripts/lib/log.sh`, `image/install-tools.sh` | Unset (disabled) | Optional local file path for contextual JSON error reports (breadcrumbs, `trace_id`, Bash call stack). |
-| `RDC_ANALYTICS_FILE` | `scripts/lib/analytics.sh`, `image/install-tools.sh` | Unset (strict no-op) | Optional local file path for opt-in JSONL usage events from maintainer CLIs and standalone `image/install-tools.sh` runs. |
+| `RDC_LOG_FORMAT` | `scripts/lib/log.sh` (`release`, `install-into`, `promote-channel`, `rollback-pin`), `image/install-tools.sh` | `text` | Structured logging format (`text` or `json`) written to stderr. |
+| `RDC_METRICS_FILE` | `scripts/lib/log.sh` (`release`, `install-into`, `promote-channel`, `rollback-pin`), `image/install-tools.sh` | Unset (disabled) | Optional local file path for Prometheus/OpenMetrics counter/gauge output. |
+| `RDC_ERROR_REPORT_FILE` | `scripts/lib/log.sh` (`release`, `install-into`, `promote-channel`, `rollback-pin`), `image/install-tools.sh` | Unset (disabled) | Optional local file path for contextual JSON error reports (breadcrumbs, `trace_id`, Bash call stack). |
+| `RDC_ANALYTICS_FILE` | `scripts/lib/analytics.sh` (`release`, `install-into`, `promote-channel`, `rollback-pin`), `image/install-tools.sh` | Unset (strict no-op) | Optional local file path for opt-in JSONL usage events from those four shell CLIs and standalone `image/install-tools.sh` runs. |
 | `RDC_FLAGS_FILE` | `scripts/lib/flags.sh` | `<repo>/config/feature-flags.json` | Override path to the declarative feature-flag registry. |
 | `RDC_FLAG_<UPPER>` | `scripts/lib/flags.sh`, `scripts/install-into` | Value from `config/feature-flags.json` | Per-flag environment override (`1`/`true` enables, `0`/`false` disables). For example, setting `RDC_FLAG_CANARY_RING_CHANNEL` to `1` enables `--channel canary` in `scripts/install-into`. |
 | `RDC_ROLLOUT_CHANNELS_FILE` | `scripts/install-into`, `scripts/promote-channel` | `<repo>/config/rollout-channels.json` | Override path to the progressive rollout channel manifest. |
@@ -258,10 +261,14 @@ managed by `scripts/promote-channel`:
 | `stable` | 100% | 0 hours | `scripts/install-into --channel stable` |
 
 `scripts/promote-channel <channel> v<kit-version> --apply` updates `kit_ref`
-and records `previous_ref` after verifying that the target Git tag exists and
-the upstream channel's minimum soak window has elapsed (override with
-`--skip-tag-check` or `--force`, or pass `--file <path>`; run `--help` for full
-usage); `scripts/promote-channel --rollback <channel> --apply` reverts to
+and records `previous_ref` after verifying three preconditions: the target Git
+tag exists (override with `--skip-tag-check`), the upstream channel is already
+on the target `kit_ref` (`canary` must already be on the target ref before
+promoting `beta`, and `beta` before `stable` — a hard ring-ordering rule not
+overridden by `--force` or `--skip-tag-check`), and the upstream channel's
+minimum soak window has elapsed (override with `--force`). Pass `--file <path>`
+to target an alternate manifest (run `--help` for full usage);
+`scripts/promote-channel --rollback <channel> --apply` reverts to
 `previous_ref`.
 
 ### Semantic Versioning and Deprecation Window

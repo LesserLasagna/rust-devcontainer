@@ -48,44 +48,113 @@ if grep -q '^## Determine what shipped$' "$out1/Release-and-Recovery.md"; then
 fi
 grep -q '^# Preserve a distinct kit_version' "$out1/Release-and-Recovery.md"
 
-# 2. Verify all internal [[...|Page]] Wiki links resolve and zero relative links remain.
+# 2. Verify all internal [[...|Page]] Wiki links, wiki URLs, and same-page #anchors resolve, and zero relative links remain.
 python3 - "$out1" <<'PY'
 from pathlib import Path
 import re
 import sys
+from urllib.parse import unquote
 
 out_dir = Path(sys.argv[1])
+WIKI_BASE = "https://github.com/LesserLasagna/rust-devcontainer/wiki/"
 generated = {p.stem for p in out_dir.glob("*.md")}
 wiki_link_re = re.compile(r"\[\[([^\]]+)\]\]")
 md_link_re = re.compile(r"\]\(([^)\s]+)\)")
-fence_re = re.compile(r"^\s*(`{3,}|~{3,})")
+fence_open_re = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+heading_re = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
+
+
+def update_fence(line, fence):
+    if not fence:
+        marker = fence_open_re.match(line)
+        if not marker:
+            return "", False
+        ticks, info = marker.groups()
+        if ticks[0] == "`" and "`" in info:
+            return "", False
+        return ticks, True
+    close = line.strip(" \t")
+    if len(close) >= len(fence) and set(close) == {fence[0]}:
+        return "", True
+    return fence, False
+
+
+def gfm_slug(heading_text):
+    s = re.sub(r"`([^`]*)`", r"\1", heading_text)
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    s = re.sub(r"[^\w\s-]", "", s.strip().lower())
+    return s.replace(" ", "-")
+
+
+def collect_anchors(path):
+    counts = {}
+    anchors = set()
+    fence = ""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        fence, is_fence_line = update_fence(line, fence)
+        if is_fence_line or fence:
+            continue
+        m = heading_re.match(line)
+        if not m:
+            continue
+        base = gfm_slug(m.group(1))
+        n = counts.get(base, 0)
+        anchors.add(base if n == 0 else f"{base}-{n}")
+        counts[base] = n + 1
+    return anchors
+
+
+page_anchors = {p.stem: collect_anchors(p) for p in out_dir.glob("*.md")}
 
 errors = []
 for md in sorted(out_dir.glob("*.md")):
     fence = ""
     for line_no, line in enumerate(md.read_text(encoding="utf-8").splitlines(), 1):
-        marker = fence_re.match(line)
-        if marker:
-            if not fence:
-                fence = marker.group(1)
-            elif marker.group(1).startswith(fence):
-                fence = ""
-            continue
-        if fence:
+        fence, is_fence_line = update_fence(line, fence)
+        if is_fence_line or fence:
             continue
         for raw_wiki in wiki_link_re.findall(line):
             target = raw_wiki.split("|")[-1].strip()
             if target not in generated:
                 errors.append(f"{md.name}:{line_no}: broken wiki link [[{raw_wiki}]]")
         for target in md_link_re.findall(line):
-            if not target.startswith(("https://", "http://", "#")):
+            if target.startswith("#"):
+                frag = unquote(target[1:])
+                if frag not in page_anchors[md.stem]:
+                    errors.append(f"{md.name}:{line_no}: missing same-page anchor {target!r}")
+                continue
+            if not target.startswith(("https://", "http://")):
                 errors.append(f"{md.name}:{line_no}: relative markdown link not rewritten: {target!r}")
+                continue
+            if target.startswith(WIKI_BASE):
+                rest = target[len(WIKI_BASE):]
+                page_name, _, frag = rest.partition("#")
+                if page_name not in generated:
+                    errors.append(f"{md.name}:{line_no}: broken wiki URL target page {target!r}")
+                elif frag and unquote(frag) not in page_anchors[page_name]:
+                    errors.append(f"{md.name}:{line_no}: missing wiki URL anchor {target!r}")
 
 if errors:
     for err in errors:
         print(f"test-build-wiki: {err}", file=sys.stderr)
     sys.exit(1)
 PY
+
+# 2b. Verify same-page #anchor links stay local and wiki-published docs link to wiki pages.
+grep -qF '(#consumer-facing-non-rdc_-environment-variables)' "$out1/Contract.md"
+if grep -qF 'blob/main/docs/contract.md#consumer-facing-non-rdc_-environment-variables' "$out1/Contract.md"; then
+  printf 'test-build-wiki: Contract.md same-page anchor was rewritten off-wiki\n' >&2
+  exit 1
+fi
+grep -qF 'https://github.com/LesserLasagna/rust-devcontainer/wiki/Contract' "$out1/Home.md"
+grep -qF 'https://github.com/LesserLasagna/rust-devcontainer/wiki/Supply-Chain' "$out1/Home.md"
+grep -qF 'https://github.com/LesserLasagna/rust-devcontainer/wiki/Contract#2-rdc_-environment-variables' "$out1/Maintainer-Guide.md"
+grep -qF 'https://github.com/LesserLasagna/rust-devcontainer/wiki/Supply-Chain' "$out1/Maintainer-Guide.md"
+grep -qF 'https://github.com/LesserLasagna/rust-devcontainer/wiki/Supply-Chain' "$out1/Release-and-Recovery.md"
+if grep -qF 'blob/main/docs/contract.md' "$out1/Maintainer-Guide.md" || grep -qF 'blob/main/docs/supply-chain.md' "$out1/Release-and-Recovery.md"; then
+  printf 'test-build-wiki: wiki-published doc links were rewritten to blob/main instead of wiki\n' >&2
+  exit 1
+fi
 
 # 3. Determinism check: second independent run matches byte-for-byte.
 "$top/scripts/build-wiki" "$out2"
@@ -138,14 +207,44 @@ fi
 [ -f "$src_copy/README.md" ]
 [ -f "$src_copy/AGENTS.md" ]
 
-# Source doc edits propagate to generated wiki pages.
-printf '\nCANARY_RUNBOOK_SYNC_MARKER\n' >> "$src_copy/docs/runbooks/image-release-recovery.md"
+# Source doc edits propagate to generated wiki pages, and CommonMark fence rules hold.
+cat >> "$src_copy/docs/runbooks/image-release-recovery.md" <<'FENCE_TEST'
+
+CANARY_RUNBOOK_SYNC_MARKER
+
+```sh
+```text
+# FENCED_INFO_STRING_MUST_STAY_H1
+[fenced-info-rel](not-rewritten-info.md)
+```
+
+````markdown
+```text
+# FENCED_COMMENT_MUST_STAY_H1
+[fenced-rel](not-rewritten.md)
+```
+````
+
+## Post-Fence Heading
+
+See [post-fence-contract](../contract.md).
+FENCE_TEST
 printf '\nCANARY_CONTRACT_SYNC_MARKER\n' >> "$src_copy/docs/contract.md"
 printf '\nCANARY_SUPPLY_CHAIN_SYNC_MARKER\n' >> "$src_copy/docs/supply-chain.md"
 "$src_copy/scripts/build-wiki" "$tmpdir/propagated"
 grep -q 'CANARY_RUNBOOK_SYNC_MARKER' "$tmpdir/propagated/Release-and-Recovery.md"
 grep -q 'CANARY_CONTRACT_SYNC_MARKER' "$tmpdir/propagated/Contract.md"
 grep -q 'CANARY_SUPPLY_CHAIN_SYNC_MARKER' "$tmpdir/propagated/Supply-Chain.md"
+grep -qxF '# FENCED_INFO_STRING_MUST_STAY_H1' "$tmpdir/propagated/Release-and-Recovery.md"
+grep -qxF '[fenced-info-rel](not-rewritten-info.md)' "$tmpdir/propagated/Release-and-Recovery.md"
+grep -qxF '# FENCED_COMMENT_MUST_STAY_H1' "$tmpdir/propagated/Release-and-Recovery.md"
+grep -qxF '[fenced-rel](not-rewritten.md)' "$tmpdir/propagated/Release-and-Recovery.md"
+grep -qxF '### Post-Fence Heading' "$tmpdir/propagated/Release-and-Recovery.md"
+if grep -qxF '## Post-Fence Heading' "$tmpdir/propagated/Release-and-Recovery.md"; then
+  printf 'test-build-wiki: nested info-string fence broke subsequent heading demotion\n' >&2
+  exit 1
+fi
+grep -qF '[post-fence-contract](https://github.com/LesserLasagna/rust-devcontainer/wiki/Contract)' "$tmpdir/propagated/Release-and-Recovery.md"
 
 # 6. Offline tests for scripts/publish-wiki with a stubbed git binary.
 fake_bin="$tmpdir/fake_bin"

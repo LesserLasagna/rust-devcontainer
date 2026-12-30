@@ -92,27 +92,33 @@ digest pinning, verified binary downloads, and OCI attestations:
 
 ### Verifying Images and Release Health
 
-You can verify pinned OCI image attestations and release health from a checkout
-of `rust-devcontainer` using the repository's verification tools (Python 3 only;
-no Docker daemon required for Registry v2 HTTP checks; pass
-`--pins-file /path/to/project/.kit-image-digest` or `--image <ref>` when
-auditing a rendered consumer project):
+You can check pinned OCI image attestations and kit release health from a
+checkout of `rust-devcontainer` using the repository's verification tools
+(Python 3 only; no Docker daemon required for Registry v2 HTTP checks). When
+auditing a rendered consumer project, pass
+`--pins-file /path/to/project/.kit-image-digest` or `--image <ref>` to
+`scripts/verify-image-attestation` (`scripts/check-release-health.py` checks
+a kit repository checkout's `template/` pins and accepts `--root <path>`):
 
 ```sh
 # Offline dry-run: print resolved image digest and verification commands
 scripts/verify-image-attestation
 
-# Live OCI Registry v2 check for BuildKit SLSA provenance and SPDX/CycloneDX SBOM
+# Live OCI Registry v2 presence check for BuildKit attestation manifests (requiring an SBOM predicate annotation)
 scripts/verify-image-attestation --verify --require-sbom
 
-# Verify template pin consistency, live GHCR multi-arch manifest, and publish state
+# Verify kit template pin consistency, live GHCR multi-arch manifest, and publish state
 python3 scripts/check-release-health.py --no-docker --require-platforms linux/amd64,linux/arm64 --check-github
 ```
 
-`--gh-attestation` queries the separate GitHub Artifact Attestations API and is
-only applicable to forks or pipelines that separately publish GitHub Artifact
-Attestations (standard `publish.yml` releases emit BuildKit OCI attestations
-inside the GHCR image index, verified by `--verify --require-sbom`).
+`scripts/verify-image-attestation --verify` checks OCI attestation-manifest
+layer annotations (`in-toto.io/predicate-type`) rather than cryptographic
+signatures or predicate payloads; `--require-sbom` additionally requires an
+SBOM annotation (check `has_provenance` in `--json` output or inspect with
+`docker buildx imagetools inspect` to confirm both). `--gh-attestation` queries
+the separate GitHub Artifact Attestations API (cryptographic verification via
+`gh attestation verify`) and applies only to forks or pipelines that separately
+publish GitHub Artifact Attestations.
 
 In rendered consumer projects, `just preflight` runs `scripts/kit-drift`
 offline (use `KIT_DRIFT=strict` in CI) to confirm `.kit-image-digest`,

@@ -66,8 +66,13 @@ Run commands from the repository root.
    `docker-ce-cli` + `docker-compose-plugin`, `gh`, `git`, `jq`, pinned
    `just`, `python3`, `ripgrep` (`rg`), and `shellcheck` (with a scoped
    `/usr/local/sbin/sync-docker-gid` helper for `/var/run/docker.sock`) to run
-   `./scripts/run-pr-checks.sh`, `just` recipes, and Docker-backed checks
-   directly; it omits host `go` and unrestricted `sudo`.
+   `./scripts/run-pr-checks.sh` and non-Docker `just` recipes (`just docs`,
+   `just docs-check`, `just wiki`, `just health`) directly; it omits host `go`
+   and unrestricted `sudo`. Because `.devcontainer/` mounts the host
+   `/var/run/docker.sock` while the checkout lives at `/workspace` inside the
+   container, Docker-backed checks that bind-mount container-local paths
+   (`tests/lint-workflows.sh`, `tests/lint-dockerfiles.sh`, `tests/render.sh`,
+   `just check-kit`, `just check`, `tests/run.sh`) must still run on the host.
 
 2. **Enable the optional maintainer pre-commit hook:**
 

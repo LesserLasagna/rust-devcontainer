@@ -122,8 +122,49 @@ from urllib.parse import urlsplit
 root = Path(sys.argv[1]).resolve()
 out_dir = Path(sys.argv[2])
 BLOB_BASE = "https://github.com/LesserLasagna/rust-devcontainer/blob/main/"
-FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+WIKI_BASE = "https://github.com/LesserLasagna/rust-devcontainer/wiki/"
+FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
 LINK_RE = re.compile(r"(\[[^\]]+\]\()([^)\s]+)(\))")
+HEADING_RE = re.compile(r"^(\s{0,3})(#{1,6})(\s+.*)$")
+
+WIKI_PAGE_MAP = {
+    "AGENTS.md": ("Maintainer-Guide", ""),
+    "docs/contract.md": ("Contract", ""),
+    "docs/reference.md": ("Pin-Reference", ""),
+    "docs/supply-chain.md": ("Supply-Chain", ""),
+    "docs/runbooks/image-release-recovery.md": (
+        "Release-and-Recovery",
+        "image-release-recovery-runbook",
+    ),
+    "factory/README.md": ("Maintainer-Guide", "open-factory-spec-factory"),
+}
+
+README_SECTION_MAP = {
+    "quick-start-a-project": "Getting-Started",
+    "gate": "Getting-Started",
+    "what-each-file-does": "Home",
+    "security-model": "Security-and-Sandbox",
+    "self-test": "Security-and-Sandbox",
+    "known-limits": "Security-and-Sandbox",
+    "observability-feature-flags-and-rollout-channels": "Maintainer-Guide",
+    "releasing-the-kit-maintainer": "Release-and-Recovery",
+}
+
+
+def update_fence(line, fence):
+    """Return (next_fence, is_fence_line) following CommonMark closing-fence rules."""
+    if not fence:
+        marker = FENCE_OPEN_RE.match(line)
+        if not marker:
+            return "", False
+        ticks, info = marker.groups()
+        if ticks[0] == "`" and "`" in info:
+            return "", False
+        return ticks, True
+    close = line.strip(" \t")
+    if len(close) >= len(fence) and set(close) == {fence[0]}:
+        return "", True
+    return fence, False
 
 
 def rewrite_links(text, source_rel):
@@ -131,15 +172,8 @@ def rewrite_links(text, source_rel):
     out_lines = []
     fence = ""
     for line in text.splitlines():
-        marker = FENCE_RE.match(line)
-        if marker:
-            if not fence:
-                fence = marker.group(1)
-            elif marker.group(1).startswith(fence):
-                fence = ""
-            out_lines.append(line)
-            continue
-        if fence:
+        fence, is_fence_line = update_fence(line, fence)
+        if is_fence_line or fence:
             out_lines.append(line)
             continue
 
@@ -149,10 +183,20 @@ def rewrite_links(text, source_rel):
             if parsed.scheme or parsed.netloc:
                 return match.group(0)
             if not parsed.path:
+                if parsed.fragment:
+                    return match.group(0)
                 rel = source_rel
             else:
                 joined = parsed.path if source_dir == "." else f"{source_dir}/{parsed.path}"
                 rel = posixpath.normpath(joined).lstrip("/")
+            if rel == "README.md" and parsed.fragment in README_SECTION_MAP:
+                wiki_page = README_SECTION_MAP[parsed.fragment]
+                return f"{prefix}{WIKI_BASE}{wiki_page}#{parsed.fragment}{suffix}"
+            if rel in WIKI_PAGE_MAP:
+                wiki_page, default_frag = WIKI_PAGE_MAP[rel]
+                frag_name = parsed.fragment or default_frag
+                frag = f"#{frag_name}" if frag_name else ""
+                return f"{prefix}{WIKI_BASE}{wiki_page}{frag}{suffix}"
             frag = f"#{parsed.fragment}" if parsed.fragment else ""
             return f"{prefix}{BLOB_BASE}{rel}{frag}{suffix}"
 
@@ -167,14 +211,22 @@ def read_rewritten(rel):
 def extract_section(text, heading, include_heading=True):
     lines = text.splitlines()
     start = None
+    fence = ""
     for idx, line in enumerate(lines):
+        fence, is_fence_line = update_fence(line, fence)
+        if is_fence_line or fence:
+            continue
         if line == f"## {heading}":
             start = idx
             break
     if start is None:
         raise RuntimeError(f"missing expected section '## {heading}'")
     end = len(lines)
+    fence = ""
     for idx in range(start + 1, len(lines)):
+        fence, is_fence_line = update_fence(lines[idx], fence)
+        if is_fence_line or fence:
+            continue
         if lines[idx].startswith("## "):
             end = idx
             break
@@ -189,20 +241,20 @@ def extract_section(text, heading, include_heading=True):
 def extract_intro(text):
     lines = text.splitlines()
     out = []
+    fence = ""
     for line in lines:
-        if line.startswith("# "):
-            continue
-        if line.startswith("## "):
-            break
+        fence, is_fence_line = update_fence(line, fence)
+        if not is_fence_line and not fence:
+            if line.startswith("# "):
+                continue
+            if line.startswith("## "):
+                break
         out.append(line)
     while out and not out[0].strip():
         out.pop(0)
     while out and not out[-1].strip():
         out.pop()
     return "\n".join(out) + "\n"
-
-
-HEADING_RE = re.compile(r"^(\s{0,3})(#{1,6})(\s+.*)$")
 
 
 def demote_h1(text, new_h2=None):
@@ -220,15 +272,8 @@ def demote_h1(text, new_h2=None):
         shifted = [lines[0]]
         fence = ""
         for line in lines[1:]:
-            marker = FENCE_RE.match(line)
-            if marker:
-                if not fence:
-                    fence = marker.group(1)
-                elif marker.group(1).startswith(fence):
-                    fence = ""
-                shifted.append(line)
-                continue
-            if not fence:
+            fence, is_fence_line = update_fence(line, fence)
+            if not is_fence_line and not fence:
                 heading = HEADING_RE.match(line)
                 if heading:
                     indent, hashes, rest = heading.groups()

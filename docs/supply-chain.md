@@ -108,14 +108,23 @@ digest-pinned image reference explicitly.
 Queries the OCI Registry v2 manifest endpoint over HTTPS (requiring `https://`
 for any `WWW-Authenticate` bearer token `realm`), locates
 `vnd.docker.reference.type=attestation-manifest` descriptors, fetches each
-attestation manifest, and verifies SLSA provenance and SPDX/CycloneDX SBOM
-predicates. Verification fails closed (`exit 1`) if attestation manifests are
-missing, if any attestation manifest fetch fails (`layer_fetch_errors`), if no
-provenance or SBOM predicate is verified, or (with `--require-sbom`) if no SBOM
-predicate is attached.
+attestation manifest, and checks for the presence of SLSA provenance and
+SPDX/CycloneDX SBOM predicate annotations (`in-toto.io/predicate-type`) on
+the attestation-manifest layers. This Registry v2 check inspects manifest
+metadata and predicate-type annotations only (it does not fetch/parse predicate
+payloads, verify subject digests, or verify cryptographic signatures; inspect
+payloads with `docker buildx imagetools inspect` below, or use
+`gh attestation verify` / `--gh-attestation` where GitHub Artifact Attestations
+are published). The command fails closed (`exit 1`) if attestation manifests
+are missing, if any attestation manifest fetch fails (`layer_fetch_errors`), if
+neither a provenance nor an SBOM predicate annotation is detected, or (with
+`--require-sbom`) if no SBOM predicate annotation is attached.
 
-For `v1.0.0+` releases, pass `--require-sbom` to require both SLSA provenance
-and an attached SBOM:
+For `v1.0.0+` releases, pass `--require-sbom` to additionally require an
+attached SBOM predicate annotation (without `--require-sbom`, the check passes
+when either provenance or SBOM is detected; `--require-sbom` enforces SBOM
+presence without independently requiring provenance, so inspect `has_provenance`
+in `--json` output or check `.Provenance` directly when auditing both):
 
 ```sh
 scripts/verify-image-attestation --verify --require-sbom

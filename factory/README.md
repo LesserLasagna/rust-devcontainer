@@ -72,11 +72,12 @@ Standing repository guardrails apply to every worker and automation:
   checksums and the seven-day release-age rule.
 - Preserve the offline, read-only `gate` and `rust-lsp` services and their
   isolated Cargo caches, and keep opt-in observability/analytics strictly local
-  with zero network calls: maintainer CLIs use `RDC_TRACE_ID`,
-  `RDC_LOG_FORMAT`, `RDC_METRICS_FILE`, `RDC_ERROR_REPORT_FILE`, and
-  `RDC_ANALYTICS_FILE`, while the Go `rust-lsp` adapter uses `RDC_TRACE_ID`,
-  `RDC_LSP_METRICS_FILE`, `RDC_LSP_ERROR_REPORT_FILE`, and
-  `RDC_LSP_ANALYTICS_FILE`.
+  with zero network calls: shell CLIs sourcing `scripts/lib/log.sh` /
+  `scripts/lib/analytics.sh` (`release`, `install-into`, `promote-channel`,
+  `rollback-pin`) use `RDC_TRACE_ID`, `RDC_LOG_FORMAT`, `RDC_METRICS_FILE`,
+  `RDC_ERROR_REPORT_FILE`, and `RDC_ANALYTICS_FILE`, while the Go `rust-lsp`
+  adapter uses `RDC_TRACE_ID`, `RDC_LSP_METRICS_FILE`,
+  `RDC_LSP_ERROR_REPORT_FILE`, and `RDC_LSP_ANALYTICS_FILE`.
 - Declare feature flags in `config/feature-flags.json`, manage progressive
   rollout channels (`canary`, `beta`, `stable`) in `config/rollout-channels.json`
   via `scripts/promote-channel`, and keep GitHub Project #5 status synchronized

@@ -34,7 +34,11 @@ First builds need network access for base images and pinned dependencies.
   `tests/lint-dockerfiles.sh`, and `just docs-check` checks `docs/reference.md`
   freshness (`just docs` regenerates it). `.devcontainer/` provides a
   maintainer dev container with Docker CLI/Compose, pinned `just`, `gh`, `rg`,
-  `jq`, `python3`, and `shellcheck`. For an opt-in maintainer pre-commit hook
+  `jq`, `python3`, and `shellcheck` for fast checks (`./scripts/run-pr-checks.sh`)
+  and non-Docker `just` recipes (run Docker-backed bind-mount checks such as
+  `tests/lint-workflows.sh`, `tests/lint-dockerfiles.sh`, `tests/render.sh`,
+  `just check-kit`, `just check`, and `tests/run.sh` on the host). For an
+  opt-in maintainer pre-commit hook
   on this checkout (distinct from downstream `template/.githooks`), run
   `git config core.hooksPath .githooks`.
 - Toolchain or image changes: `docker build -t rust-devcontainer:dev image`
