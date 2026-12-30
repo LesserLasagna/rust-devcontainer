@@ -213,14 +213,14 @@ and `breaking` labels from the PR title and `area:*` labels from changed paths.
   Include the Copier kit version (`_commit` in `.copier-answers.yml`) and the
   Rust toolchain image tag or digest when reporting bugs. Never paste secrets,
   tokens, or private project details into public issues or pull requests.
-- **Security and supply chain:** Review the
+- **Security and supply chain:** Report suspected security vulnerabilities
+  privately following [SECURITY.md](SECURITY.md) (do not open public issues or
+  pull requests for vulnerabilities). Review the
   [Security model](README.md#security-model),
   [Known limits](README.md#known-limits), and
   [docs/supply-chain.md](docs/supply-chain.md) (digest pinning, seven-day
   release-age rule, `image/tools.lock` SHA-256 verification, and OCI
-  provenance/SBOM verification via `./scripts/verify-image-attestation`). Avoid
-  disclosing unpatched vulnerabilities in public issue threads; coordinate
-  privately with the repository maintainers instead.
+  provenance/SBOM verification via `./scripts/verify-image-attestation`).
 - **Public contract and compatibility:** Changes to `copier.yml` options,
   `_skip_if_exists`, `RDC_*` environment variables, or the local opt-in
   analytics JSONL schema must follow the frozen v1.0.0+ compatibility and
