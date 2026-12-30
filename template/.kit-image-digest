@@ -4,7 +4,7 @@
 # Written by the kit's scripts/release, moved by `copier update`, and checked
 # offline by scripts/kit-drift against .devcontainer/compose.yaml, the
 # copier answers and the running image. Never edit by hand.
-version=0.3.0
-kit_version=0.3.0
+version=1.0.0
+kit_version=1.0.0
 image=ghcr.io/lesserlasagna/rust-devcontainer
-digest=sha256:dcfebcaaa721d1b14601c0e36b4f8000c20012c4c5521759a2240c908950aaeb
+digest=sha256:ab90f80478d1e7638a31e777297f23fe105467e250391ade1c620c016e57618c
