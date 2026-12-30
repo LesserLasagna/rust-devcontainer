@@ -23,7 +23,7 @@ project moves to a new kit release with `copier update`.
 
 ```sh
 # 1. Copy the template. copier runs in a container; nothing goes on the host.
-scripts/install-into --vcs-ref v1.0.0 /path/to/project   # add -d with_firewall=true etc.
+scripts/install-into --vcs-ref v1.1.0 /path/to/project   # add -d with_firewall=true etc.
 
 # Or install from a rollout channel (canary is on v1.0.0; beta/stable stay on v0.3.0 until promoted):
 scripts/install-into --channel stable /path/to/project
