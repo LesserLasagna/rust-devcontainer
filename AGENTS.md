@@ -76,8 +76,15 @@ reported as `INCOMPLETE` did not pass.
   follow `image/tools.lock` for binary versions, dual-arch (`_SHA256_AMD64` and
   `_SHA256_ARM64`) verified checksums, and the seven-day release-age rule.
 - Preserve the offline, read-only `gate` and `rust-lsp` services, including
-  their isolated Cargo homes and read-only shared cache mounts. Review
-  [Security model](README.md#security-model),
+  their isolated Cargo homes and read-only shared cache mounts. On the host,
+  `template/scripts/in-container` skips `cargo fetch --locked` (printing a
+  stderr hint) when the cache stamp matches both the `Cargo.lock` SHA-256 and
+  the resolved image (reference and local image ID, plus volume name and
+  `CreatedAt` for named volumes); `--force-fetch` forces a refresh, while
+  `PREFLIGHT_NO_FETCH=1` silently skips the host-side fetch for every
+  `template/scripts/in-container` call (including `template/.githooks/` hooks)
+  unless `--force-fetch` is passed.
+  Review [Security model](README.md#security-model),
   [Known limits](README.md#known-limits),
   [docs/supply-chain.md](docs/supply-chain.md), and [SECURITY.md](SECURITY.md)
   before changing sandbox or host-executed files.
