@@ -20,17 +20,23 @@ Preconditions: `git remote -v` shows `origin` is this repository and
    `.totalCount` with `.items | length`. Filter null-safe, for example
    `select((.status // "") == "In Review")`, because some items lack `status`
    or `content`.
-2. Items are usually issues. Map each to its pull request by the item's
+2. Items are usually issues, though a board card can also be a pull request
+   or a draft item. If `.content.type == "PullRequest"`, use
+   `.content.number` directly; report or skip draft items (which have no
+   `.content.number`). For issues, map each to its pull request by the item's
    `linked pull requests` field, then
-   `gh pr list --state open --json number,title,body,closingIssuesReferences`,
-   then `Closes #N` in PR bodies (formatted forms such as `**(Closes #N)**` are
-   not parsed by GitHub, so grep the body). Report items with no pull request
-   instead of guessing.
-3. Fetch each head without checking it out and record its SHA:
+   `gh pr list --state open --limit 500 --json number,title,body,closingIssuesReferences`,
+   then `Closes #N` in PR bodies (formatted forms such as `**(Closes #N)**`
+   are not parsed by GitHub, so grep the body). Report items with no pull
+   request instead of guessing.
+3. Refresh `origin/main`, fetch each head without checking it out (the leading
+   `+` allows refetching after a force-push), and record the exact fetched
+   SHA:
 
    ```sh
-   git fetch origin pull/<N>/head:refs/remotes/pr/<N>
-   gh pr view <N> --json headRefOid -q .headRefOid
+   git fetch origin main
+   git fetch origin +pull/<N>/head:refs/remotes/pr/<N>
+   git rev-parse refs/remotes/pr/<N>
    git diff "$(git merge-base origin/main refs/remotes/pr/<N>)"..refs/remotes/pr/<N> > <scratch>/pr-<N>.diff
    ```
 
@@ -63,9 +69,12 @@ Preconditions: `git remote -v` shows `origin` is this repository and
 
 ## Security-class findings
 
-Firewall bypass, sandbox escape from `gate` or `rust-lsp`, digest, checksum, or
-attestation verification flaws, and secret leakage are in scope of
-[SECURITY.md](../../SECURITY.md). Report them through a
+Everything in scope of
+[SECURITY.md](../../SECURITY.md#reporting-a-vulnerability) (sandbox or
+isolation escapes in `gate`, `fetch`, `rust-lsp`, or `dev`, firewall
+bypasses, digest, `scripts/kit-drift`, checksum, or attestation verification
+flaws, secret or PII leakage, and high-severity vulnerabilities in pinned
+images or bundled tools) goes through a
 [private advisory](https://github.com/LesserLasagna/rust-devcontainer/security/advisories/new)
 and never as public issues, PR comments, or patches pushed to a public branch.
 Describe the weakness and the fix; give no working payloads.
