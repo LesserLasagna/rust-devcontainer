@@ -72,6 +72,8 @@ RUN set -euo pipefail \
     && printf 'dev ALL=(root) NOPASSWD: /usr/local/sbin/sync-docker-gid\n' > /etc/sudoers.d/docker-gid \
     && chmod 0440 /etc/sudoers.d/docker-gid
 
-# Named user so supplementary groups (including the Docker socket group) apply.
-USER dev
+# Numeric, so the host and the runtime resolve it without the image's passwd;
+# devcontainer.json sets containerUser/remoteUser to "dev" so supplementary
+# groups (including the synced Docker socket group) apply inside Dev Containers.
+USER 1000:1000
 WORKDIR /workspace
