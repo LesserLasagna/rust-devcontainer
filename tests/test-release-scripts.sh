@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regression tests for #116 (check-release-health.py, manage-alert-issue.py),
+# Regression tests for #116, #127 (check-release-health.py, manage-alert-issue.py),
 # #118 (install-into, release, scripts/lib/retry.sh, scripts/lib/log.sh), and P1-1.
 set -euo pipefail
 
@@ -7,19 +7,22 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/rdc-release-tests.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
-# 1. #116: check-release-health.py (tag scoping, in-progress fail, 403 rate-limit vs auth,
-#    GHCR Basic auth + anonymous fallback, HTTPS realm validation)
-python3 - "$root/scripts" <<'PY'
+# 1. #116 & #127: check-release-health.py (tag scoping, newer unpinned warnings, in-progress fail,
+#    403 rate-limit vs auth, GHCR Basic auth + anonymous fallback, HTTPS realm validation)
+python3 - "$root/scripts" "$tmp" <<'PY'
 import base64
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
 import os
+from pathlib import Path
 import sys
 import urllib.error
 from unittest import mock
 
 scripts_dir = sys.argv[1]
+tmp_dir = Path(sys.argv[2])
 sys.path.insert(0, scripts_dir)
 spec = importlib.util.spec_from_file_location(
     "check_release_health", f"{scripts_dir}/check-release-health.py"
@@ -43,7 +46,7 @@ class FakeResp:
         return False
 
 
-# 1a. Unrelated failed tag is ignored when pinned tag has a completed/success run
+# 1a. Newer failed unpinned tag does NOT fail a healthy pinned tag, but surfaces a warning (#116 + #127)
 seen_endpoints = []
 
 
@@ -64,9 +67,17 @@ def fake_gh_scoped(endpoint):
 with mock.patch.object(crh, "gh_api_json", side_effect=fake_gh_scoped):
     res = crh.check_github_release("owner/repo", "1.0.0", "1.0.0")
 
-assert res["ok"] is True and res["status"] == "ok", res
-assert res["latest_publish_run"]["id"] == 42, res
+assert res["ok"] is True and res["status"] == "degraded", res
+assert res["errors"] == [], res
+assert "latest_publish_run" not in res, res
+assert res["pinned_publish_run"]["id"] == 42, res
+assert res["latest_unpinned_publish_run"]["id"] == 99, res
+assert len(res.get("warnings") or []) == 1, res
+assert "image-v9.9.9" in res["warnings"][0] and "#99" in res["warnings"][0], res
 assert any("branch=image-v1.0.0" in ep for ep in seen_endpoints), seen_endpoints
+assert any(
+    "workflows/publish.yml/runs?" in ep and "branch=" not in ep for ep in seen_endpoints
+), seen_endpoints
 
 # 1b. No matching run for pinned tag fails
 def fake_gh_wrong_tag(endpoint):
@@ -221,6 +232,366 @@ with mock.patch.dict(os.environ, {"GH_TOKEN": "gh-secret-test"}, clear=False), m
     crh._fetch_oci_manifest_http(f"evil.example.com/org/img@{digest}")
 
 assert evil_auth_seen == [None], evil_auth_seen
+
+# 1h. #127: Strict X.Y.Z SemVer comparison + healthy pinned tag with newer failed unpinned tag warns in JSON & step summary (exit 0)
+assert crh._is_newer_image_tag("image-v1.0.1", "1.0.0") is True
+assert crh._is_newer_image_tag("image-v10.0.0", "2.0.0") is True
+assert crh._is_newer_image_tag("image-v1.1.0-rc.1", "1.0.0") is False
+assert crh._is_newer_image_tag("image-v1.0.1+b", "1.0.0") is False
+assert crh._is_newer_image_tag("image-v1.0.0-rc.1", "1.0.0") is False
+assert crh._is_newer_image_tag("image-v1.0.0", "1.0.0") is False
+assert crh._is_newer_image_tag("image-v0.9.9", "1.0.0") is False
+assert crh._is_newer_image_tag("main", "1.0.0") is False
+
+fixture_repo = tmp_dir / "health-fixture"
+(fixture_repo / "template" / ".devcontainer").mkdir(parents=True)
+(fixture_repo / "template" / ".kit-image-digest").write_text(
+    f"version=1.0.0\nkit_version=1.0.0\nimage=ghcr.io/owner/repo\ndigest={digest}\n",
+    encoding="utf-8",
+)
+(fixture_repo / "template" / ".devcontainer" / "compose.yaml.jinja").write_text(
+    f"services:\n  dev:\n    image: ${{RDC_IMAGE:-ghcr.io/owner/repo@{digest}}}\n",
+    encoding="utf-8",
+)
+
+
+def run_health_main(gh_side_effect, case_name):
+    out_json = tmp_dir / f"{case_name}.json"
+    summary_md = tmp_dir / f"{case_name}-summary.md"
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary_md)}, clear=False), mock.patch.object(
+        crh, "gh_api_json", side_effect=gh_side_effect
+    ), redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+        rc = crh.main(
+            [
+                "--root",
+                str(fixture_repo),
+                "--offline",
+                "--check-github",
+                "--repo",
+                "owner/repo",
+                "--output",
+                str(out_json),
+            ]
+        )
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    summary_text = summary_md.read_text(encoding="utf-8")
+    return rc, report, summary_text, stdout_buf.getvalue(), stderr_buf.getvalue()
+
+
+pinned_ok_run = {
+    "id": 42,
+    "status": "completed",
+    "conclusion": "success",
+    "head_branch": "image-v1.0.0",
+    "created_at": "2026-12-30T04:10:14Z",
+    "html_url": "https://github.com/owner/repo/actions/runs/42",
+}
+
+
+def make_gh_mock(pinned_runs, latest_runs):
+    def _mock(endpoint):
+        if "workflows/publish.yml/runs" in endpoint:
+            if "branch=" in endpoint:
+                return {"workflow_runs": pinned_runs}
+            return {"workflow_runs": latest_runs}
+        return {"ref": f"refs/tags/{endpoint.rsplit('/', 1)[-1]}"}
+
+    return _mock
+
+
+# Healthy pinned tag + newer failed unpinned tag (after a non-image-v* branch run) warns and exits 0
+newer_failed_runs = [
+    {"id": 105, "status": "completed", "conclusion": "failure", "head_branch": "main"},
+    {
+        "id": 99,
+        "status": "completed",
+        "conclusion": "failure",
+        "head_branch": "image-v1.1.0",
+        "created_at": "2026-12-30T09:00:00Z",
+        "html_url": "https://github.com/owner/repo/actions/runs/99",
+    },
+    pinned_ok_run,
+]
+rc, rep, summary, out_text, err_text = run_health_main(
+    make_gh_mock([pinned_ok_run], newer_failed_runs), "newer-failed"
+)
+assert rc == 0, (rc, rep, out_text, err_text)
+assert rep["ok"] is True and rep["github"]["ok"] is True, rep
+assert rep["github"]["status"] == "degraded", rep
+assert rep["github"]["errors"] == [], rep
+assert rep["github"]["pinned_publish_run"]["id"] == 42, rep
+assert rep["github"]["latest_unpinned_publish_run"]["id"] == 99, rep
+assert rep["github"]["latest_unpinned_publish_run"]["head_branch"] == "image-v1.1.0", rep
+assert len(rep["github"]["warnings"]) == 1, rep
+assert "image-v1.1.0" in rep["github"]["warnings"][0] and "'failure'" in rep["github"]["warnings"][0], rep
+assert "| GitHub publish & tags | PASS | pinned run `image-v1.0.0`" in summary, summary
+assert "| Unpinned publish runs | WARN |" in summary and "image-v1.1.0" in summary, summary
+assert "release-health OK:" in out_text and "HTTP 403 rate-limited" not in out_text, out_text
+assert "release-health WARNING:" in err_text and "image-v1.1.0" in err_text, err_text
+
+# Other non-success conclusions on a newer unpinned tag also warn without failing
+for bad_conclusion in ("timed_out", "cancelled", "startup_failure"):
+    bad_run = {
+        "id": 110,
+        "status": "completed",
+        "conclusion": bad_conclusion,
+        "head_branch": "image-v1.2.0",
+    }
+    with mock.patch.object(crh, "gh_api_json", side_effect=make_gh_mock([pinned_ok_run], [bad_run, pinned_ok_run])):
+        res_bad = crh.check_github_release("owner/repo", "1.0.0", "1.0.0")
+    assert res_bad["ok"] is True and res_bad["status"] == "degraded", (bad_conclusion, res_bad)
+    assert res_bad["errors"] == [], res_bad
+    assert len(res_bad.get("warnings") or []) == 1 and bad_conclusion in res_bad["warnings"][0], res_bad
+
+# Later runs for lower tags (patch or backport) must NOT mask a failed higher unpinned tag
+for masked_runs, label in (
+    (
+        [
+            {"id": 115, "status": "completed", "conclusion": "success", "head_branch": "image-v1.0.1"},
+            {"id": 114, "status": "completed", "conclusion": "failure", "head_branch": "image-v1.1.0"},
+            pinned_ok_run,
+        ],
+        "lower-patch-after-failed-minor",
+    ),
+    (
+        [
+            {"id": 116, "status": "completed", "conclusion": "success", "head_branch": "image-v0.9.1"},
+            {"id": 114, "status": "completed", "conclusion": "failure", "head_branch": "image-v1.1.0"},
+            pinned_ok_run,
+        ],
+        "backport-after-failed-minor",
+    ),
+    (
+        [
+            pinned_ok_run,
+            {"id": 114, "status": "completed", "conclusion": "failure", "head_branch": "image-v1.1.0"},
+        ],
+        "pinned-after-failed-minor",
+    ),
+):
+    rc, rep, summary, out_text, err_text = run_health_main(
+        make_gh_mock([pinned_ok_run], masked_runs), label
+    )
+    assert rc == 0, (label, rc, rep)
+    assert rep["ok"] is True and rep["github"]["status"] == "degraded", (label, rep)
+    assert rep["github"]["latest_unpinned_publish_run"]["id"] == 114, (label, rep)
+    assert rep["github"]["latest_unpinned_publish_run"]["head_branch"] == "image-v1.1.0", (label, rep)
+    assert len(rep["github"]["warnings"]) == 1 and "image-v1.1.0" in rep["github"]["warnings"][0], (label, rep)
+    assert "| GitHub publish & tags | PASS | pinned run `image-v1.0.0`" in summary, (label, summary)
+    assert "| Unpinned publish runs | WARN |" in summary and "image-v1.1.0" in summary, (label, summary)
+
+# 1i. #127: Healthy pinned tag + older or non-publishable (prerelease/build-metadata) failed tag does NOT falsely warn
+for older_runs, label in (
+    (
+        [
+            pinned_ok_run,
+            {"id": 12, "status": "completed", "conclusion": "failure", "head_branch": "image-v0.9.0"},
+        ],
+        "older-after-pinned",
+    ),
+    (
+        [
+            {"id": 102, "status": "completed", "conclusion": "failure", "head_branch": "image-v0.9.0"},
+            pinned_ok_run,
+        ],
+        "older-before-pinned",
+    ),
+    (
+        [
+            {"id": 103, "status": "completed", "conclusion": "failure", "head_branch": "image-v1.0.0-rc.1"},
+            pinned_ok_run,
+        ],
+        "prerelease-of-pinned",
+    ),
+    (
+        [
+            {"id": 104, "status": "completed", "conclusion": "failure", "head_branch": "image-v1.1.0-rc.1"},
+            pinned_ok_run,
+        ],
+        "prerelease-above-pinned",
+    ),
+    (
+        [
+            {"id": 106, "status": "completed", "conclusion": "failure", "head_branch": "image-v1.0.1+b"},
+            pinned_ok_run,
+        ],
+        "build-metadata-above-pinned",
+    ),
+):
+    rc, rep, summary, out_text, err_text = run_health_main(
+        make_gh_mock([pinned_ok_run], older_runs), label
+    )
+    assert rc == 0, (label, rc, rep)
+    assert rep["ok"] is True and rep["github"]["status"] == "ok", (label, rep)
+    assert not rep["github"].get("warnings"), (label, rep)
+    assert rep["github"]["latest_unpinned_publish_run"] is None, (label, rep)
+    assert "| GitHub publish & tags | PASS | pinned run `image-v1.0.0`" in summary, (label, summary)
+    assert "Unpinned publish runs" not in summary, (label, summary)
+    assert err_text == "", (label, err_text)
+
+# 1j. #127: Healthy pinned tag + newer successful (or in-progress) image-v* tag emits no warning
+for newer_ok_runs, expected_unpinned_id, label in (
+    (
+        [
+            {"id": 120, "status": "completed", "conclusion": "success", "head_branch": "image-v1.1.0"},
+            pinned_ok_run,
+        ],
+        120,
+        "newer-success",
+    ),
+    (
+        [
+            {"id": 123, "status": "completed", "conclusion": "success", "head_branch": "image-v1.1.0"},
+            {"id": 119, "status": "completed", "conclusion": "failure", "head_branch": "image-v1.1.0"},
+            pinned_ok_run,
+        ],
+        123,
+        "newer-same-tag-rerun-success",
+    ),
+    (
+        [
+            {"id": 121, "status": "completed", "conclusion": "success", "head_branch": "image-v1.1.1"},
+            {"id": 119, "status": "completed", "conclusion": "failure", "head_branch": "image-v1.1.0"},
+            pinned_ok_run,
+        ],
+        121,
+        "newer-replacement-success",
+    ),
+    (
+        [
+            {"id": 122, "status": "in_progress", "conclusion": None, "head_branch": "image-v1.1.0"},
+            pinned_ok_run,
+        ],
+        122,
+        "newer-in-progress",
+    ),
+):
+    rc, rep, summary, out_text, err_text = run_health_main(
+        make_gh_mock([pinned_ok_run], newer_ok_runs), label
+    )
+    assert rc == 0, (label, rc, rep)
+    assert rep["ok"] is True and rep["github"]["status"] == "ok", (label, rep)
+    assert not rep["github"].get("warnings"), (label, rep)
+    assert rep["github"]["latest_unpinned_publish_run"]["id"] == expected_unpinned_id, (label, rep)
+    assert "| GitHub publish & tags | PASS | pinned run `image-v1.0.0`" in summary, (label, summary)
+    assert "Unpinned publish runs" not in summary, (label, summary)
+    assert err_text == "", (label, err_text)
+
+# 1k. #127: Failed pinned tag still exits non-zero; unpinned API errors & pinned/mixed warnings route cleanly
+pinned_failed_run = {
+    "id": 55,
+    "status": "completed",
+    "conclusion": "failure",
+    "head_branch": "image-v1.0.0",
+    "created_at": "2026-12-30T04:10:14Z",
+    "html_url": "https://github.com/owner/repo/actions/runs/55",
+}
+rc, rep, summary, out_text, err_text = run_health_main(
+    make_gh_mock([pinned_failed_run], [pinned_failed_run]), "pinned-failed"
+)
+assert rc == 1, (rc, rep)
+assert rep["ok"] is False and rep["github"]["ok"] is False and rep["github"]["status"] == "failed", rep
+assert rep["github"]["pinned_publish_run"]["id"] == 55, rep
+assert "| GitHub publish & tags | FAIL |" in summary, summary
+assert "release-health FAILED:" in err_text, err_text
+
+
+def fake_gh_unpinned_500(endpoint):
+    if "workflows/publish.yml/runs" in endpoint:
+        if "branch=" in endpoint:
+            return {"workflow_runs": [pinned_ok_run]}
+        raise crh.GitHubAPIError(endpoint, "HTTP 500 Internal Server Error", status_code=500)
+    return {"ref": f"refs/tags/{endpoint.rsplit('/', 1)[-1]}"}
+
+
+rc, rep, summary, out_text, err_text = run_health_main(fake_gh_unpinned_500, "unpinned-api-500")
+assert rc == 0, (rc, rep)
+assert rep["ok"] is True and rep["github"]["ok"] is True and rep["github"]["status"] == "degraded", rep
+assert rep["github"]["errors"] == [], rep
+assert rep["github"]["latest_unpinned_publish_run"] is None, rep
+assert len(rep["github"].get("warnings") or []) == 1, rep
+assert "| GitHub publish & tags | PASS | pinned run `image-v1.0.0`" in summary, summary
+assert "| Unpinned publish runs | WARN |" in summary, summary
+
+
+# Unpinned 403 rate-limit routes to Unpinned publish runs WARN while keeping pinned row PASS
+def fake_gh_unpinned_403_rl(endpoint):
+    if "workflows/publish.yml/runs" in endpoint:
+        if "branch=" in endpoint:
+            return {"workflow_runs": [pinned_ok_run]}
+        raise crh.GitHubAPIError(
+            endpoint,
+            "HTTP 403 Forbidden",
+            status_code=403,
+            headers={"X-RateLimit-Remaining": "0"},
+        )
+    return {"ref": f"refs/tags/{endpoint.rsplit('/', 1)[-1]}"}
+
+
+rc, rep, summary, out_text, err_text = run_health_main(fake_gh_unpinned_403_rl, "unpinned-api-403-rl")
+assert rc == 0, (rc, rep)
+assert rep["ok"] is True and rep["github"]["status"] == "degraded", rep
+assert rep["github"]["errors"] == [], rep
+assert rep["github"]["latest_unpinned_publish_run"] is None, rep
+assert len(rep["github"]["warnings"]) == 1 and "rate-limited (HTTP 403)" in rep["github"]["warnings"][0], rep
+assert "| GitHub publish & tags | PASS | pinned run `image-v1.0.0`" in summary, summary
+assert "| Unpinned publish runs | WARN |" in summary and "rate-limited (HTTP 403)" in summary, summary
+
+
+# Rate-limited kit-tag lookup routes to GitHub publish & tags WARN (with no Unpinned row)
+def fake_gh_kit_tag_rl(endpoint):
+    if "workflows/publish.yml/runs" in endpoint:
+        return {"workflow_runs": [pinned_ok_run]}
+    if endpoint.endswith("/v1.0.0"):
+        raise crh.GitHubAPIError(
+            endpoint,
+            "HTTP 403 Forbidden",
+            status_code=403,
+            headers={"X-RateLimit-Remaining": "0"},
+        )
+    return {"ref": "refs/tags/image-v1.0.0"}
+
+
+rc, rep, summary, out_text, err_text = run_health_main(fake_gh_kit_tag_rl, "kit-tag-403-rl")
+assert rc == 0, (rc, rep)
+assert rep["ok"] is True and rep["github"]["status"] == "degraded", rep
+assert rep["github"]["tags"]["kit_tag_present"] is None, rep
+assert "| GitHub publish & tags | WARN |" in summary and "kit tag 'v1.0.0'" in summary, summary
+assert "Unpinned publish runs" not in summary, summary
+
+
+# Mixed pinned warning (kit-tag rate-limit) + unpinned warning (newer failed tag) populate distinct WARN rows
+def fake_gh_mixed_warnings(endpoint):
+    if "workflows/publish.yml/runs" in endpoint:
+        if "branch=" in endpoint:
+            return {"workflow_runs": [pinned_ok_run]}
+        return {
+            "workflow_runs": [
+                {"id": 130, "status": "completed", "conclusion": "failure", "head_branch": "image-v1.2.0"},
+                pinned_ok_run,
+            ]
+        }
+    if endpoint.endswith("/v1.0.0"):
+        raise crh.GitHubAPIError(
+            endpoint,
+            "HTTP 403 Forbidden",
+            status_code=403,
+            headers={"X-RateLimit-Remaining": "0"},
+        )
+    return {"ref": "refs/tags/image-v1.0.0"}
+
+
+rc, rep, summary, out_text, err_text = run_health_main(fake_gh_mixed_warnings, "mixed-warnings")
+assert rc == 0, (rc, rep)
+assert rep["ok"] is True and rep["github"]["status"] == "degraded", rep
+assert len(rep["github"]["warnings"]) == 2, rep
+summary_lines = summary.splitlines()
+pinned_row = next(line for line in summary_lines if line.startswith("| GitHub publish & tags |"))
+unpinned_row = next(line for line in summary_lines if line.startswith("| Unpinned publish runs |"))
+assert "| WARN |" in pinned_row and "kit tag 'v1.0.0'" in pinned_row and "image-v1.2.0" not in pinned_row, pinned_row
+assert "| WARN |" in unpinned_row and "image-v1.2.0" in unpinned_row and "kit tag" not in unpinned_row, unpinned_row
 PY
 
 # 2. #116: manage-alert-issue.py (open-issue pagination without label filter, dynamic code fences)
