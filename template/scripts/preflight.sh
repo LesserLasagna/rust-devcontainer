@@ -12,8 +12,10 @@
 #   (scripts/kit-drift; a warning unless KIT_DRIFT=strict).
 #
 # A missing tool is reported, never installed. Exit status 1 on any mismatch.
-# PREFLIGHT_NO_FETCH=1 skips the fetch (an offline container with a warm
-# cache); the offline check still runs.
+# PREFLIGHT_NO_FETCH=1 skips the fetch here (an offline container with a warm
+# cache) and also suppresses host-side fetches in scripts/in-container
+# (including git hooks) unless --force-fetch is passed; the offline check
+# still runs.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
 
@@ -100,6 +102,7 @@ parse_toolchain_components() {
     END {
       if (!found_key) exit 0
       if (!closed) exit 2
+      if (buf ~ /^[[:space:]]*$/) exit 3
       n = split(buf, items, ",")
       count = 0
       for (i = 1; i <= n; i++) {
@@ -112,10 +115,9 @@ parse_toolchain_components() {
         } else {
           exit 2
         }
-        if (item != "") {
-          print item
-          count++
-        }
+        if (item == "") exit 2
+        print item
+        count++
       }
       if (count == 0) exit 2
     }
@@ -135,25 +137,35 @@ else
     *) bad "rustc $channel (rust-toolchain.toml), found: $version" ;;
   esac
   components=()
-  if parsed_components=$(parse_toolchain_components rust-toolchain.toml); then
-    while IFS= read -r component; do
-      [ -n "$component" ] && components+=("$component")
-    done <<<"$parsed_components"
-  else
-    bad 'components in rust-toolchain.toml (declared but could not parse any component)'
-  fi
+  parse_rc=0
+  parsed_components=$(parse_toolchain_components rust-toolchain.toml) || parse_rc=$?
+  case "$parse_rc" in
+    0)
+      while IFS= read -r component; do
+        [ -n "$component" ] && components+=("$component")
+      done <<<"$parsed_components"
+      ;;
+    3)
+      bad 'components in rust-toolchain.toml is empty (components = []); list the required components or omit the key'
+      ;;
+    *)
+      bad 'components in rust-toolchain.toml (declared but could not parse component list)'
+      ;;
+  esac
   installed=$(rustup component list --installed 2>/dev/null)
   host=$(rustc -vV | sed -n 's/^host: //p')
-  for component in "${components[@]}"; do
-    case "$component" in
-      llvm-tools-preview) component=llvm-tools ;;
-    esac
-    if grep -qxF -e "$component" -e "$component-$host" <<<"$installed"; then
-      ok "component $component"
-    else
-      bad "component $component (listed in rust-toolchain.toml, not installed)"
-    fi
-  done
+  if [ "${#components[@]}" -gt 0 ]; then
+    for component in "${components[@]}"; do
+      case "$component" in
+        llvm-tools-preview) component=llvm-tools ;;
+      esac
+      if grep -qxF -e "$component" -e "$component-$host" <<<"$installed"; then
+        ok "component $component"
+      else
+        bad "component $component (listed in rust-toolchain.toml, not installed)"
+      fi
+    done
+  fi
   sysroot=$(rustc --print sysroot)
   if [ -d "$sysroot/lib/rustlib/src/rust/library/core" ]; then
     ok "rust-src at $sysroot/lib/rustlib/src"
@@ -238,19 +250,28 @@ elif command -v cargo >/dev/null 2>&1; then
     ok 'cargo metadata --locked --offline: the workspace resolves with no network'
     if command -v jq >/dev/null 2>&1; then
       if ws_meta=$(cargo metadata --locked --offline --no-deps --format-version 1 2>/dev/null); then
-        mapfile -t ws_members < <(printf '%s\n' "$ws_meta" | jq -r '.packages[].name')
+        ws_members=()
+        while IFS= read -r member; do
+          [ -n "$member" ] && ws_members+=("$member")
+        done < <(printf '%s\n' "$ws_meta" | jq -r '.packages[].name')
         if [ "${#ws_members[@]}" -gt 1 ]; then
           ok "multi-crate workspace (${#ws_members[@]} members): ${ws_members[*]}"
         elif [ "${#ws_members[@]}" -eq 1 ]; then
           ok "workspace member: ${ws_members[0]}"
         fi
-        for pkg in "${packages[@]}"; do
-          if printf '%s\n' "${ws_members[@]}" | grep -qxF -- "$pkg"; then
-            ok "workspace package: $pkg"
-          else
-            bad "workspace package '$pkg' not found (available: ${ws_members[*]})"
+        if [ "${#packages[@]}" -gt 0 ]; then
+          avail='none'
+          if [ "${#ws_members[@]}" -gt 0 ]; then
+            avail=${ws_members[*]}
           fi
-        done
+          for pkg in "${packages[@]}"; do
+            if [ "${#ws_members[@]}" -gt 0 ] && printf '%s\n' "${ws_members[@]}" | grep -qxF -- "$pkg"; then
+              ok "workspace package: $pkg"
+            else
+              bad "workspace package '$pkg' not found (available: $avail)"
+            fi
+          done
+        fi
       fi
     fi
   else

@@ -527,6 +527,70 @@ def github_tag_exists(repo, tag):
     return False
 
 
+def _parse_semver_tuple(version):
+    if not isinstance(version, str):
+        return None
+    cleaned = version.strip()
+    if not SEMVER_RE.match(cleaned):
+        return None
+    major, minor, patch = cleaned.split(".")
+    return (int(major), int(minor), int(patch))
+
+
+def _parse_image_tag_version(tag):
+    if not isinstance(tag, str) or not tag.startswith("image-v"):
+        return None
+    return _parse_semver_tuple(tag[len("image-v") :])
+
+
+def _is_newer_image_tag(tag, pinned_version):
+    candidate = _parse_image_tag_version(tag)
+    pinned = _parse_semver_tuple(pinned_version)
+    if candidate is None or pinned is None:
+        return False
+    return candidate > pinned
+
+
+def _select_latest_unpinned_publish_run(runs, pinned_version):
+    pinned_tuple = _parse_semver_tuple(pinned_version)
+    if pinned_tuple is None:
+        return None
+    newest_by_version = {}
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        ver = _parse_image_tag_version(run.get("head_branch"))
+        if ver is None or ver <= pinned_tuple:
+            continue
+        # GitHub returns workflow runs newest-first; keep only the newest run per tag version.
+        newest_by_version.setdefault(ver, run)
+    if not newest_by_version:
+        return None
+    return newest_by_version[max(newest_by_version)]
+
+
+def _summarize_publish_run(run):
+    return {
+        "id": run.get("id"),
+        "status": run.get("status"),
+        "conclusion": run.get("conclusion"),
+        "head_branch": run.get("head_branch"),
+        "created_at": run.get("created_at"),
+        "html_url": run.get("html_url"),
+    }
+
+
+def _md_code_cell(value):
+    cleaned = str(value).replace("\r", " ").replace("\n", " ").replace("|", r"\|")
+    if "`" not in cleaned:
+        return f"`{cleaned}`"
+    longest = max(len(run) for run in re.findall(r"`+", cleaned))
+    fence = "`" * (longest + 1)
+    if cleaned.startswith("`") or cleaned.endswith("`"):
+        cleaned = f" {cleaned} "
+    return f"{fence}{cleaned}{fence}"
+
+
 def check_github_release(repo, image_version, kit_version=None):
     if not repo:
         return {"ok": False, "status": "failed", "errors": ["could not determine GitHub repository"]}
@@ -535,7 +599,9 @@ def check_github_release(repo, image_version, kit_version=None):
     expected_image_tag = f"image-v{image_version}" if image_version else ""
     errors = []
     warnings = []
-    publish_info = {}
+    pinned_publish_info = {}
+    latest_unpinned_info = None
+    pinned_runs_query_ok = False
     try:
         if expected_image_tag:
             runs_endpoint = (
@@ -545,6 +611,7 @@ def check_github_release(repo, image_version, kit_version=None):
         else:
             runs_endpoint = f"repos/{repo}/actions/workflows/publish.yml/runs?per_page=10"
         runs_data = gh_api_json(runs_endpoint)
+        pinned_runs_query_ok = True
         runs = runs_data.get("workflow_runs") or []
         if expected_image_tag:
             matching_runs = [
@@ -568,14 +635,7 @@ def check_github_release(repo, image_version, kit_version=None):
                 None,
             )
             selected = successful_run or matching_runs[0]
-            publish_info = {
-                "id": selected.get("id"),
-                "status": selected.get("status"),
-                "conclusion": selected.get("conclusion"),
-                "head_branch": selected.get("head_branch"),
-                "created_at": selected.get("created_at"),
-                "html_url": selected.get("html_url"),
-            }
+            pinned_publish_info = _summarize_publish_run(selected)
             if successful_run is None:
                 target = expected_image_tag or "release"
                 if selected.get("status") != "completed":
@@ -600,6 +660,39 @@ def check_github_release(repo, image_version, kit_version=None):
             warnings.append(f"rate-limited (HTTP 403) checking publish.yml runs: {exc}")
         else:
             errors.append(str(exc))
+
+    # Advisory check: inspect the 20 most recent publish.yml runs for strict image-vX.Y.Z tags
+    # SemVer-newer than the pin and surface a failed run for the highest such version as a warning
+    # without failing a healthy pinned release. Skip when the pinned query already failed (e.g. 403).
+    if expected_image_tag and _parse_semver_tuple(image_version) is not None and pinned_runs_query_ok:
+        try:
+            latest_runs_data = gh_api_json(f"repos/{repo}/actions/workflows/publish.yml/runs?per_page=20")
+            latest_runs = latest_runs_data.get("workflow_runs") or []
+            selected_unpinned = _select_latest_unpinned_publish_run(latest_runs, image_version)
+            if selected_unpinned is not None:
+                latest_unpinned_info = _summarize_publish_run(selected_unpinned)
+                if (
+                    selected_unpinned.get("status") == "completed"
+                    and selected_unpinned.get("conclusion") != "success"
+                ):
+                    newest_tag = selected_unpinned.get("head_branch")
+                    warnings.append(
+                        f"newer unpinned publish.yml run #{selected_unpinned.get('id')} for "
+                        f"{newest_tag!r} concluded with {selected_unpinned.get('conclusion')!r} "
+                        f"(pinned: {expected_image_tag!r})"
+                    )
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            subprocess.TimeoutExpired,
+            json.JSONDecodeError,
+            urllib.error.URLError,
+        ) as exc:
+            if _is_github_rate_limit(exc):
+                warnings.append(f"rate-limited (HTTP 403) checking latest unpinned publish.yml runs: {exc}")
+            else:
+                warnings.append(f"could not inspect latest unpinned publish.yml runs: {exc}")
 
     tags_info = {
         "kit_tag": f"v{effective_kit}" if effective_kit else "",
@@ -644,7 +737,8 @@ def check_github_release(repo, image_version, kit_version=None):
         "ok": len(errors) == 0,
         "status": status,
         "repository": repo,
-        "latest_publish_run": publish_info,
+        "pinned_publish_run": pinned_publish_info,
+        "latest_unpinned_publish_run": latest_unpinned_info,
         "tags": tags_info,
         "errors": errors,
     }
@@ -688,22 +782,34 @@ def append_step_summary(report):
             f"| GHCR OCI manifest | PASS | `{manifest.get('media_type', '-')}` ({plats}) |"
         )
     else:
-        lines.append(f"| GHCR OCI manifest | FAIL | `{manifest.get('error', 'unavailable')}` |")
+        lines.append(f"| GHCR OCI manifest | FAIL | {_md_code_cell(manifest.get('error', 'unavailable'))} |")
+
+    gh_warnings = gh.get("warnings") or []
+    unpinned_warnings = [w for w in gh_warnings if "unpinned publish.yml" in w]
+    pinned_warnings = [w for w in gh_warnings if "unpinned publish.yml" not in w]
 
     if gh["status"] == "skipped":
         lines.append("| GitHub publish & tags | SKIP | `--check-github` not set |")
-    elif gh["status"] == "degraded":
+    elif not gh["ok"]:
         lines.append(
-            f"| GitHub publish & tags | WARN | `{'; '.join(gh.get('warnings') or ['rate-limited (HTTP 403)'])}` |"
+            f"| GitHub publish & tags | FAIL | {_md_code_cell('; '.join(gh.get('errors') or []))} |"
         )
-    elif gh["ok"]:
-        run = gh.get("latest_publish_run") or {}
+    elif pinned_warnings or (gh["status"] == "degraded" and not unpinned_warnings):
         lines.append(
-            f"| GitHub publish & tags | PASS | run `{run.get('head_branch', '-')}` "
-            f"(`{run.get('conclusion', '-')}`, `{run.get('created_at', '-')}`) |"
+            f"| GitHub publish & tags | WARN | "
+            f"{_md_code_cell('; '.join(pinned_warnings or ['rate-limited (HTTP 403)']))} |"
         )
     else:
-        lines.append(f"| GitHub publish & tags | FAIL | `{'; '.join(gh.get('errors') or [])}` |")
+        run = gh.get("pinned_publish_run") or {}
+        lines.append(
+            f"| GitHub publish & tags | PASS | pinned run `{run.get('head_branch', '-')}` "
+            f"(`{run.get('conclusion', '-')}`, `{run.get('created_at', '-')}`) |"
+        )
+
+    if unpinned_warnings:
+        lines.append(
+            f"| Unpinned publish runs | WARN | {_md_code_cell('; '.join(unpinned_warnings))} |"
+        )
 
     with target.open("a", encoding="utf-8", newline="\n") as handle:
         handle.write("\n".join(lines) + "\n")
@@ -723,7 +829,7 @@ def parse_args(argv):
     parser.add_argument(
         "--check-github",
         action="store_true",
-        help="Query latest publish.yml run and release tags via gh api (read-only).",
+        help="Query pinned and newer unpinned publish.yml runs and release tags via gh api (read-only).",
     )
     parser.add_argument("--repo", default=None, help="GitHub repository slug (owner/name).")
     parser.add_argument("--output", type=Path, default=None, help="Write JSON report to this path.")
@@ -787,14 +893,23 @@ def main(argv=None):
             if manifest["status"] == "skipped"
             else f"{manifest.get('media_type')} ({','.join(manifest.get('platforms') or [])})"
         )
+        run = github.get("pinned_publish_run") or {}
+        gh_warnings = github.get("warnings") or []
         if github["status"] == "skipped":
             gh_desc = "github=skipped"
         elif github["status"] == "degraded":
-            gh_desc = "github=degraded (HTTP 403 rate-limited)"
-            for warn in github.get("warnings") or []:
+            for warn in gh_warnings:
                 print(f"release-health WARNING: {warn}", file=sys.stderr)
+            if run:
+                gh_desc = (
+                    f"publish={run.get('conclusion')} ({run.get('head_branch')}); "
+                    f"warnings={len(gh_warnings)}"
+                )
+            elif any("rate-limited" in warn for warn in gh_warnings):
+                gh_desc = "github=degraded (HTTP 403 rate-limited)"
+            else:
+                gh_desc = f"github=degraded (warnings={len(gh_warnings)})"
         else:
-            run = github.get("latest_publish_run") or {}
             gh_desc = f"publish={run.get('conclusion')} ({run.get('head_branch')})"
         kit_ver = pins.get("kit_version") or pins["version"]
         ver_label = f"v{kit_ver}" if kit_ver == pins["version"] else f"v{kit_ver} (image v{pins['version']})"
@@ -804,6 +919,8 @@ def main(argv=None):
         )
         return 0
 
+    for warn in github.get("warnings") or []:
+        print(f"release-health WARNING: {warn}", file=sys.stderr)
     failures = []
     failures.extend(pins.get("errors") or [])
     if manifest["status"] == "failed":

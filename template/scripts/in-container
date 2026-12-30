@@ -9,11 +9,14 @@
 # Inside the dev container (RUST_DEVCONTAINER=1): runs COMMAND here, in DIR.
 # On the host: pulls the pinned image if it is missing, runs `cargo fetch
 # --locked` in the `fetch` service (network on, tree read-only) whenever
-# Cargo.lock changed since the last successful fetch into the active cache,
-# then COMMAND in the `gate` service: tree read-only, no network, no
-# capabilities, its own target volume. --network runs COMMAND in the `fetch`
-# service instead (tree read-only, network on), for the few commands that need
-# it (`just audit`). DIR defaults to this checkout; the hooks pass an export.
+# Cargo.lock or the resolved image changed since the last successful fetch
+# into the active cache (skipped when PREFLIGHT_NO_FETCH=1 unless
+# --force-fetch is given; --force-fetch refreshes the cache even when the
+# stamp matches), then COMMAND in the `gate` service: tree read-only, no
+# network, no capabilities, its own target volume. --network runs COMMAND in
+# the `fetch` service instead (tree read-only, network on), for the few
+# commands that need it (`just audit`). DIR defaults to this checkout; the
+# hooks pass an export.
 set -euo pipefail
 top=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -74,9 +77,11 @@ command -v docker >/dev/null 2>&1 || {
 export HOST_UID=${HOST_UID:-$(id -u)} HOST_GID=${HOST_GID:-$(id -g)}
 export RDC_TREE=$tree
 compose=(docker compose --ansi never -f "$top/.devcontainer/compose.yaml")
-for override in "${compose_overrides[@]}"; do
-  compose+=(-f "$override")
-done
+if [ "${#compose_overrides[@]}" -gt 0 ]; then
+  for override in "${compose_overrides[@]}"; do
+    compose+=(-f "$override")
+  done
+fi
 
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -240,10 +245,27 @@ volume_created_at() {
   docker volume inspect --format "$fmt" "$1" 2>/dev/null || true
 }
 
+image_id() {
+  # Build the Go template delimiter without literal double braces so Copier
+  # render checks do not mistake it for unrendered Jinja syntax.
+  local fmt
+  printf -v fmt '%s%s.Id%s%s' '{' '{' '}' '}'
+  docker image inspect --format "$fmt" "$1" 2>/dev/null | head -n1 || true
+}
+
 image=$("${compose[@]}" config --images dev | head -n1)
 if ! docker image inspect "$image" >/dev/null 2>&1; then
   printf 'in-container: pulling %s (first run; a private image needs docker login ghcr.io)...\n' "$image" >&2
   "${compose[@]}" pull dev >&2
+fi
+image_key=
+if [ -n "$image" ]; then
+  resolved_image_id=$(image_id "$image")
+  if [ -n "$resolved_image_id" ]; then
+    image_key="$image $resolved_image_id"
+  else
+    image_key=$image
+  fi
 fi
 
 if [ "$fetch" = 1 ]; then
@@ -253,7 +275,7 @@ if [ "$fetch" = 1 ]; then
   stamp_file=
   need_fetch=1
 
-  if [ -f "$tree/Cargo.lock" ] && lock_sha=$(sha256_file "$tree/Cargo.lock") && [ -n "$lock_sha" ]; then
+  if [ -n "$image_key" ] && [ -f "$tree/Cargo.lock" ] && lock_sha=$(sha256_file "$tree/Cargo.lock") && [ -n "$lock_sha" ]; then
     mount_spec=$(resolve_cargo_mount || true)
     if [ -n "$mount_spec" ]; then
       IFS=$'\t' read -r mount_type mount_target <<<"$mount_spec"
@@ -261,7 +283,7 @@ if [ "$fetch" = 1 ]; then
         bind)
           stamp_file="$mount_target/.rdc-fetch.sha256"
           if [ "$force_fetch" = 0 ] && [ -d "$mount_target/registry" ] && [ -f "$stamp_file" ] \
-            && [ "$(cat "$stamp_file" 2>/dev/null || true)" = "bind $lock_sha" ]; then
+            && [ "$(cat "$stamp_file" 2>/dev/null || true)" = "bind $image_key $lock_sha" ]; then
             need_fetch=0
           fi
           ;;
@@ -269,7 +291,7 @@ if [ "$fetch" = 1 ]; then
           stamp_file=$(volume_stamp_file "$mount_target" || true)
           vol_created=$(volume_created_at "$mount_target")
           if [ "$force_fetch" = 0 ] && [ -n "$vol_created" ] && [ -n "$stamp_file" ] && [ -f "$stamp_file" ] \
-            && [ "$(cat "$stamp_file" 2>/dev/null || true)" = "volume $mount_target $vol_created $lock_sha" ]; then
+            && [ "$(cat "$stamp_file" 2>/dev/null || true)" = "volume $mount_target $vol_created $image_key $lock_sha" ]; then
             need_fetch=0
           fi
           ;;
@@ -279,15 +301,15 @@ if [ "$fetch" = 1 ]; then
 
   if [ "$need_fetch" = 1 ]; then
     if "${compose[@]}" run --rm -T fetch >&2; then
-      if [ -n "$lock_sha" ] && [ -n "$stamp_file" ]; then
+      if [ -n "$image_key" ] && [ -n "$lock_sha" ] && [ -n "$stamp_file" ]; then
         case "$mount_type" in
           bind)
-            write_stamp "$stamp_file" "bind $lock_sha" || true
+            write_stamp "$stamp_file" "bind $image_key $lock_sha" || true
             ;;
           volume)
             vol_created=$(volume_created_at "$mount_target")
             if [ -n "$vol_created" ]; then
-              write_stamp "$stamp_file" "volume $mount_target $vol_created $lock_sha" || true
+              write_stamp "$stamp_file" "volume $mount_target $vol_created $image_key $lock_sha" || true
             fi
             ;;
         esac
@@ -295,6 +317,8 @@ if [ "$fetch" = 1 ]; then
     else
       printf 'in-container: cargo fetch --locked failed; going on with the cache as it is.\n' >&2
     fi
+  else
+    printf 'in-container: skipping cargo fetch --locked (cache stamp matches Cargo.lock and image; pass --force-fetch to refresh)\n' >&2
   fi
 fi
 

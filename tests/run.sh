@@ -128,8 +128,67 @@ setup() {
 core() {
   local good=$work/good bad=$work/bad
   expect preflight 0 'preflight: ready' preflight "$good/scripts/in-container" just preflight
+
+  # Verify resolve_cargo_mount parsed real `docker compose --profile tools config`
+  # output and fetch-skip genuinely fires on both named-volume and bind-mount paths.
+  local expected_image expected_image_id expected_image_key lock_sha vol_stamp
+  local stamp_kind stamp_vol stamp_created stamp_img stamp_img_id stamp_sha stamp_extra
+  expected_image=$(docker compose --ansi never -f "$good/.devcontainer/compose.yaml" config --images dev | head -n1)
+  expected_image_id=$(docker image inspect --format '{{.Id}}' "$expected_image")
+  expected_image_key="$expected_image $expected_image_id"
+  if command -v sha256sum >/dev/null 2>&1; then
+    lock_sha=$(sha256sum "$good/Cargo.lock" | awk '{print $1}')
+  else
+    lock_sha=$(shasum -a 256 "$good/Cargo.lock" | awk '{print $1}')
+  fi
+  vol_stamp="$good/.git/rdc-fetch-$slug-cargo-home.stamp"
+  if [ -f "$vol_stamp" ] \
+    && IFS=' ' read -r stamp_kind stamp_vol stamp_created stamp_img stamp_img_id stamp_sha stamp_extra <"$vol_stamp" \
+    && [ "$stamp_kind" = volume ] && [ "$stamp_vol" = "${slug}-cargo-home" ] \
+    && [ -n "$stamp_created" ] && [ "$stamp_img" = "$expected_image" ] \
+    && [ -n "$expected_image_id" ] && [ "$stamp_img_id" = "$expected_image_id" ] \
+    && [ "$stamp_sha" = "$lock_sha" ] && [ -z "$stamp_extra" ]; then
+    pass in-container-writes-real-compose-volume-stamp
+  else
+    fail in-container-writes-real-compose-volume-stamp \
+      "missing or mismatched $vol_stamp ($(cat "$vol_stamp" 2>/dev/null || printf 'absent'))"
+  fi
+  expect in-container-skips-warm-fetch 0 'in-container: skipping cargo fetch --locked.*--force-fetch' fetch-skip \
+    env GATE_LOCK_WAIT=42 "$good/scripts/in-container" bash -c 'env | grep -qx GATE_LOCK_WAIT=42'
+
+  local ci_cache="$work/ci-cache" ci_override="$work/compose.ci-cache.yaml"
+  mkdir -p "$ci_cache/cargo-home" "$ci_cache/gate-target"
+  cat >"$ci_override" <<EOF
+services:
+  fetch:
+    volumes:
+      - type: bind
+        source: "$ci_cache/cargo-home"
+        target: /cache/cargo
+  gate:
+    volumes:
+      - type: bind
+        source: "$ci_cache/cargo-home"
+        target: /cache/cargo
+        read_only: true
+      - type: bind
+        source: "$ci_cache/gate-target"
+        target: /cache/target
+EOF
+  expect in-container-bind-override-fetch 0 '' fetch-bind-cold \
+    "$good/scripts/in-container" --compose-override "$ci_override" true
+  if [ -f "$ci_cache/cargo-home/.rdc-fetch.sha256" ] \
+    && [ "$(cat "$ci_cache/cargo-home/.rdc-fetch.sha256")" = "bind $expected_image_key $lock_sha" ]; then
+    pass in-container-writes-real-compose-bind-stamp
+  else
+    fail in-container-writes-real-compose-bind-stamp \
+      "missing or mismatched bind stamp ($(cat "$ci_cache/cargo-home/.rdc-fetch.sha256" 2>/dev/null || printf 'absent'))"
+  fi
+  expect in-container-skips-warm-bind-fetch 0 'in-container: skipping cargo fetch --locked.*--force-fetch' fetch-bind-warm \
+    "$good/scripts/in-container" --compose-override "$ci_override" true
+
   expect gate-passes 0 'gate: PASSED, every step ran' gate "$good/scripts/in-container" --no-fetch just gate
-  # GATE_SNAPSHOT=1 must resolve gate's absolute path before cd + exec flock.
+  # GATE_SNAPSHOT=1 must work when gate is invoked via a relative path from a subdir.
   expect gate-snapshot-relative-subdir 0 'check: passed' gate-snapshot-rel \
     "$good/scripts/in-container" --no-fetch bash -c 'cd scripts && GATE_SNAPSHOT=1 ./gate check'
 

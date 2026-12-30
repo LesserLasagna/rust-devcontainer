@@ -396,4 +396,556 @@ with mock.patch.dict(os.environ, {"GH_TOKEN": "gh-secret-direct"}, clear=False),
 assert ghcr_token_auth == [expected_basic], ghcr_token_auth
 PY
 
-printf 'PASS: supply-chain attestation verification CLI and OCI parser verified\n'
+# 6. Unit tests for scripts/verify-merged-index.py (per-arch extraction and merged index assertions)
+merged_tool="$root/scripts/verify-merged-index.py"
+test -f "$merged_tool" || { echo "FAIL: $merged_tool missing" >&2; exit 1; }
+
+python3 - "$merged_tool" "$tmp" <<'PY'
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+tool_path = sys.argv[1]
+tmp_dir = Path(sys.argv[2])
+
+AMD64_IMG = "sha256:" + "1" * 64
+ARM64_IMG = "sha256:" + "2" * 64
+EXTRA_IMG = "sha256:" + "3" * 64
+WRONG_IMG = "sha256:" + "4" * 64
+AMD64_ATT = "sha256:" + "a" * 64
+ARM64_ATT = "sha256:" + "b" * 64
+EXTRA_ATT = "sha256:" + "c" * 64
+BOGUS_REF = "sha256:" + "d" * 64
+
+
+def img_desc(digest, os_name, arch, variant=None, media_type="application/vnd.oci.image.manifest.v1+json"):
+    plat = {"os": os_name, "architecture": arch}
+    if variant is not None:
+        plat["variant"] = variant
+    return {
+        "mediaType": media_type,
+        "digest": digest,
+        "size": 4320,
+        "platform": plat,
+    }
+
+
+def att_desc(
+    digest,
+    subject_digest,
+    os_name="unknown",
+    arch="unknown",
+    ref_type="attestation-manifest",
+):
+    annotations = {}
+    if ref_type is not None:
+        annotations["vnd.docker.reference.type"] = ref_type
+    if subject_digest is not None:
+        annotations["vnd.docker.reference.digest"] = subject_digest
+    return {
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "digest": digest,
+        "size": 1113,
+        "platform": {"os": os_name, "architecture": arch},
+        "annotations": annotations,
+    }
+
+
+def make_index(manifests):
+    return {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": manifests,
+    }
+
+
+def run_cli(args, payload=None):
+    return subprocess.run(
+        [sys.executable, tool_path, *args],
+        input=json.dumps(payload) if payload is not None else None,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+expect_two = [
+    "--expect",
+    f"linux/amd64={AMD64_IMG}",
+    "--expect",
+    f"linux/arm64={ARM64_IMG}",
+]
+
+# 6a. Valid 2-arch + 2-attestation merged index passes (stdin, --index-file, and --json)
+valid_index = make_index(
+    [
+        img_desc(AMD64_IMG, "linux", "amd64"),
+        img_desc(ARM64_IMG, "linux", "arm64"),
+        att_desc(AMD64_ATT, AMD64_IMG),
+        att_desc(ARM64_ATT, ARM64_IMG),
+    ]
+)
+res = run_cli(expect_two, payload=valid_index)
+assert res.returncode == 0, f"expected valid index to pass: {res.stdout}\n{res.stderr}"
+assert "merged-index check OK" in res.stdout, res.stdout
+
+valid_path = tmp_dir / "valid-merged-index.json"
+valid_path.write_text(json.dumps(valid_index), encoding="utf-8")
+res_json = run_cli(["--index-file", str(valid_path), *expect_two, "--json"])
+assert res_json.returncode == 0, res_json.stderr
+parsed = json.loads(res_json.stdout)
+assert parsed["ok"] is True, parsed
+assert parsed["platforms"] == {"linux/amd64": AMD64_IMG, "linux/arm64": ARM64_IMG}, parsed
+assert parsed["attestations"] == {"linux/amd64": AMD64_ATT, "linux/arm64": ARM64_ATT}, parsed
+assert parsed["errors"] == [], parsed
+
+# 6b. linux/arm64/v8 normalizes to linux/arm64
+arm64_v8_index = make_index(
+    [
+        img_desc(AMD64_IMG, "linux", "amd64"),
+        img_desc(ARM64_IMG, "linux", "arm64", variant="v8"),
+        att_desc(AMD64_ATT, AMD64_IMG),
+        att_desc(ARM64_ATT, ARM64_IMG),
+    ]
+)
+res_v8 = run_cli(expect_two, payload=arm64_v8_index)
+assert res_v8.returncode == 0, res_v8.stderr
+
+# 6c. --extract-image-digest succeeds on valid per-arch indexes and rejects invalid ones
+per_arch_amd64 = make_index([img_desc(AMD64_IMG, "linux", "amd64"), att_desc(AMD64_ATT, AMD64_IMG)])
+ext_amd64 = run_cli(["--extract-image-digest", "--platform", "linux/amd64"], payload=per_arch_amd64)
+assert ext_amd64.returncode == 0, ext_amd64.stderr
+assert ext_amd64.stdout.strip() == AMD64_IMG, ext_amd64.stdout
+
+per_arch_arm64 = make_index(
+    [img_desc(ARM64_IMG, "linux", "arm64", variant="v8"), att_desc(ARM64_ATT, ARM64_IMG)]
+)
+ext_arm64 = run_cli(["--extract-image-digest", "--platform", "linux/arm64"], payload=per_arch_arm64)
+assert ext_arm64.returncode == 0, ext_arm64.stderr
+assert ext_arm64.stdout.strip() == ARM64_IMG, ext_arm64.stdout
+
+ext_missing_att = run_cli(
+    ["--extract-image-digest", "--platform", "linux/amd64"],
+    payload=make_index([img_desc(AMD64_IMG, "linux", "amd64")]),
+)
+assert ext_missing_att.returncode == 1, ext_missing_att.stdout
+assert "missing attestation manifest" in ext_missing_att.stderr, ext_missing_att.stderr
+
+ext_wrong_plat = run_cli(["--extract-image-digest", "--platform", "linux/amd64"], payload=per_arch_arm64)
+assert ext_wrong_plat.returncode == 1, ext_wrong_plat.stdout
+assert "missing image manifest for platform linux/amd64" in ext_wrong_plat.stderr, ext_wrong_plat.stderr
+
+# 6d. Negative merged-index cases (asserting every required error substring)
+missing_mt_desc = img_desc(AMD64_IMG, "linux", "amd64")
+del missing_mt_desc["mediaType"]
+
+missing_att_mt_desc = att_desc(AMD64_ATT, AMD64_IMG)
+del missing_att_mt_desc["mediaType"]
+
+missing_index_mt = make_index(valid_index["manifests"])
+del missing_index_mt["mediaType"]
+
+wrong_index_mt = make_index(valid_index["manifests"])
+wrong_index_mt["mediaType"] = "application/vnd.oci.image.manifest.v1+json"
+
+missing_schema = make_index(valid_index["manifests"])
+del missing_schema["schemaVersion"]
+
+wrong_schema = make_index(valid_index["manifests"])
+wrong_schema["schemaVersion"] = 1
+
+bool_schema = make_index(valid_index["manifests"])
+bool_schema["schemaVersion"] = True
+
+negative_cases = [
+    (
+        "missing linux/arm64 manifest",
+        make_index([img_desc(AMD64_IMG, "linux", "amd64"), att_desc(AMD64_ATT, AMD64_IMG)]),
+        ("missing image manifest for platform linux/arm64", "missing attestation manifest for platform linux/arm64"),
+    ),
+    (
+        "extra unexpected platform manifest",
+        make_index(
+            [
+                img_desc(AMD64_IMG, "linux", "amd64"),
+                img_desc(ARM64_IMG, "linux", "arm64"),
+                img_desc(EXTRA_IMG, "linux", "arm", variant="v7"),
+                att_desc(AMD64_ATT, AMD64_IMG),
+                att_desc(ARM64_ATT, ARM64_IMG),
+            ]
+        ),
+        ("unexpected image manifest for platform linux/arm/v7",),
+    ),
+    (
+        "per-arch image digest mismatch",
+        make_index(
+            [
+                img_desc(WRONG_IMG, "linux", "amd64"),
+                img_desc(ARM64_IMG, "linux", "arm64"),
+                att_desc(AMD64_ATT, WRONG_IMG),
+                att_desc(ARM64_ATT, ARM64_IMG),
+            ]
+        ),
+        ("image manifest digest mismatch for platform linux/amd64",),
+    ),
+    (
+        "missing attestation manifest for one platform",
+        make_index(
+            [
+                img_desc(AMD64_IMG, "linux", "amd64"),
+                img_desc(ARM64_IMG, "linux", "arm64"),
+                att_desc(AMD64_ATT, AMD64_IMG),
+            ]
+        ),
+        ("missing attestation manifest for platform linux/arm64",),
+    ),
+    (
+        "attestation manifest with unknown vnd.docker.reference.digest",
+        make_index(
+            [
+                img_desc(AMD64_IMG, "linux", "amd64"),
+                img_desc(ARM64_IMG, "linux", "arm64"),
+                att_desc(AMD64_ATT, AMD64_IMG),
+                att_desc(ARM64_ATT, BOGUS_REF),
+            ]
+        ),
+        ("references unexpected subject digest", "missing attestation manifest for platform linux/arm64"),
+    ),
+    (
+        "attestation manifest pointing at the wrong platform digest",
+        make_index(
+            [
+                img_desc(AMD64_IMG, "linux", "amd64"),
+                img_desc(ARM64_IMG, "linux", "arm64"),
+                att_desc(AMD64_ATT, AMD64_IMG),
+                att_desc(ARM64_ATT, AMD64_IMG),
+            ]
+        ),
+        (
+            "duplicate attestation manifests for platform linux/amd64",
+            "missing attestation manifest for platform linux/arm64",
+        ),
+    ),
+    (
+        "duplicate attestation manifests for one platform",
+        make_index(
+            [
+                img_desc(AMD64_IMG, "linux", "amd64"),
+                img_desc(ARM64_IMG, "linux", "arm64"),
+                att_desc(AMD64_ATT, AMD64_IMG),
+                att_desc(EXTRA_ATT, AMD64_IMG),
+                att_desc(ARM64_ATT, ARM64_IMG),
+            ]
+        ),
+        ("duplicate attestation manifests for platform linux/amd64",),
+    ),
+    (
+        "duplicate image manifests for same platform",
+        make_index(
+            [
+                img_desc(AMD64_IMG, "linux", "amd64"),
+                img_desc(ARM64_IMG, "linux", "arm64"),
+                img_desc(EXTRA_IMG, "linux", "arm64", variant="v8"),
+                att_desc(AMD64_ATT, AMD64_IMG),
+                att_desc(ARM64_ATT, ARM64_IMG),
+            ]
+        ),
+        ("duplicate image manifest for platform linux/arm64",),
+    ),
+    (
+        "attestation manifest with non-unknown platform",
+        make_index(
+            [
+                img_desc(AMD64_IMG, "linux", "amd64"),
+                img_desc(ARM64_IMG, "linux", "arm64"),
+                att_desc(AMD64_ATT, AMD64_IMG, os_name="linux", arch="amd64"),
+                att_desc(ARM64_ATT, ARM64_IMG),
+            ]
+        ),
+        ("must declare platform unknown/unknown",),
+    ),
+    (
+        "unknown/unknown entry without attestation-manifest reference type",
+        make_index(
+            [
+                img_desc(AMD64_IMG, "linux", "amd64"),
+                img_desc(ARM64_IMG, "linux", "arm64"),
+                att_desc(AMD64_ATT, AMD64_IMG, ref_type=None),
+                att_desc(ARM64_ATT, ARM64_IMG),
+            ]
+        ),
+        ("unexpected vnd.docker.reference.type",),
+    ),
+    (
+        "unflattened nested OCI index inside manifests",
+        make_index(
+            [
+                img_desc(
+                    AMD64_IMG,
+                    "linux",
+                    "amd64",
+                    media_type="application/vnd.oci.image.index.v1+json",
+                ),
+                img_desc(ARM64_IMG, "linux", "arm64"),
+                att_desc(AMD64_ATT, AMD64_IMG),
+                att_desc(ARM64_ATT, ARM64_IMG),
+            ]
+        ),
+        ("unsupported mediaType",),
+    ),
+    (
+        "missing image descriptor mediaType",
+        make_index(
+            [
+                missing_mt_desc,
+                img_desc(ARM64_IMG, "linux", "arm64"),
+                att_desc(AMD64_ATT, AMD64_IMG),
+                att_desc(ARM64_ATT, ARM64_IMG),
+            ]
+        ),
+        ("unsupported mediaType", "missing image manifest for platform linux/amd64"),
+    ),
+    (
+        "missing attestation descriptor mediaType",
+        make_index(
+            [
+                img_desc(AMD64_IMG, "linux", "amd64"),
+                img_desc(ARM64_IMG, "linux", "arm64"),
+                missing_att_mt_desc,
+                att_desc(ARM64_ATT, ARM64_IMG),
+            ]
+        ),
+        ("unsupported mediaType", "missing attestation manifest for platform linux/amd64"),
+    ),
+    (
+        "missing index mediaType",
+        missing_index_mt,
+        ("expected OCI image index mediaType",),
+    ),
+    (
+        "invalid index mediaType with valid manifests list",
+        wrong_index_mt,
+        ("expected OCI image index mediaType",),
+    ),
+    (
+        "missing index schemaVersion",
+        missing_schema,
+        ("expected OCI index schemaVersion 2",),
+    ),
+    (
+        "invalid index schemaVersion 1",
+        wrong_schema,
+        ("expected OCI index schemaVersion 2",),
+    ),
+    (
+        "boolean index schemaVersion",
+        bool_schema,
+        ("expected OCI index schemaVersion 2",),
+    ),
+    (
+        "single image manifest instead of OCI index",
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "layers": [],
+        },
+        ("expected OCI image index mediaType", "missing manifests list"),
+    ),
+]
+
+for label, bad_doc, expected_errs in negative_cases:
+    bad_res = run_cli([*expect_two, "--json"], payload=bad_doc)
+    assert bad_res.returncode == 1, f"{label}: expected exit 1, got {bad_res.returncode} ({bad_res.stderr})"
+    bad_report = json.loads(bad_res.stdout)
+    assert bad_report["ok"] is False, f"{label}: {bad_report}"
+    joined = "\n".join(bad_report["errors"])
+    for expected_err in expected_errs:
+        assert expected_err in joined, f"{label}: expected {expected_err!r} in {bad_report['errors']}"
+
+# 6e. Text-mode (non---json) failure path used by publish.yml
+text_fail_doc = make_index([img_desc(AMD64_IMG, "linux", "amd64"), att_desc(AMD64_ATT, AMD64_IMG)])
+text_fail_res = run_cli(expect_two, payload=text_fail_doc)
+assert text_fail_res.returncode == 1, f"expected text-mode exit 1, got {text_fail_res.returncode}"
+assert text_fail_res.stdout == "", f"expected empty stdout on text-mode failure, got {text_fail_res.stdout!r}"
+assert "verify-merged-index: missing image manifest for platform linux/arm64" in text_fail_res.stderr, text_fail_res.stderr
+assert "merged-index check FAILED:" in text_fail_res.stderr, text_fail_res.stderr
+
+# 6f. Per-platform attestation manifest predicate checks (--attestation + --require-provenance/--require-sbom)
+def write_att_file(name, subject_digest, predicate_types, schema_version=2, media_type="application/vnd.oci.image.manifest.v1+json"):
+    doc = {
+        "layers": [
+            {
+                "mediaType": "application/vnd.in-toto+json",
+                "digest": f"sha256:{str(idx) * 64}",
+                "size": 512,
+                "annotations": {"in-toto.io/predicate-type": pred},
+            }
+            for idx, pred in enumerate(predicate_types, 1)
+        ],
+    }
+    if schema_version is not None:
+        doc["schemaVersion"] = schema_version
+    if media_type is not None:
+        doc["mediaType"] = media_type
+    if subject_digest is not None:
+        doc["subject"] = {
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": subject_digest,
+            "size": 4320,
+        }
+    p = tmp_dir / name
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    return str(p)
+
+
+SLSA_V1 = "https://slsa.dev/provenance/v1"
+SPDX_DOC = "https://spdx.dev/Document"
+
+att_amd64_both = write_att_file("att-amd64-both.json", AMD64_IMG, [SLSA_V1, SPDX_DOC])
+att_arm64_both = write_att_file("att-arm64-both.json", ARM64_IMG, [SLSA_V1, SPDX_DOC])
+att_arm64_prov_only = write_att_file("att-arm64-prov-only.json", ARM64_IMG, [SLSA_V1])
+att_arm64_empty = write_att_file("att-arm64-empty.json", ARM64_IMG, [])
+att_amd64_sbom_only = write_att_file("att-amd64-sbom-only.json", AMD64_IMG, [SPDX_DOC])
+att_arm64_sbom_only = write_att_file("att-arm64-sbom-only.json", ARM64_IMG, [SPDX_DOC])
+att_arm64_wrong_subj = write_att_file("att-arm64-wrong-subj.json", AMD64_IMG, [SLSA_V1, SPDX_DOC])
+att_arm64_no_mt = write_att_file("att-arm64-no-mt.json", ARM64_IMG, [SLSA_V1, SPDX_DOC], media_type=None)
+
+# Both platforms carry SLSA + SPDX: passes in text mode and --json mode
+both_ok = run_cli(
+    [
+        *expect_two,
+        "--attestation",
+        f"{AMD64_ATT}={att_amd64_both}",
+        "--attestation",
+        f"{ARM64_ATT}={att_arm64_both}",
+        "--require-provenance",
+        "--require-sbom",
+    ],
+    payload=valid_index,
+)
+assert both_ok.returncode == 0, both_ok.stderr
+assert "merged-index check OK" in both_ok.stdout, both_ok.stdout
+assert SLSA_V1 in both_ok.stdout and SPDX_DOC in both_ok.stdout, both_ok.stdout
+
+both_ok_json = run_cli(
+    [
+        *expect_two,
+        "--attestation",
+        f"{AMD64_ATT}={att_amd64_both}",
+        "--attestation",
+        f"{ARM64_ATT}={att_arm64_both}",
+        "--require-provenance",
+        "--require-sbom",
+        "--json",
+    ],
+    payload=valid_index,
+)
+assert both_ok_json.returncode == 0, both_ok_json.stderr
+both_parsed = json.loads(both_ok_json.stdout)
+assert both_parsed["ok"] is True, both_parsed
+assert both_parsed["predicates"] == {
+    "linux/amd64": [SLSA_V1, SPDX_DOC],
+    "linux/arm64": [SLSA_V1, SPDX_DOC],
+}, both_parsed
+
+# Per-platform negative cases (must fail even when the other platform has both)
+att_negative_cases = [
+    (
+        "arm64 missing SBOM while amd64 has both",
+        [
+            "--attestation",
+            f"{AMD64_ATT}={att_amd64_both}",
+            "--attestation",
+            f"{ARM64_ATT}={att_arm64_prov_only}",
+            "--require-provenance",
+            "--require-sbom",
+        ],
+        ("platform linux/arm64 attestation manifest", "missing SBOM predicate"),
+    ),
+    (
+        "arm64 has empty layers while amd64 has both",
+        [
+            "--attestation",
+            f"{AMD64_ATT}={att_amd64_both}",
+            "--attestation",
+            f"{ARM64_ATT}={att_arm64_empty}",
+            "--require-provenance",
+            "--require-sbom",
+        ],
+        ("missing SLSA provenance predicate", "missing SBOM predicate"),
+    ),
+    (
+        "SLSA provenance missing on every platform while SBOMs are present",
+        [
+            "--attestation",
+            f"{AMD64_ATT}={att_amd64_sbom_only}",
+            "--attestation",
+            f"{ARM64_ATT}={att_arm64_sbom_only}",
+            "--require-provenance",
+            "--require-sbom",
+        ],
+        (
+            f"platform linux/amd64 attestation manifest {AMD64_ATT} is missing SLSA provenance predicate",
+            f"platform linux/arm64 attestation manifest {ARM64_ATT} is missing SLSA provenance predicate",
+        ),
+    ),
+    (
+        "missing attestation payload file for arm64",
+        [
+            "--attestation",
+            f"{AMD64_ATT}={att_amd64_both}",
+            "--require-provenance",
+            "--require-sbom",
+        ],
+        ("missing attestation manifest payload for platform linux/arm64",),
+    ),
+    (
+        "attestation manifest subject.digest mismatch",
+        [
+            "--attestation",
+            f"{AMD64_ATT}={att_amd64_both}",
+            "--attestation",
+            f"{ARM64_ATT}={att_arm64_wrong_subj}",
+            "--require-provenance",
+            "--require-sbom",
+        ],
+        ("subject.digest mismatch",),
+    ),
+    (
+        "attestation manifest missing mediaType",
+        [
+            "--attestation",
+            f"{AMD64_ATT}={att_amd64_both}",
+            "--attestation",
+            f"{ARM64_ATT}={att_arm64_no_mt}",
+            "--require-provenance",
+            "--require-sbom",
+        ],
+        ("unsupported mediaType",),
+    ),
+]
+
+for label, extra_args, expected_errs in att_negative_cases:
+    # Exercise text-mode failure output directly (exact path used in publish.yml)
+    att_res = run_cli([*expect_two, *extra_args], payload=valid_index)
+    assert att_res.returncode == 1, f"{label}: expected exit 1, got {att_res.returncode} ({att_res.stdout})"
+    assert att_res.stdout == "", f"{label}: expected empty stdout, got {att_res.stdout!r}"
+    assert "merged-index check FAILED:" in att_res.stderr, f"{label}: {att_res.stderr}"
+    for expected_err in expected_errs:
+        assert expected_err in att_res.stderr, f"{label}: expected {expected_err!r} in {att_res.stderr}"
+
+# 6g. Invalid CLI usage exits 2
+assert run_cli([], payload=valid_index).returncode == 2
+assert run_cli(["--expect", "linux/amd64=not-a-digest"], payload=valid_index).returncode == 2
+assert run_cli(["--extract-image-digest", "--platform", "linux/amd64", *expect_two], payload=valid_index).returncode == 2
+assert run_cli([*expect_two, "--require-provenance"], payload=valid_index).returncode == 2
+assert run_cli([*expect_two, "--require-sbom"], payload=valid_index).returncode == 2
+assert run_cli([*expect_two, "--attestation", "not-a-pair"], payload=valid_index).returncode == 2
+assert run_cli(
+    ["--extract-image-digest", "--platform", "linux/amd64", "--require-provenance"],
+    payload=per_arch_amd64,
+).returncode == 2
+PY
+
+printf 'PASS: supply-chain attestation verification CLI, OCI parser, and merged-index verifier verified\n'

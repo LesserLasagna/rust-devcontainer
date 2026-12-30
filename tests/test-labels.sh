@@ -398,10 +398,15 @@ assert_pr_labels "tools -> area: template" \
   --title 'chore(template): pin copier image' \
   --files tools/copier/Dockerfile
 
-assert_pr_labels "examples, CONTRIBUTING.md, SECURITY.md -> area: docs" \
+assert_pr_labels "examples, CONTRIBUTING.md, CODE_OF_CONDUCT.md, SECURITY.md -> area: docs" \
   '["area: docs", "type: docs"]' \
   --title 'docs: add contributor and example guides' \
-  --files examples/claude-stop-hook/README.md CONTRIBUTING.md SECURITY.md
+  --files examples/claude-stop-hook/README.md CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md
+
+assert_pr_labels "CODE_OF_CONDUCT.md -> area: docs" \
+  '["area: docs", "type: docs"]' \
+  --title 'docs(community): add CODE_OF_CONDUCT.md' \
+  --files CODE_OF_CONDUCT.md
 
 assert_pr_labels "unknown prefix fallback" \
   '[]' \
