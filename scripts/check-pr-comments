@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""Check a GitHub PR for unresolved review threads and CHANGES_REQUESTED reviews."""
+
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+GRAPHQL_QUERY = """
+query($owner: String!, $name: String!, $pr: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $pr) {
+      number
+      title
+      url
+      reviewThreads(first: 100, after: $after) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          isResolved
+          isOutdated
+          path
+          line
+          originalLine
+          comments(first: 10) {
+            nodes {
+              author {
+                login
+              }
+              body
+              url
+            }
+          }
+        }
+      }
+      latestReviews(first: 100) {
+        nodes {
+          state
+          author {
+            login
+          }
+          body
+          url
+        }
+      }
+    }
+  }
+}
+""".strip()
+
+
+def collapse_excerpt(text, limit=160):
+    collapsed = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 3].rstrip() + "..."
+
+
+def extract_nodes(container):
+    if isinstance(container, list):
+        return container
+    if isinstance(container, dict):
+        nodes = container.get("nodes")
+        if isinstance(nodes, list):
+            return nodes
+    return []
+
+
+def author_login(entry):
+    author = entry.get("author") if isinstance(entry, dict) else None
+    if isinstance(author, dict) and author.get("login"):
+        return str(author["login"])
+    return "unknown"
+
+
+def resolve_repo(repo_arg):
+    raw = (repo_arg or "").strip()
+    if not raw:
+        proc = subprocess.run(
+            ["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip()
+            raise RuntimeError(f"failed to resolve repository via gh: {detail}")
+        raw = proc.stdout.strip()
+    if "/" not in raw:
+        raise ValueError(f"invalid --repo value {raw!r}; expected OWNER/NAME")
+    owner, name = raw.split("/", 1)
+    if not owner or not name:
+        raise ValueError(f"invalid --repo value {raw!r}; expected OWNER/NAME")
+    return owner, name
+
+
+def run_graphql_page(owner, name, pr_number, after=None):
+    cmd = [
+        "gh",
+        "api",
+        "graphql",
+        "-f",
+        f"query={GRAPHQL_QUERY}",
+        "-F",
+        f"owner={owner}",
+        "-F",
+        f"name={name}",
+        "-F",
+        f"pr={pr_number}",
+    ]
+    if after:
+        cmd.extend(["-F", f"after={after}"])
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise RuntimeError(f"gh api graphql failed: {detail}")
+    payload = json.loads(proc.stdout)
+    if payload.get("errors"):
+        messages = "; ".join(str(err.get("message", err)) for err in payload["errors"])
+        raise RuntimeError(f"GitHub GraphQL error: {messages}")
+    return payload
+
+
+def unwrap_pull_request(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("input JSON must be an object")
+    if "data" in payload:
+        repo = (payload.get("data") or {}).get("repository") or {}
+        pr = repo.get("pullRequest")
+    elif "pullRequest" in payload:
+        pr = payload.get("pullRequest")
+    else:
+        pr = payload
+    if not isinstance(pr, dict):
+        raise RuntimeError("pull request not found in GraphQL response")
+    return pr
+
+
+def fetch_pull_request(owner, name, pr_number):
+    first_payload = run_graphql_page(owner, name, pr_number)
+    pr = unwrap_pull_request(first_payload)
+    threads_block = pr.get("reviewThreads") or {}
+    all_threads = list(extract_nodes(threads_block))
+    page_info = threads_block.get("pageInfo") or {}
+    while page_info.get("hasNextPage") and page_info.get("endCursor"):
+        next_payload = run_graphql_page(owner, name, pr_number, after=page_info["endCursor"])
+        next_pr = unwrap_pull_request(next_payload)
+        next_block = next_pr.get("reviewThreads") or {}
+        all_threads.extend(extract_nodes(next_block))
+        page_info = next_block.get("pageInfo") or {}
+    pr["reviewThreads"] = {"nodes": all_threads}
+    return pr
+
+
+def summarize_thread(thread):
+    comments = extract_nodes(thread.get("comments"))
+    first_comment = comments[0] if comments and isinstance(comments[0], dict) else {}
+    line = thread.get("line")
+    if line is None:
+        line = thread.get("originalLine")
+    return {
+        "path": str(thread.get("path") or "(general)"),
+        "line": line,
+        "author": author_login(first_comment),
+        "body": collapse_excerpt(first_comment.get("body", "")),
+        "url": str(first_comment.get("url") or ""),
+    }
+
+
+def summarize_review(review):
+    return {
+        "author": author_login(review),
+        "state": str(review.get("state") or ""),
+        "body": collapse_excerpt(review.get("body", "")),
+        "url": str(review.get("url") or ""),
+    }
+
+
+def evaluate_pr_comments(pr_data):
+    unresolved = []
+    for thread in extract_nodes(pr_data.get("reviewThreads")):
+        if not isinstance(thread, dict):
+            continue
+        if thread.get("isResolved") or thread.get("isOutdated"):
+            continue
+        unresolved.append(summarize_thread(thread))
+
+    changes_requested = []
+    for review in extract_nodes(pr_data.get("latestReviews")):
+        if not isinstance(review, dict):
+            continue
+        if str(review.get("state", "")).upper() == "CHANGES_REQUESTED":
+            changes_requested.append(summarize_review(review))
+
+    passed = not unresolved and not changes_requested
+    return {
+        "status": "pass" if passed else "fail",
+        "pr": pr_data.get("number"),
+        "url": pr_data.get("url", ""),
+        "unresolved_count": len(unresolved),
+        "changes_requested_count": len(changes_requested),
+        "unresolved_threads": unresolved,
+        "changes_requested": changes_requested,
+    }
+
+
+def format_text_report(result):
+    pr_label = f"PR #{result['pr']}" if result.get("pr") is not None else "PR"
+    if result["status"] == "pass":
+        return (
+            f"check-pr-comments OK: {pr_label} has 0 unresolved active review "
+            f"threads and 0 CHANGES_REQUESTED reviews."
+        )
+
+    lines = [
+        f"check-pr-comments FAILED: {pr_label} has "
+        f"{result['unresolved_count']} unresolved active review thread(s) and "
+        f"{result['changes_requested_count']} CHANGES_REQUESTED review(s)."
+    ]
+    if result["unresolved_threads"]:
+        lines.append("Unresolved active review threads:")
+        for idx, item in enumerate(result["unresolved_threads"], 1):
+            loc = f"{item['path']}:{item['line']}" if item["line"] is not None else item["path"]
+            lines.append(f"  {idx}. {loc} (@{item['author']}): {item['body']}")
+    if result["changes_requested"]:
+        lines.append("CHANGES_REQUESTED reviews:")
+        for idx, item in enumerate(result["changes_requested"], 1):
+            excerpt = f": {item['body']}" if item["body"] else ""
+            lines.append(f"  {idx}. @{item['author']} ({item['state']}){excerpt}")
+    return "\n".join(lines)
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        description=(
+            "Verify a GitHub PR has no unresolved active review threads "
+            "and no CHANGES_REQUESTED reviews."
+        ),
+    )
+    parser.add_argument(
+        "--pr",
+        type=int,
+        default=None,
+        help="Pull request number to check (required unless --input-json is used).",
+    )
+    parser.add_argument(
+        "--repo",
+        default="",
+        help="Target GitHub repository in OWNER/NAME form (defaults to current gh repo).",
+    )
+    parser.add_argument(
+        "--input-json",
+        type=Path,
+        default=None,
+        help="Read GraphQL or pullRequest JSON fixture from a local file (offline mode).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.input_json is not None:
+        payload = json.loads(args.input_json.read_text(encoding="utf-8"))
+        pr_data = unwrap_pull_request(payload)
+    else:
+        if args.pr is None or args.pr <= 0:
+            raise ValueError("--pr <positive integer> is required unless --input-json is set")
+        owner, name = resolve_repo(args.repo)
+        pr_data = fetch_pull_request(owner, name, args.pr)
+
+    result = evaluate_pr_comments(pr_data)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(format_text_report(result))
+    return 0 if result["status"] == "pass" else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as error:
+        print(f"check-pr-comments: {error}", file=sys.stderr)
+        sys.exit(1)

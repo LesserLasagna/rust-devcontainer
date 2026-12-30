@@ -42,5 +42,6 @@ tests/test-supply-chain.sh
 tests/test-workspace-dx.sh
 tests/test-contract.sh
 tests/test-checkers.sh
+tests/test-pr-comments.sh
 python3 scripts/check-factory-spec.py
 scripts/test-build-wiki

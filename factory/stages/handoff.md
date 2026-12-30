@@ -19,7 +19,11 @@ Deliver the approved branch cleanly onto `main` and close out board state.
    - `Automated PR review`
    - `CodeQL` (`Analyze (actions)`, `Analyze (python)`, `CodeQL`)
 4. Address any valid review findings (including findings posted on the PR by the
-   Claude Opus `/lean-review` pass), re-verify affected checks, and squash-merge
-   only once `gates.verification_and_review` returns `approved`.
+   Claude Opus `/lean-review` pass or human reviewers; Factory PR Auto-fix also
+   routes new review comments back to the PR-owning agent), resolve addressed
+   review threads, and run `scripts/check-pr-comments --pr <number>` to verify
+   0 unresolved active review threads and 0 `CHANGES_REQUESTED` reviews remain.
+   Re-verify affected checks and squash-merge only once
+   `gates.verification_and_review` returns `approved`.
 5. Confirm the linked issue closed, delete the merged feature branch, verify
    `scripts/audit-labels --all-open` passes, and move board state to `stage:done`.
