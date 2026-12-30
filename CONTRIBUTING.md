@@ -35,12 +35,13 @@ including `config/`, `docs/`, `factory/`, and `tools/copier/`.
 - **Digest pinning and release age:** Pin every container base/linter image by
   `sha256` digest and record downloaded binaries with `AMD64` + `ARM64` SHA-256
   checksums in `image/tools.lock`, observing the seven-day release-age rule.
-- **Protected files:** Do **not** edit `.github/workflows/publish.yml` or
-  `.factory/readiness-report.json` (and do not push `image-v*` release tags)
+- **Protected files:** Do **not** edit `.github/workflows/publish.yml`,
+  `.factory/readiness-report.json`, `.factory/hooks/protect-critical-files.sh`,
+  or `.factory/settings.json` (and do not push `image-v*` release tags)
   during routine development without explicit maintainer authorization. A
   Factory agent `PreToolUse` hook (`.factory/hooks/protect-critical-files.sh`,
   registered in `.factory/settings.json`) blocks agent `Edit`/`Create`/`Write`
-  tool calls on those paths unless `RDC_ALLOW_PROTECTED_EDIT=1` is explicitly
+  tool calls on those four paths unless `RDC_ALLOW_PROTECTED_EDIT=1` is explicitly
   set; it does not block human editor edits or direct shell/Git commands.
   For intentional releases, follow the
   [maintainer release workflow](README.md#releasing-the-kit-maintainer).
@@ -62,9 +63,16 @@ Run commands from the repository root.
    `./scripts/run-pr-checks.sh` and `python3 scripts/check-release-health.py`.
    A lightweight maintainer dev container also exists under `.devcontainer/`
    (distinct from `template/.devcontainer/`), preinstalled with `bash`, `curl`,
-   `git`, `jq`, `python3`, and `shellcheck` to run `./scripts/run-pr-checks.sh`
-   directly; it omits `just`, `gh`, `go`, `rg`, `sudo`, and the `docker` CLI,
-   so `just` recipes, `--apply`, and Docker-backed checks must run on the host.
+   `docker-ce-cli` + `docker-compose-plugin`, `gh`, `git`, `jq`, pinned
+   `just`, `python3`, `ripgrep` (`rg`), and `shellcheck` (with a scoped
+   `/usr/local/sbin/sync-docker-gid` helper for `/var/run/docker.sock`) to run
+   `./scripts/run-pr-checks.sh` and non-Docker `just` recipes (`just docs`,
+   `just docs-check`, `just wiki`, `just health`) directly; it omits host `go`
+   and unrestricted `sudo`. Because `.devcontainer/` mounts the host
+   `/var/run/docker.sock` while the checkout lives at `/workspace` inside the
+   container, Docker-backed checks that bind-mount container-local paths
+   (`tests/lint-workflows.sh`, `tests/lint-dockerfiles.sh`, `tests/render.sh`,
+   `just check-kit`, `just check`, `tests/run.sh`) must still run on the host.
 
 2. **Enable the optional maintainer pre-commit hook:**
 
