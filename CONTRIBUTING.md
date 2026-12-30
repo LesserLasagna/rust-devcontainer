@@ -225,7 +225,7 @@ and `breaking` labels from the PR title and `area:*` labels from changed paths.
   tokens, or private project details into public issues or pull requests.
 - **Code of conduct:** All community interactions follow
   [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Report unacceptable behavior to
-  `github@lesserlasagna.com` (or via GitHub content reporting when enabled).
+  `github@lesserlasagna.com`.
 - **Security and supply chain:** Report suspected security vulnerabilities
   privately following [SECURITY.md](SECURITY.md) (do not open public issues or
   pull requests for vulnerabilities). Review the
