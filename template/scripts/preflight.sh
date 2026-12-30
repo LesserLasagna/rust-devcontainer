@@ -250,7 +250,10 @@ elif command -v cargo >/dev/null 2>&1; then
     ok 'cargo metadata --locked --offline: the workspace resolves with no network'
     if command -v jq >/dev/null 2>&1; then
       if ws_meta=$(cargo metadata --locked --offline --no-deps --format-version 1 2>/dev/null); then
-        mapfile -t ws_members < <(printf '%s\n' "$ws_meta" | jq -r '.packages[].name')
+        ws_members=()
+        while IFS= read -r member; do
+          [ -n "$member" ] && ws_members+=("$member")
+        done < <(printf '%s\n' "$ws_meta" | jq -r '.packages[].name')
         if [ "${#ws_members[@]}" -gt 1 ]; then
           ok "multi-crate workspace (${#ws_members[@]} members): ${ws_members[*]}"
         elif [ "${#ws_members[@]}" -eq 1 ]; then

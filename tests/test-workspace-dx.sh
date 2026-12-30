@@ -252,14 +252,16 @@ test "$bad_jobs_rc" -eq 2 || {
   echo "FAIL: RDC_CARGO_BUILD_JOBS=0 should exit 2, got $bad_jobs_rc ($bad_jobs_out)" >&2
   exit 1
 }
-set +e
-bad_wait_out=$(GATE_LOCK_WAIT=abc "$ws/scripts/gate" check 2>&1)
-bad_wait_rc=$?
-set -e
-test "$bad_wait_rc" -eq 2 || {
-  echo "FAIL: GATE_LOCK_WAIT=abc should exit 2, got $bad_wait_rc ($bad_wait_out)" >&2
-  exit 1
-}
+for bad_wait in abc -1 1.2.3 .; do
+  set +e
+  bad_wait_out=$(GATE_LOCK_WAIT="$bad_wait" "$ws/scripts/gate" check 2>&1)
+  bad_wait_rc=$?
+  set -e
+  test "$bad_wait_rc" -eq 2 || {
+    echo "FAIL: GATE_LOCK_WAIT=$bad_wait should exit 2, got $bad_wait_rc ($bad_wait_out)" >&2
+    exit 1
+  }
+done
 
 # 3c. Unknown package in check mode must fail with available members
 set +e
@@ -385,41 +387,82 @@ printf '%s\n' "$pf_bad" | grep -q "workspace package 'missing-crate' not found" 
 }
 
 # 3h. scripts/gate always acquires $target/.gate.lock even when GATE_SNAPSHOT=0,
-# prints a waiting notice, and exits 3 (INCOMPLETE) with a clear message on timeout.
+# prints a waiting notice, accepts whole or fractional GATE_LOCK_WAIT seconds,
+# and exits 3 (INCOMPLETE) with a clear message on timeout.
 lock_target="$tmp/lock-target"
 mkdir -p "$lock_target"
 (
   flock -x 9
-  set +e
-  locked_out=$(CARGO_TARGET_DIR="$lock_target" GATE_SNAPSHOT=0 GATE_LOCK_WAIT=1 "$ws/scripts/gate" check 2>&1)
-  locked_rc=$?
-  set -e
-  test "$locked_rc" -eq 3 || {
-    echo "FAIL: gate lock timeout should exit 3 (INCOMPLETE), got $locked_rc ($locked_out)" >&2
-    exit 1
-  }
-  printf '%s\n' "$locked_out" | grep -q 'gate: waiting for another gate run' || {
-    echo "FAIL: gate lock timeout output missing waiting notice: $locked_out" >&2
-    exit 1
-  }
-  printf '%s\n' "$locked_out" | grep -q 'gate: INCOMPLETE, timed out after 1s waiting for' || {
-    echo "FAIL: gate lock timeout output missing INCOMPLETE timeout message: $locked_out" >&2
-    exit 1
-  }
-  printf '%s\n' "$locked_out" | grep -q 'GATE_LOCK_WAIT' || {
-    echo "FAIL: gate lock timeout output should mention GATE_LOCK_WAIT: $locked_out" >&2
-    exit 1
-  }
+  for wait_val in 0.05 1; do
+    set +e
+    locked_out=$(CARGO_TARGET_DIR="$lock_target" GATE_SNAPSHOT=0 GATE_LOCK_WAIT="$wait_val" "$ws/scripts/gate" check 2>&1)
+    locked_rc=$?
+    set -e
+    test "$locked_rc" -eq 3 || {
+      echo "FAIL: gate lock timeout (GATE_LOCK_WAIT=$wait_val) should exit 3 (INCOMPLETE), got $locked_rc ($locked_out)" >&2
+      exit 1
+    }
+    printf '%s\n' "$locked_out" | grep -q 'gate: waiting for another gate run' || {
+      echo "FAIL: gate lock timeout output missing waiting notice: $locked_out" >&2
+      exit 1
+    }
+    printf '%s\n' "$locked_out" | grep -q "gate: INCOMPLETE, timed out after ${wait_val}s waiting for" || {
+      echo "FAIL: gate lock timeout output missing INCOMPLETE timeout message for ${wait_val}s: $locked_out" >&2
+      exit 1
+    }
+    printf '%s\n' "$locked_out" | grep -q 'GATE_LOCK_WAIT' || {
+      echo "FAIL: gate lock timeout output should mention GATE_LOCK_WAIT: $locked_out" >&2
+      exit 1
+    }
+  done
 ) 9>"$lock_target/.gate.lock"
-# Lock released while waiting: gate prints waiting notice, then acquires lock and passes.
+# Lock released while waiting: deterministic ready/waiting/release handshake
+# (no timing assumptions under CI load).
+lock_ready="$tmp/lock-ready"
+lock_release="$tmp/lock-release"
+wait_ok_log="$tmp/wait-ok.log"
+rm -f "$lock_ready" "$lock_release" "$wait_ok_log"
 (
   flock -x 9
-  sleep 0.3
+  : >"$lock_ready"
+  ticks=0
+  while [ "$ticks" -lt 200 ] && [ ! -f "$lock_release" ]; do
+    sleep 0.05
+    ticks=$((ticks + 1))
+  done
 ) 9>"$lock_target/.gate.lock" &
 holder_pid=$!
-sleep 0.05
-wait_ok_out=$(CARGO_TARGET_DIR="$lock_target" GATE_SNAPSHOT=0 GATE_LOCK_WAIT=5 "$ws/scripts/gate" check 2>&1)
+ticks=0
+while [ "$ticks" -lt 200 ] && [ ! -f "$lock_ready" ]; do
+  sleep 0.05
+  ticks=$((ticks + 1))
+done
+test -f "$lock_ready" || {
+  kill "$holder_pid" 2>/dev/null || true
+  wait "$holder_pid" 2>/dev/null || true
+  echo "FAIL: lock holder did not acquire .gate.lock before gate started" >&2
+  exit 1
+}
+CARGO_TARGET_DIR="$lock_target" GATE_SNAPSHOT=0 GATE_LOCK_WAIT=10 "$ws/scripts/gate" check >"$wait_ok_log" 2>&1 &
+gate_pid=$!
+ticks=0
+while [ "$ticks" -lt 200 ]; do
+  grep -q 'gate: waiting for another gate run' "$wait_ok_log" 2>/dev/null && break
+  kill -0 "$gate_pid" 2>/dev/null || break
+  sleep 0.05
+  ticks=$((ticks + 1))
+done
+: >"$lock_release"
 wait "$holder_pid"
+set +e
+wait "$gate_pid"
+wait_ok_rc=$?
+set -e
+wait_ok_out=$(cat "$wait_ok_log")
+test "$wait_ok_rc" -eq 0 || {
+  echo "FAIL: gate did not exit 0 after lock release (exit $wait_ok_rc): $wait_ok_out" >&2
+  exit 1
+}
 printf '%s\n' "$wait_ok_out" | grep -q 'gate: waiting for another gate run' || {
   echo "FAIL: gate did not print waiting notice when lock was briefly held: $wait_ok_out" >&2
   exit 1
@@ -605,12 +648,17 @@ printf 'lock-v1\n' >"$ic_proj/Cargo.lock"
 docker_log="$tmp/docker.log"
 vol_state="$tmp/vol.created"
 img_state="$tmp/img.ref"
+img_id_state="$tmp/img.id"
 printf 'ghcr.io/example/rust-devcontainer@sha256:aaaa\n' >"$img_state"
+printf 'sha256:1111\n' >"$img_id_state"
 cat >"$tmp/ic-bin/docker" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "\$*" >>"$docker_log"
 if [ "\${1:-}" = "image" ] && [ "\${2:-}" = "inspect" ]; then
+  if [ "\${3:-}" = "--format" ]; then
+    [ -s "$img_id_state" ] && cat "$img_id_state"
+  fi
   exit 0
 fi
 if [ "\${1:-}" = "volume" ] && [ "\${2:-}" = "inspect" ]; then
@@ -761,6 +809,7 @@ fi
 
 # 4c2. Changed image digest invalidates named-volume stamp even when Cargo.lock is unchanged
 printf 'ghcr.io/example/rust-devcontainer@sha256:bbbb\n' >"$img_state"
+printf 'sha256:2222\n' >"$img_id_state"
 ic_run "$ic_proj/scripts/in-container" just gate
 grep -q 'run --rm -T fetch' "$docker_log" || {
   echo "FAIL: changed image digest should invalidate named-volume stamp and trigger fetch" >&2
@@ -769,6 +818,31 @@ grep -q 'run --rm -T fetch' "$docker_log" || {
 ic_run "$ic_proj/scripts/in-container" just gate
 if grep -q 'run --rm -T fetch' "$docker_log"; then
   echo "FAIL: second run after image digest change should skip fetch" >&2
+  exit 1
+fi
+
+# 4c3. Rebuilding a mutable tag (same tag string, new local image ID) invalidates named-volume stamp
+printf 'rdc:dev\n' >"$img_state"
+printf 'sha256:dev1\n' >"$img_id_state"
+ic_run "$ic_proj/scripts/in-container" just gate
+grep -q 'run --rm -T fetch' "$docker_log" || {
+  echo "FAIL: switching to mutable tag should trigger fetch" >&2
+  exit 1
+}
+ic_run "$ic_proj/scripts/in-container" just gate
+if grep -q 'run --rm -T fetch' "$docker_log"; then
+  echo "FAIL: unchanged mutable tag and image ID should skip fetch" >&2
+  exit 1
+fi
+printf 'sha256:dev2\n' >"$img_id_state"
+ic_run "$ic_proj/scripts/in-container" just gate
+grep -q 'run --rm -T fetch' "$docker_log" || {
+  echo "FAIL: rebuilt mutable tag (new image ID under same tag) should invalidate named-volume stamp" >&2
+  exit 1
+}
+ic_run "$ic_proj/scripts/in-container" just gate
+if grep -q 'run --rm -T fetch' "$docker_log"; then
+  echo "FAIL: second run after mutable tag rebuild should skip fetch" >&2
   exit 1
 fi
 
@@ -786,10 +860,14 @@ rm -f "$ic_proj/Cargo.lock"
 ic_run "$ic_proj/scripts/in-container" just gate
 grep -q 'run --rm -T fetch' "$docker_log" || { echo "FAIL: missing Cargo.lock should trigger fetch" >&2; exit 1; }
 
-# 4g. PREFLIGHT_NO_FETCH=1 skips fetch even when Cargo.lock is missing, while --force-fetch overrides it
+# 4g. PREFLIGHT_NO_FETCH=1 skips fetch silently even when Cargo.lock is missing, while --force-fetch overrides it
 ic_run env PREFLIGHT_NO_FETCH=1 "$ic_proj/scripts/in-container" just preflight
 if grep -q 'run --rm -T fetch' "$docker_log"; then
   echo "FAIL: PREFLIGHT_NO_FETCH=1 should skip fetch" >&2
+  exit 1
+fi
+if [ -s "$ic_stderr" ]; then
+  echo "FAIL: PREFLIGHT_NO_FETCH=1 skip should be silent on stderr: $(cat "$ic_stderr")" >&2
   exit 1
 fi
 ic_run env PREFLIGHT_NO_FETCH=1 "$ic_proj/scripts/in-container" --force-fetch just preflight
@@ -798,7 +876,7 @@ grep -q 'run --rm -T fetch' "$docker_log" || {
   exit 1
 }
 
-# 4h. Bind-mount --compose-override stores image-aware stamp inside cargo-home cache dir
+# 4h. Bind-mount --compose-override stores image-aware stamp (ref + local image ID) inside cargo-home cache dir
 printf 'lock-v3\n' >"$ic_proj/Cargo.lock"
 cat >"$tmp/compose.override.yaml" <<EOF
 services:
@@ -813,8 +891,8 @@ EOF
 ic_run "$ic_proj/scripts/in-container" --compose-override "$tmp/compose.override.yaml" just gate
 grep -q 'run --rm -T fetch' "$docker_log" || { echo "FAIL: cold bind-mount cache should run fetch" >&2; exit 1; }
 test -f "$tmp/ic-cache/cargo-home/.rdc-fetch.sha256" || { echo "FAIL: bind-mount fetch did not write .rdc-fetch.sha256" >&2; exit 1; }
-grep -q 'ghcr.io/example/rust-devcontainer@sha256:bbbb' "$tmp/ic-cache/cargo-home/.rdc-fetch.sha256" || {
-  echo "FAIL: bind-mount stamp should include resolved image ref: $(cat "$tmp/ic-cache/cargo-home/.rdc-fetch.sha256")" >&2
+grep -q 'rdc:dev sha256:dev2' "$tmp/ic-cache/cargo-home/.rdc-fetch.sha256" || {
+  echo "FAIL: bind-mount stamp should include resolved image ref and ID: $(cat "$tmp/ic-cache/cargo-home/.rdc-fetch.sha256")" >&2
   exit 1
 }
 ic_run "$ic_proj/scripts/in-container" --compose-override "$tmp/compose.override.yaml" just gate
@@ -826,17 +904,34 @@ grep -q -- '--force-fetch' "$ic_stderr" || {
   echo "FAIL: bind-mount skipped fetch should print --force-fetch hint: $(cat "$ic_stderr")" >&2
   exit 1
 }
-# Changing the image digest must invalidate the bind-mount stamp and re-fetch
+# Rebuilding the same mutable tag (new image ID, same tag string) must invalidate the bind-mount stamp
+printf 'sha256:dev3\n' >"$img_id_state"
+ic_run "$ic_proj/scripts/in-container" --compose-override "$tmp/compose.override.yaml" just gate
+grep -q 'run --rm -T fetch' "$docker_log" || {
+  echo "FAIL: rebuilt mutable tag should invalidate bind-mount stamp and trigger fetch" >&2
+  exit 1
+}
+grep -q 'rdc:dev sha256:dev3' "$tmp/ic-cache/cargo-home/.rdc-fetch.sha256" || {
+  echo "FAIL: bind-mount stamp was not updated with rebuilt image ID: $(cat "$tmp/ic-cache/cargo-home/.rdc-fetch.sha256")" >&2
+  exit 1
+}
+# Changing the digest-pinned reference (even if image inspect --format returns empty fallback) invalidates the bind-mount stamp
 printf 'ghcr.io/example/rust-devcontainer@sha256:cccc\n' >"$img_state"
+: >"$img_id_state"
 ic_run "$ic_proj/scripts/in-container" --compose-override "$tmp/compose.override.yaml" just gate
 grep -q 'run --rm -T fetch' "$docker_log" || {
   echo "FAIL: changed image digest should invalidate bind-mount stamp and trigger fetch" >&2
   exit 1
 }
-grep -q 'ghcr.io/example/rust-devcontainer@sha256:cccc' "$tmp/ic-cache/cargo-home/.rdc-fetch.sha256" || {
-  echo "FAIL: bind-mount stamp was not updated with new image ref: $(cat "$tmp/ic-cache/cargo-home/.rdc-fetch.sha256")" >&2
+grep -q '^bind ghcr.io/example/rust-devcontainer@sha256:cccc ' "$tmp/ic-cache/cargo-home/.rdc-fetch.sha256" || {
+  echo "FAIL: bind-mount stamp fallback should record image ref cleanly: $(cat "$tmp/ic-cache/cargo-home/.rdc-fetch.sha256")" >&2
   exit 1
 }
+ic_run "$ic_proj/scripts/in-container" --compose-override "$tmp/compose.override.yaml" just gate
+if grep -q 'run --rm -T fetch' "$docker_log"; then
+  echo "FAIL: warm bind-mount cache with fallback image-ref stamp should skip fetch" >&2
+  exit 1
+fi
 
 # 5. Verify #111 init-firewall.sh static & dynamic invariants and compose.firewall.yaml
 fw_src="$root/template/.devcontainer/{% if with_firewall %}firewall{% endif %}/init-firewall.sh"
@@ -1063,8 +1158,10 @@ for block in cache_blocks:
             f"restore-key {rk_expr!r} is not a prefix of key {key_expr!r}"
         )
 
-# #125: verify no unguarded empty-array expansion under set -u in template scripts/hooks
-# (protects bash < 4.4 / macOS /bin/bash 3.2 even when CI runs on bash 5).
+# #125 heuristic guard: for template scripts/hooks running under `set -u`, check
+# that expansions of arrays first initialized as `name=()` have a nearby length
+# or `+`/`-` parameter-expansion guard (catches common bash < 4.4 empty-array
+# bugs; unconditionally populated arrays are listed explicitly below).
 for script_path in sorted(
     list((root / "template/scripts").rglob("*"))
     + list((root / "template/.githooks").rglob("*"))
@@ -1099,6 +1196,36 @@ for script_path in sorted(
                 f"{rel}:{idx + 1}: expansion of empty-initialized array {arr!r} lacks a bash < 4.4 guard:\n{line}"
             )
 
+# #125/#130: host-run scripts (in-container, preflight, kit helpers, git hooks)
+# must remain compatible with macOS /bin/bash 3.2 (no bash 4+ builtins/syntax).
+host_bash32_scripts = [
+    root / "template/scripts/in-container",
+    root / "template/scripts/preflight.sh",
+    root / "template/scripts/kit-status",
+    root / "template/scripts/kit-drift",
+    root / "template/scripts/install-hooks",
+    root / "template/scripts/check",
+    root / "template/scripts/{% if with_lsp %}rust-lsp{% endif %}",
+    *sorted(p for p in (root / "template/.githooks").rglob("*") if p.is_file() and not p.is_symlink()),
+]
+bash4_only_patterns = [
+    ("mapfile/readarray", re.compile(r"\b(?:mapfile|readarray)\b")),
+    ("associative array", re.compile(r"\bdeclare\s+-[a-zA-Z]*A")),
+    ("dynamic fd allocation", re.compile(r"\bexec\s+\{[A-Za-z_][A-Za-z0-9_]*\}[<>]")),
+    ("coproc", re.compile(r"\bcoproc\b")),
+    ("case modification", re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*(?:\^\^|,,|\^|,)\}")),
+]
+for script_path in host_bash32_scripts:
+    assert script_path.is_file(), f"expected host script to exist: {script_path}"
+    rel = script_path.relative_to(root).as_posix()
+    for lineno, line in enumerate(script_path.read_text(encoding="utf-8").splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        for label, pat in bash4_only_patterns:
+            assert not pat.search(line), (
+                f"{rel}:{lineno}: host-run script uses bash 4+ construct ({label}): {line.strip()}"
+            )
+
 # deny.toml aarch64 + x86_64 targets
 deny_toml = (root / "template/deny.toml").read_text(encoding="utf-8")
 assert '"x86_64-unknown-linux-gnu"' in deny_toml and '"aarch64-unknown-linux-gnu"' in deny_toml, (
@@ -1117,12 +1244,19 @@ assert "image/Dockerfile" in tc_toml and ".devcontainer/Dockerfile" not in tc_to
 editorconfig = (root / "template/.editorconfig").read_text(encoding="utf-8")
 assert ".devcontainer/rust-lsp/" not in editorconfig
 
-# compose.yaml.jinja polish checks
+# compose.yaml.jinja polish and env passthrough checks
 compose_raw = (root / "template/.devcontainer/compose.yaml.jinja").read_text(encoding="utf-8")
 assert 'name: "{{ project_slug }}"' in compose_raw, "compose.yaml.jinja must quote project_slug"
 assert "Trust boundary: dev mounts cargo-home read-write" in compose_raw
 assert "start dev with a different" in compose_raw
 assert "/cache/target/..." in compose_raw
+gate_service_m = re.search(r"^  gate:\n([\s\S]*?)(?=^  \S|\Z)", compose_raw, re.M)
+assert gate_service_m is not None, "compose.yaml.jinja missing gate service definition"
+gate_env_m = re.search(r"^    environment:\n([\s\S]*?)(?=^    \S|\Z)", gate_service_m.group(1), re.M)
+assert gate_env_m is not None, "compose.yaml.jinja gate service missing environment block"
+assert re.search(r"^\s+GATE_LOCK_WAIT:\s+\$\{GATE_LOCK_WAIT:-1800\}\s*$", gate_env_m.group(1), re.M), (
+    "compose.yaml.jinja gate service must forward GATE_LOCK_WAIT: ${GATE_LOCK_WAIT:-1800}"
+)
 
 # AGENTS.md.jinja rendering with with_lsp=true/false and custom coverage_min
 agents_raw = (root / "template/AGENTS.md.jinja").read_text(encoding="utf-8")

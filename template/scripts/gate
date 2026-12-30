@@ -117,12 +117,11 @@ case "$coverage_min" in
 esac
 
 lock_wait=${GATE_LOCK_WAIT:-1800}
-case "$lock_wait" in
-  '' | *[!0-9]*)
-    printf 'gate: GATE_LOCK_WAIT must be a non-negative integer (seconds), not %s\n' "$lock_wait" >&2
-    exit 2
-    ;;
-esac
+lock_wait_re='^([0-9]+(\.[0-9]+)?|\.[0-9]+)$'
+if [[ ! "$lock_wait" =~ $lock_wait_re ]]; then
+  printf 'gate: GATE_LOCK_WAIT must be a non-negative number of seconds, not %s\n' "$lock_wait" >&2
+  exit 2
+fi
 
 # One gate at a time per target directory: hooks, CI, and interactive runs can
 # share one cache volume, and gate writes nextest-gate.toml, reports, and

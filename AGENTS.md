@@ -79,10 +79,11 @@ reported as `INCOMPLETE` did not pass.
   their isolated Cargo homes and read-only shared cache mounts. On the host,
   `template/scripts/in-container` skips `cargo fetch --locked` (printing a
   stderr hint) when the cache stamp matches both the `Cargo.lock` SHA-256 and
-  the resolved image reference (plus volume name and `CreatedAt` for named
-  volumes); `--force-fetch` forces a refresh, while `PREFLIGHT_NO_FETCH=1`
-  skips the host-side fetch for every `template/scripts/in-container` call
-  (including `template/.githooks/` hooks) unless `--force-fetch` is passed.
+  the resolved image (reference and local image ID, plus volume name and
+  `CreatedAt` for named volumes); `--force-fetch` forces a refresh, while
+  `PREFLIGHT_NO_FETCH=1` silently skips the host-side fetch for every
+  `template/scripts/in-container` call (including `template/.githooks/` hooks)
+  unless `--force-fetch` is passed.
   Review [Security model](README.md#security-model),
   [Known limits](README.md#known-limits),
   [docs/supply-chain.md](docs/supply-chain.md), and [SECURITY.md](SECURITY.md)

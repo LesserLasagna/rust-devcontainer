@@ -38,12 +38,13 @@ across worktrees.
 
 On the host, `scripts/in-container` runs `cargo fetch --locked` before `gate`
 and skips it (printing a hint to stderr) when the active cache stamp matches
-both `Cargo.lock` and the resolved image reference. Pass `--force-fetch`
-(for example `scripts/in-container --force-fetch just gate`) to refresh the
-cache if dependencies were pruned or offline resolution fails against a warm
-stamp. Setting `PREFLIGHT_NO_FETCH=1` skips `cargo fetch --locked` both in
-`scripts/preflight.sh` and for every host `scripts/in-container` call
-(including the git hooks) unless `--force-fetch` is passed.
+both `Cargo.lock` and the resolved image (reference and local image ID). Pass
+`--force-fetch` (for example `scripts/in-container --force-fetch just gate`)
+to refresh the cache if dependencies were pruned or offline resolution fails
+against a warm stamp. Setting `PREFLIGHT_NO_FETCH=1` silently skips `cargo
+fetch --locked` both in `scripts/preflight.sh` and for every host
+`scripts/in-container` call (including the git hooks) unless `--force-fetch`
+is passed.
 
 `just gate` runs fast static checks first (`cargo fmt --check`, `taplo fmt
 --check`, `typos`, `editorconfig-checker`, `gitleaks`, `cargo deny check bans
