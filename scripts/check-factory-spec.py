@@ -112,7 +112,7 @@ def _parse_seq(tokens, idx, seq_indent):
             entry = {}
             item_indent = seq_indent + 2
             if val_text in (">", ">-", "|", "|-"):
-                entry[key], idx = _consume_multiline(tokens, idx, seq_indent, val_text.startswith(">"))
+                entry[key], idx = _consume_multiline(tokens, idx, item_indent, val_text.startswith(">"))
             elif val_text == "":
                 entry[key], idx = _parse_block(tokens, idx, item_indent + 1)
             else:
@@ -378,6 +378,9 @@ def validate_factory(root):
                     f"{rel}: labels must include at least one score >= {passing} and one < {passing}"
                 )
 
+    board = manifest.get("board") if isinstance(manifest.get("board"), dict) else {}
+    trigger_label = board.get("triggerLabel")
+
     automations_dir = factory_dir / "automations"
     auto_files = sorted(automations_dir.glob("*/automation.md")) if automations_dir.is_dir() else []
     if not auto_files:
@@ -389,19 +392,38 @@ def validate_factory(root):
             if req not in fm:
                 errors.append(f"{rel}: missing required frontmatter key {req!r}")
         triggers = fm.get("triggers")
+        trigger_labels = set()
         if not isinstance(triggers, list) or not triggers:
             errors.append(f"{rel}: triggers must be a non-empty list")
         else:
             for trig in triggers:
                 label = trig.get("label") if isinstance(trig, dict) else None
-                if label and label not in catalog_names:
-                    errors.append(f"{rel}: trigger label {label!r} not found in .github/labels.tsv")
+                if label:
+                    trigger_labels.add(label)
+                    if label not in catalog_names:
+                        errors.append(f"{rel}: trigger label {label!r} not found in .github/labels.tsv")
         auto_bp = fm.get("blueprint") if isinstance(fm.get("blueprint"), dict) else {}
         if auto_bp.get("start") not in stages:
             errors.append(f"{rel}: blueprint.start {auto_bp.get('start')!r} is not a declared stage")
-
-    board = manifest.get("board") if isinstance(manifest.get("board"), dict) else {}
-    trigger_label = board.get("triggerLabel")
+        stop_after = auto_bp.get("stopAfter")
+        if stop_after is not None and stop_after not in stages:
+            errors.append(f"{rel}: blueprint.stopAfter {stop_after!r} is not a declared stage")
+        advance_label = auto_bp.get("advanceRequiresLabel")
+        if advance_label is not None:
+            if advance_label not in catalog_names:
+                errors.append(
+                    f"{rel}: blueprint.advanceRequiresLabel {advance_label!r} not found in .github/labels.tsv"
+                )
+            elif trigger_label and advance_label != trigger_label:
+                errors.append(
+                    f"{rel}: blueprint.advanceRequiresLabel {advance_label!r} "
+                    f"does not match board.triggerLabel {trigger_label!r}"
+                )
+        if trigger_label and trigger_label not in trigger_labels and not stop_after:
+            errors.append(
+                f"{rel}: automation triggered without board.triggerLabel {trigger_label!r} "
+                "must declare blueprint.stopAfter to avoid advancing unconditionally into the pipeline"
+            )
     if trigger_label not in catalog_names:
         errors.append(
             f"factory/factory.yaml: board.triggerLabel {trigger_label!r} not found in .github/labels.tsv"

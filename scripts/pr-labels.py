@@ -35,10 +35,13 @@ LSP_EXACT_PATHS = frozenset(
         "template/scripts/check-rust-lsp",
     }
 )
-CI_PREFIXES = (".github/", "scripts/", "tests/", ".githooks/")
+TEMPLATE_PREFIXES = ("template/", "tools/")
+TEMPLATE_EXACT = frozenset({"copier.yml"})
+CI_PREFIXES = (".github/", "scripts/", "tests/", ".githooks/", "config/", ".devcontainer/")
 CI_EXACT = frozenset({"justfile"})
-DOCS_PREFIXES = ("docs/", ".claude/")
-DOCS_EXACT = frozenset({"README.md", "AGENTS.md"})
+DOCS_PREFIXES = ("docs/", ".claude/", "examples/")
+DOCS_EXACT = frozenset({"README.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md"})
+FACTORY_PREFIXES = ("factory/", ".factory/")
 
 
 def infer_title_labels(title):
@@ -94,13 +97,13 @@ def infer_path_labels(paths):
             or path == "template/.devcontainer/compose.firewall.yaml"
         ):
             inferred.add("area: firewall")
-        if path.startswith("template/") or path == "copier.yml":
+        if path.startswith(TEMPLATE_PREFIXES) or path in TEMPLATE_EXACT:
             inferred.add("area: template")
         if path.startswith(CI_PREFIXES) or path in CI_EXACT:
             inferred.add("area: ci")
         if path.startswith(DOCS_PREFIXES) or path in DOCS_EXACT:
             inferred.add("area: docs")
-        if path.startswith("factory/"):
+        if path.startswith(FACTORY_PREFIXES):
             inferred.add("area: factory")
     return inferred
 
@@ -119,6 +122,25 @@ def diff_paths(root, base_ref, head_ref):
 def infer_labels(title, paths, catalog_names):
     candidates = infer_title_labels(title) | infer_path_labels(paths)
     return sorted(label for label in candidates if label in catalog_names)
+
+
+def compute_stale_labels(current_labels, inferred_labels, previous_title=""):
+    """Return labels to remove before applying newly inferred PR labels.
+
+    Removes labels previously implied by a Conventional Commit title when edited away,
+    and replaces existing 'type: *' labels when the new title infers a 'type: *' label.
+    Preserves hand-applied 'type: *' and 'breaking' labels on non-conventional titles.
+    """
+    inferred = set(inferred_labels)
+    prev_title_labels = infer_title_labels(previous_title) if previous_title else set()
+    has_type = any(label.startswith("type: ") for label in inferred)
+    stale = []
+    for label in current_labels:
+        if label in inferred:
+            continue
+        if label in prev_title_labels or (label.startswith("type: ") and has_type):
+            stale.append(label)
+    return stale
 
 
 def parse_args(argv):

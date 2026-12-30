@@ -31,9 +31,6 @@ CANONICAL_ISSUE_TYPE_OPTIONS = (
     "chore",
     "docs",
     "security",
-    "refactor",
-    "test",
-    "perf",
 )
 CANONICAL_VIEWS = (
     {

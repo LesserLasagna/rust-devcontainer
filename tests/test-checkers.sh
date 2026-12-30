@@ -404,4 +404,104 @@ done
 
 expect_fail "bootstrap-maintainer-host unknown flag" "$root/scripts/bootstrap-maintainer-host" --unknown-flag
 
-printf 'PASS: negative regression suite verified all validator failure modes, install-into --help parity, docker-less release-health fallback, and maintainer host bootstrap\n'
+# 9. check-factory-spec.py: multiline scalar in sequence item preserves sibling keys, and non-pipeline automation requires stopAfter
+python3 - "$root/scripts" <<'PY'
+import importlib.util
+import sys
+
+sys.path.insert(0, sys.argv[1])
+spec = importlib.util.spec_from_file_location("check_factory_spec", f"{sys.argv[1]}/check-factory-spec.py")
+cfs = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cfs)
+
+sample = """
+items:
+  - description: >-
+      First folded line
+      Second folded line
+    score: 1.0
+    value: approve
+  - description: |-
+      Line one
+      Line two
+    score: 0.4
+    value: revise
+"""
+parsed = cfs.parse_yaml_subset(sample, "<regression>")
+assert parsed == {
+    "items": [
+        {
+            "description": "First folded line Second folded line",
+            "score": 1.0,
+            "value": "approve",
+        },
+        {
+            "description": "Line one\nLine two",
+            "score": 0.4,
+            "value": "revise",
+        },
+    ]
+}, f"unexpected multiline sequence parse: {parsed!r}"
+PY
+
+spec_work="$tmp/spec-work"
+rm -rf "$spec_work"
+cp -a "$base" "$spec_work"
+cp "$root/factory/automations/issue-triage/automation.md" "$spec_work/factory/automations/issue-triage/automation.md"
+python3 "$root/scripts/check-factory-spec.py" --root "$spec_work" >/dev/null
+python3 - "$spec_work/factory/automations/issue-triage/automation.md" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+lines = [line for line in p.read_text(encoding="utf-8").splitlines() if not line.strip().startswith("stopAfter:")]
+p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+expect_fail "check-factory-spec non-pipeline automation missing stopAfter" \
+  python3 "$root/scripts/check-factory-spec.py" --root "$spec_work"
+
+# Unconditional automation (triggers with no label key) must also require stopAfter
+cat <<'EOF' > "$spec_work/factory/automations/issue-triage/automation.md"
+---
+name: Unconditional Triage
+description: Triggered on every opened issue without a trigger label.
+triggers:
+  - type: github_issue
+    events:
+      - opened
+blueprint:
+  start: triage
+---
+Unconditional automation missing stopAfter.
+EOF
+expect_fail "check-factory-spec unconditional automation missing stopAfter" \
+  python3 "$root/scripts/check-factory-spec.py" --root "$spec_work"
+
+# 10. pr-review-summary.py: active config/factory/tools/devcontainer/examples paths map to dedicated review buckets
+python3 - "$root/scripts" <<'PY'
+import importlib.util
+import sys
+
+sys.path.insert(0, sys.argv[1])
+spec = importlib.util.spec_from_file_location("pr_review_summary", f"{sys.argv[1]}/pr-review-summary.py")
+prs = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(prs)
+
+sample_files = [
+    "config/feature-flags.json",
+    ".factory/hooks/protect-critical-files.sh",
+    "tools/copier/Dockerfile",
+    ".devcontainer/Dockerfile",
+    "examples/claude-stop-hook/README.md",
+    "factory/automations/issue-triage/automation.md",
+]
+surfaces = prs.classify_surfaces(sample_files)
+assert surfaces["other"] == [], f"expected dedicated buckets, got other={surfaces['other']}"
+assert surfaces["config/"] == ["config/feature-flags.json"]
+assert surfaces[".factory/"] == [".factory/hooks/protect-critical-files.sh"]
+assert surfaces["tools/"] == ["tools/copier/Dockerfile"]
+assert surfaces[".devcontainer/"] == [".devcontainer/Dockerfile"]
+assert surfaces["examples/"] == ["examples/claude-stop-hook/README.md"]
+assert surfaces["factory/"] == ["factory/automations/issue-triage/automation.md"]
+PY
+
+printf 'PASS: negative regression suite verified all validator failure modes, install-into --help parity, docker-less release-health fallback, factory YAML parsing, PR review buckets, and maintainer host bootstrap\n'

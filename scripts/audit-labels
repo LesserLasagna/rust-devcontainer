@@ -51,7 +51,8 @@ def audit_issue_labels(label_names, catalog_names):
     elif len(type_labels) > 1:
         violations.append(f"duplicate '{TYPE_PREFIX}*' labels: {', '.join(sorted(type_labels))}")
 
-    if len(area_labels) == 0:
+    # Untriaged issues opened via templates carry needs-triage until triage assigns area:* and P0-P3.
+    if len(area_labels) == 0 and (not has_triage or len(priority_labels) > 0):
         violations.append(f"missing required '{AREA_PREFIX}*' label")
 
     if len(priority_labels) == 0 and not has_triage:
