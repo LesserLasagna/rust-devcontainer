@@ -86,7 +86,9 @@ services:
       # Trust boundary: dev mounts cargo-home read-write so interactive
       # `cargo fetch`/`cargo add` warm the cache shared with gate{% if with_lsp %}/rust-lsp{% endif %} (:ro).
       # Code or agents in dev can therefore modify cached registry/git data
-      # read by offline services; isolate via RDC_CARGO_HOME_VOLUME if needed.
+      # read by offline services; to isolate dev, start dev with a different
+      # RDC_CARGO_HOME_VOLUME value than host-side scripts/in-container and
+      # hook runs.
       - cargo-home:/cache/cargo
       - cargo-target:/cache/target
     command: ["sleep", "infinity"]

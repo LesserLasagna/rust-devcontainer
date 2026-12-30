@@ -392,35 +392,46 @@ mkdir -p "$lock_target"
 ) 9>"$lock_target/.gate.lock"
 CARGO_TARGET_DIR="$lock_target" GATE_SNAPSHOT=0 "$ws/scripts/gate" check >/dev/null
 
-# 3i. tree_files prunes ./-prefixed CARGO_TARGET_DIR and nested workspace target/ dirs
-mkdir -p "$ws/custom-target" "$ws/crates/ws-core/target/debug"
+# 3i. tree_files prunes ./-prefixed CARGO_TARGET_DIR and nested Cargo target/ dirs (CACHEDIR.TAG)
+# without hiding tracked source directories named `target`.
+mkdir -p "$ws/custom-target" "$ws/crates/ws-core/target/debug" "$ws/deploy/target" "$ws/tools/target"
+printf 'Signature: 8a477f597d28d172789f06886806bc55\n' >"$ws/crates/ws-core/target/CACHEDIR.TAG"
 printf '#!/usr/bin/env bash\necho ok\n' >"$ws/scripts/good.sh"
 printf '#!/usr/bin/env bash\necho custom\n' >"$ws/custom-target/bad-custom.sh"
 printf '#!/usr/bin/env bash\necho nested\n' >"$ws/crates/ws-core/target/debug/bad-nested.sh"
 printf 'FROM scratch\n' >"$ws/crates/ws-core/target/Dockerfile"
+printf '#!/usr/bin/env bash\necho tracked\n' >"$ws/tools/target/install.sh"
+printf 'FROM scratch\n' >"$ws/deploy/target/Dockerfile"
 : >"$sc_log"
 : >"$hl_log"
 : >"$step_log"
-out_full=$(CARGO_TARGET_DIR=./custom-target "$ws/scripts/gate" full)
+CARGO_TARGET_DIR=./custom-target "$ws/scripts/gate" full >/dev/null
 grep -q 'scripts/good.sh' "$sc_log" || {
   echo "FAIL: shellcheck did not receive scripts/good.sh" >&2
   cat "$sc_log" >&2
   exit 1
 }
+grep -q 'tools/target/install.sh' "$sc_log" || {
+  echo "FAIL: tree_files unexpectedly pruned tracked tools/target/install.sh" >&2
+  cat "$sc_log" >&2
+  exit 1
+}
 if grep -qE 'bad-custom\.sh|bad-nested\.sh' "$sc_log"; then
-  echo "FAIL: tree_files failed to prune ./custom-target or nested target/ for shellcheck" >&2
+  echo "FAIL: tree_files failed to prune ./custom-target or nested Cargo target/ for shellcheck" >&2
   cat "$sc_log" >&2
   exit 1
 fi
-if [ -s "$hl_log" ]; then
-  echo "FAIL: tree_files failed to prune nested target/Dockerfile for hadolint" >&2
+grep -q 'deploy/target/Dockerfile' "$hl_log" || {
+  echo "FAIL: tree_files unexpectedly pruned tracked deploy/target/Dockerfile" >&2
+  cat "$hl_log" >&2
+  exit 1
+}
+if grep -q 'crates/ws-core/target/Dockerfile' "$hl_log"; then
+  echo "FAIL: tree_files failed to prune nested Cargo target/Dockerfile for hadolint" >&2
   cat "$hl_log" >&2
   exit 1
 fi
-printf '%s\n' "$out_full" | grep -q 'hadolint      n/a (no Dockerfiles)' || {
-  echo "FAIL: expected hadolint n/a when only nested target/Dockerfile exists: $out_full" >&2
-  exit 1
-}
+rm -rf "$ws/deploy" "$ws/tools"
 
 # 3j. RUST-5: fast static checks (deny, machete, shellcheck) run before clippy / llvm-cov, and fail fast
 python3 - "$step_log" <<'PY'
@@ -539,12 +550,16 @@ if [ "\${1:-}" = "volume" ] && [ "\${2:-}" = "inspect" ]; then
 fi
 if [ "\${1:-}" = "compose" ]; then
   has_override=0
+  has_tools_profile=0
   override_file=
   args=("\$@")
   for ((i=0; i<\${#args[@]}; i++)); do
     if [ "\${args[i]}" = "-f" ] && [ "\${args[i+1]}" != "$ic_proj/.devcontainer/compose.yaml" ]; then
       has_override=1
       override_file="\${args[i+1]}"
+    fi
+    if [ "\${args[i]}" = "--profile" ] && [ "\${args[i+1]:-}" = "tools" ]; then
+      has_tools_profile=1
     fi
   done
   for arg in "\$@"; do
@@ -555,7 +570,16 @@ if [ "\${1:-}" = "compose" ]; then
   done
   for arg in "\$@"; do
     if [ "\$arg" = "config" ]; then
-      if [ "\$has_override" = 1 ]; then
+      # Mirror real Docker Compose: profile-gated services (fetch, gate) are
+      # omitted from docker compose config unless --profile tools is set.
+      if [ "\$has_tools_profile" != 1 ]; then
+        cat <<'YAML'
+name: demo
+services:
+  dev:
+    image: ghcr.io/example/rust-devcontainer@sha256:0000
+YAML
+      elif [ "\$has_override" = 1 ]; then
         cat "\$override_file"
       else
         cat <<'YAML'
@@ -827,11 +851,33 @@ assert re.search(r"gate:\s*\n\s+volumes:[\s\S]*?target:\s*/cache/cargo\s*\n\s+re
     "gate.yml CI override must preserve /cache/cargo read_only: true on gate"
 )
 assert 'GATE_SNAPSHOT: "1"' in gate_yml and "KIT_DRIFT: strict" in gate_yml
+# Verify every actions/cache restore-keys entry is a literal prefix of its step's key
+cache_blocks = re.findall(
+    r"uses:\s*actions/cache@[0-9a-f]{40}[^\n]*\n\s+with:\n([\s\S]*?)(?=\n\s+-\s|\Z)",
+    gate_yml,
+)
+assert len(cache_blocks) == 2, f"expected 2 cache with: blocks, got {len(cache_blocks)}"
+for block in cache_blocks:
+    key_m = re.search(r"^\s+key:\s*(.+)$", block, re.M)
+    rk_m = re.search(r"^\s+restore-keys:\s*\|\n((?:\s+\S.+\n?)+)", block, re.M)
+    assert key_m and rk_m, f"missing key or restore-keys in cache block:\n{block}"
+    key_expr = key_m.group(1).strip()
+    for rk_line in rk_m.group(1).splitlines():
+        rk_expr = rk_line.strip()
+        assert key_expr.startswith(rk_expr), (
+            f"restore-key {rk_expr!r} is not a prefix of key {key_expr!r}"
+        )
 
 # deny.toml aarch64 + x86_64 targets
 deny_toml = (root / "template/deny.toml").read_text(encoding="utf-8")
 assert '"x86_64-unknown-linux-gnu"' in deny_toml and '"aarch64-unknown-linux-gnu"' in deny_toml, (
     "template/deny.toml must include both x86_64 and aarch64 Linux targets"
+)
+
+# kit-status binary-only pip install hardening
+kit_status = (root / "template/scripts/kit-status").read_text(encoding="utf-8")
+assert re.search(r"pip install[^\n]*--only-binary=:all:[^\n]*copier==", kit_status), (
+    "template/scripts/kit-status must pass --only-binary=:all: to pip install"
 )
 
 # rust-toolchain.toml and .editorconfig comments
@@ -844,6 +890,7 @@ assert ".devcontainer/rust-lsp/" not in editorconfig
 compose_raw = (root / "template/.devcontainer/compose.yaml.jinja").read_text(encoding="utf-8")
 assert 'name: "{{ project_slug }}"' in compose_raw, "compose.yaml.jinja must quote project_slug"
 assert "Trust boundary: dev mounts cargo-home read-write" in compose_raw
+assert "start dev with a different" in compose_raw
 assert "/cache/target/..." in compose_raw
 
 # AGENTS.md.jinja rendering with with_lsp=true/false and custom coverage_min

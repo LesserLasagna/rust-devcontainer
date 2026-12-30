@@ -192,7 +192,14 @@ esac
 
 # Files outside the build output and VCS metadata, NUL-separated.
 tree_files() {
-  local prune=(-path ./.git -o '(' -type d -name target ')')
+  # Prune VCS metadata, the root/configured target dir, and nested Cargo
+  # target dirs (marked by CACHEDIR.TAG) without hiding tracked source dirs
+  # that happen to be named `target`.
+  local prune=(
+    -path ./.git
+    -o -path ./target
+    -o '(' -type d -name target -exec test -f '{}/CACHEDIR.TAG' ';' ')'
+  )
   if [ -n "$target_rel" ] && [ "$target_rel" != target ]; then
     prune+=(-o -path "./$target_rel")
   fi
