@@ -25,7 +25,7 @@ project moves to a new kit release with `copier update`.
 # 1. Copy the template. copier runs in a container; nothing goes on the host.
 scripts/install-into --vcs-ref v1.1.0 /path/to/project   # add -d with_firewall=true etc.
 
-# Or install from a rollout channel (canary is on v1.0.0; beta/stable stay on v0.3.0 until promoted):
+# Or install from a rollout channel (canary is on v1.1.0; beta/stable stay on v0.3.0 until promoted):
 scripts/install-into --channel stable /path/to/project
 RDC_FLAG_CANARY_RING_CHANNEL=1 scripts/install-into --channel canary /path/to/project
 
@@ -167,7 +167,7 @@ If a publish fails or a released image is bad, see the
 - **Feature flags:** Flags are declared in `config/feature-flags.json` and
   validated (including dead-flag detection) by `python3 scripts/check-feature-flags.py`.
 - **Rollout channels:** `config/rollout-channels.json` defines `canary`, `beta`,
-  and `stable` kit refs (`canary` tracks `v1.0.0`, while `beta` and `stable`
+  and `stable` kit refs (`canary` tracks `v1.1.0`, while `beta` and `stable`
   remain on `v0.3.0` until promoted). Consumers can install from `beta` or
   `stable` with `scripts/install-into --channel <beta|stable> /path/to/project`,
   or opt into `canary` with

@@ -2,10 +2,10 @@
   "channels": {
     "canary": {
       "rollout_percent": 10,
-      "kit_ref": "v1.0.0",
+      "kit_ref": "v1.1.0",
       "soak_hours": 24,
-      "previous_ref": "v0.3.0",
-      "promoted_at": "2026-12-30T04:48:21Z"
+      "previous_ref": "v1.0.0",
+      "promoted_at": "2026-12-30T22:09:27Z"
     },
     "beta": {
       "rollout_percent": 50,
