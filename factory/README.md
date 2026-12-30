@@ -42,7 +42,11 @@ runs `scripts/run-pr-checks.sh` plus separate jobs for workflow lint,
 Dockerfile lint, Copier variant rendering (`tests/render.sh`), and Go LSP
 adapter unit tests (`tests/test-lsp-adapter.sh`). Changes to `image/`,
 `template/`, or sandbox services additionally run the relevant
-`./tests/run.sh <stage|all>` self-test stage(s).
+`./tests/run.sh <stage|all>` self-test stage(s). When a pull request enters
+**In Review** during `handoff`, if **Claude Opus** and `/lean-review` are
+available, Claude Opus runs `/lean-review` and posts review comments directly
+on the GitHub PR; valid findings are addressed before merge, and unavailability
+is noted without blocking required checks.
 
 Standing repository guardrails apply to every worker and automation:
 

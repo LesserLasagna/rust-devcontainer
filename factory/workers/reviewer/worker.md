@@ -13,3 +13,8 @@ Responsibilities:
    and [`spec-conformance`](../../scorers/spec-conformance/scorer.md).
 3. Return explicit verdicts (`approve`, `revise`, or `block`) with numeric
    scores in `[0.0, 1.0]`. Any score `< 0.8` routes back to `implement`.
+4. Once a branch advances to `handoff` and its pull request enters **In Review**,
+   if **Claude Opus** and `/lean-review` are available, launch Claude Opus to
+   run `/lean-review` on the PR with explicit instructions to post review
+   comments directly on GitHub (or note unavailability without blocking the
+   required automated checks).
