@@ -38,8 +38,10 @@ including `config/`, `docs/`, `factory/`, and `tools/copier/`.
 - **Protected files:** Do **not** edit `.github/workflows/publish.yml` or
   `.factory/readiness-report.json` (and do not push `image-v*` release tags)
   during routine development without explicit maintainer authorization. A
-  repo-local guardrail hook (`.factory/hooks/protect-critical-files.sh`) blocks
-  edits to those paths unless `RDC_ALLOW_PROTECTED_EDIT=1` is explicitly set.
+  Factory agent `PreToolUse` hook (`.factory/hooks/protect-critical-files.sh`,
+  registered in `.factory/settings.json`) blocks agent `Edit`/`Create`/`Write`
+  tool calls on those paths unless `RDC_ALLOW_PROTECTED_EDIT=1` is explicitly
+  set; it does not block human editor edits or direct shell/Git commands.
   For intentional releases, follow the
   [maintainer release workflow](README.md#releasing-the-kit-maintainer).
 
@@ -58,8 +60,11 @@ Run commands from the repository root.
    `docker` and `gh auth`. On Debian/Ubuntu hosts, pass `--apply` to install
    missing `apt` packages, or `--apply --verify` to also run
    `./scripts/run-pr-checks.sh` and `python3 scripts/check-release-health.py`.
-   Alternatively, open the checkout in the lightweight maintainer dev container
-   under `.devcontainer/` (distinct from `template/.devcontainer/`).
+   A lightweight maintainer dev container also exists under `.devcontainer/`
+   (distinct from `template/.devcontainer/`), preinstalled with `bash`, `curl`,
+   `git`, `jq`, `python3`, and `shellcheck` to run `./scripts/run-pr-checks.sh`
+   directly; it omits `just`, `gh`, `go`, `rg`, `sudo`, and the `docker` CLI,
+   so `just` recipes, `--apply`, and Docker-backed checks must run on the host.
 
 2. **Enable the optional maintainer pre-commit hook:**
 
@@ -153,11 +158,14 @@ and `breaking` labels from the PR title and `area:*` labels from changed paths.
   `TODO(#123)` or a full issue URL (`python3 scripts/check-debt-markers.py`).
 - **Test naming conventions** (enforced by
   `python3 scripts/check-test-conventions.py`):
-  - Shell tests under `tests/`: executable (`0755`) kebab-case files matching
+  - Regular files directly under `tests/`: every regular file directly under
+    `tests/` (not only shell tests) must be executable (`os.X_OK`) and match
     `tests/<kebab-case>.sh` (`^[a-z][a-z0-9-]*\.sh$`).
   - Rust tests under `tests/sample-crate/`: `snake_case` `#[test]` functions.
-  - Go tests under `image/`: `<snake_case>_test.go` files with `Test[A-Z]*`
-    functions.
+  - Go tests under `image/`: any `.go` file whose stem contains `test` or that
+    declares a top-level function taking `*testing.T` must be named
+    `<snake_case>_test.go`, and every top-level function taking `*testing.T`
+    must match `^Test[A-Z][A-Za-z0-9_]*$`.
 - **File size and duplication:** Keep tracked files within 1 MiB
   (`python3 scripts/check-large-files.py`) and avoid duplicated code blocks
   (`python3 scripts/check-duplicates.py`).
@@ -172,10 +180,11 @@ and `breaking` labels from the PR title and `area:*` labels from changed paths.
      checks with the reason.
    - **Release impact:** Note any image release, kit release, or pin update
      needed, or write `None`.
-2. **Wait for required CI checks** to pass on the final head commit:
+2. **Wait for GitHub Actions CI checks** to pass on the final head commit:
    - `PR checks` (`ShellCheck and maintainer guide`, `Copier render smoke`,
      `GitHub workflow lint`, `Dockerfile lint`, `Image LSP unit tests`)
-   - `Automated PR review`
+   - `Automated PR review` (runs on same-repository branches only; skipped on
+     fork PRs)
    - `CodeQL`
 3. **Complete In Review pass and resolve comments:** When a PR enters
    **In Review**, if Claude Opus and `/lean-review` are available in the
