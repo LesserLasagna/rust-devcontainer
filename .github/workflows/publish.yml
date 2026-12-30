@@ -2,7 +2,9 @@
 #
 # Each architecture builds natively (ubuntu-latest for linux/amd64 and
 # ubuntu-24.04-arm for linux/arm64) with per-arch GHCR BuildKit registry
-# caching, pushes by digest with SLSA provenance and SPDX SBOM attestations,
+# caching for builder stages (--no-cache-filter dev ensures fresh apt
+# security updates and install-tools.sh SHA-256 verification on every
+# release), pushes by digest with SLSA provenance and SPDX SBOM attestations,
 # and merges into a single multi-arch OCI index at
 # ghcr.io/<owner>/rust-devcontainer:X.Y.Z. Then scripts/release X.Y.Z <digest>
 # pins it into the template and prints the commands for the template tag vX.Y.Z.
@@ -27,7 +29,7 @@ jobs:
   build:
     name: Build (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: write
@@ -92,6 +94,7 @@ jobs:
             --label "org.opencontainers.image.revision=$REVISION" \
             --cache-from "type=registry,ref=$repo:buildcache-$ARCH" \
             --cache-to "type=registry,ref=$repo:buildcache-$ARCH,mode=max,oci-mediatypes=true,image-manifest=true" \
+            --no-cache-filter dev \
             --provenance=mode=max \
             --sbom=true \
             --output "type=image,name=$repo,push-by-digest=true,name-canonical=true,push=true" \
@@ -110,7 +113,7 @@ jobs:
           name: digest-${{ matrix.arch }}
           path: digest-${{ matrix.arch }}.txt
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
       - name: Log out
         if: always()

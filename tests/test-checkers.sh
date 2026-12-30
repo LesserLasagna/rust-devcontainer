@@ -342,6 +342,8 @@ reset_work
 cp "$root/image/tools.lock" "$work/image/tools.lock"
 cp "$root/image/install-tools.sh" "$work/image/install-tools.sh"
 cp "$root/image/Dockerfile" "$work/image/Dockerfile"
+cp "$root/tools/copier/Dockerfile" "$work/tools/copier/Dockerfile"
+cp "$root/tools/copier/requirements.txt" "$work/tools/copier/requirements.txt"
 python3 "$root/scripts/check-image-deps.py" --root "$work" >/dev/null
 
 # Missing ARM64 checksum
@@ -363,6 +365,75 @@ expect_fail "check-image-deps duplicate tools.lock variable" python3 "$root/scri
 cp "$root/image/tools.lock" "$work/image/tools.lock"
 printf '\nUNUSED_TOOL_VERSION=1.0.0\n' >>"$work/image/tools.lock"
 expect_fail "check-image-deps unused tools.lock variable" python3 "$root/scripts/check-image-deps.py" --root "$work"
+
+# CARGO_MUTANTS_VERSION ARG drift between image/Dockerfile and image/tools.lock
+cp "$root/image/tools.lock" "$work/image/tools.lock"
+python3 - "$work/image/Dockerfile" <<'PY'
+import re, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+p.write_text(
+    re.sub(r"ARG CARGO_MUTANTS_VERSION=[0-9.]+", "ARG CARGO_MUTANTS_VERSION=0.0.1", p.read_text(encoding="utf-8")),
+    encoding="utf-8",
+)
+PY
+expect_fail "check-image-deps CARGO_MUTANTS_VERSION drift" python3 "$root/scripts/check-image-deps.py" --root "$work"
+cp "$root/image/Dockerfile" "$work/image/Dockerfile"
+
+# Copier requirements: commented --require-hashes must not satisfy pip install check
+python3 - "$work/tools/copier/Dockerfile" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+text = p.read_text(encoding="utf-8").replace("--require-hashes ", "")
+p.write_text("# --require-hashes\n" + text, encoding="utf-8")
+PY
+expect_fail "check-image-deps commented --require-hashes" python3 "$root/scripts/check-image-deps.py" --root "$work"
+
+# Copier requirements: missing --only-binary=:all:
+cp "$root/tools/copier/Dockerfile" "$work/tools/copier/Dockerfile"
+python3 - "$work/tools/copier/Dockerfile" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+p.write_text(p.read_text(encoding="utf-8").replace("--only-binary=:all: ", ""), encoding="utf-8")
+PY
+expect_fail "check-image-deps missing --only-binary=:all:" python3 "$root/scripts/check-image-deps.py" --root "$work"
+cp "$root/tools/copier/Dockerfile" "$work/tools/copier/Dockerfile"
+
+# Copier requirements: missing --hash on a package
+python3 - "$work/tools/copier/requirements.txt" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+p.write_text(p.read_text(encoding="utf-8") + "\nfoo==1.0.0\n", encoding="utf-8")
+PY
+expect_fail "check-image-deps copier requirement missing hash" python3 "$root/scripts/check-image-deps.py" --root "$work"
+
+# Copier requirements: copier== version mismatch
+cp "$root/tools/copier/requirements.txt" "$work/tools/copier/requirements.txt"
+python3 - "$work/tools/copier/requirements.txt" <<'PY'
+import re, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+p.write_text(re.sub(r"^copier==[0-9.]+", "copier==0.0.1", p.read_text(encoding="utf-8"), flags=re.M), encoding="utf-8")
+PY
+expect_fail "check-image-deps copier version mismatch in requirements.txt" python3 "$root/scripts/check-image-deps.py" --root "$work"
+
+# Copier requirements: platform-specific compiled package with only one arch hash
+cp "$root/tools/copier/requirements.txt" "$work/tools/copier/requirements.txt"
+python3 - "$work/tools/copier/requirements.txt" <<'PY'
+import re, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+text = re.sub(
+    r"(pydantic-core==[^\n]+\\\n\s+--hash=sha256:[0-9a-f]{64}) \\\n\s+--hash=sha256:[0-9a-f]{64}",
+    r"\1",
+    p.read_text(encoding="utf-8"),
+)
+p.write_text(text, encoding="utf-8")
+PY
+expect_fail "check-image-deps single-arch hash on compiled package" python3 "$root/scripts/check-image-deps.py" --root "$work"
 
 # 7i. image/install-tools.sh: TARGETARCH resolution and checksum selection
 (

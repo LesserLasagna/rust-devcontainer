@@ -22,6 +22,10 @@ COPIER_FROM_RE = re.compile(r"^FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+\S+)
 COPIER_ARG_RE = re.compile(r"^ARG\s+COPIER_VERSION=([0-9]+\.[0-9]+\.[0-9]+[^\s'\"]*)\s*$")
 REQ_PIN_RE = re.compile(r"^([A-Za-z0-9_.-]+)==([^\s\\]+)(.*)$")
 REQ_HASH_RE = re.compile(r"--hash=sha256:([0-9a-f]{64})\b")
+PIP_INSTALL_RE = re.compile(r"\bpip(?:3)?\s+install\b([^&;|]*)")
+# Platform-specific packages with compiled/arch-specific wheels must carry
+# distinct hashes for both linux/amd64 and linux/arm64.
+MULTIARCH_COPIER_PACKAGES = frozenset({"markupsafe", "pydantic-core", "pyyaml", "wcwidth"})
 KIT_PYTHON_IMAGE_RE = re.compile(r"^python_image=['\"]?([^\s'\"]+)['\"]?\s*$")
 KIT_COPIER_VERSION_RE = re.compile(r"^copier_version=['\"]?([0-9]+\.[0-9]+\.[0-9]+[^\s'\"]*)['\"]?\s*$")
 KIT_INLINE_COPIER_RE = re.compile(r"\bcopier==([0-9]+\.[0-9]+\.[0-9]+[^\s'\"]*)")
@@ -192,14 +196,30 @@ def check_cargo_mutants_parity(logical_lines, lock_values):
 def check_copier_requirements(copier_dockerfile_text, requirements_path, copier_version):
     """Verify tools/copier/requirements.txt hash-pins copier==<COPIER_VERSION> and all deps."""
     violations = []
-    if "--require-hashes" not in copier_dockerfile_text:
-        violations.append(
-            "tools/copier/Dockerfile: pip install must enforce --require-hashes"
-        )
-    if "--only-binary=:all:" not in copier_dockerfile_text:
-        violations.append(
-            "tools/copier/Dockerfile: pip install must enforce --only-binary=:all:"
-        )
+    pip_cmds = []
+    for _, stmt in logical_dockerfile_lines(copier_dockerfile_text):
+        if not stmt.upper().startswith("RUN "):
+            continue
+        for match in PIP_INSTALL_RE.finditer(stmt):
+            pip_cmds.append(match.group(1).split())
+
+    if not pip_cmds:
+        violations.append("tools/copier/Dockerfile: missing RUN pip install invocation")
+    else:
+        for tokens in pip_cmds:
+            if "--require-hashes" not in tokens:
+                violations.append(
+                    "tools/copier/Dockerfile: pip install must enforce --require-hashes"
+                )
+            if "--only-binary=:all:" not in tokens:
+                violations.append(
+                    "tools/copier/Dockerfile: pip install must enforce --only-binary=:all:"
+                )
+            if "-r" not in tokens and "--requirement" not in tokens:
+                violations.append(
+                    "tools/copier/Dockerfile: pip install must install from a requirements file (-r)"
+                )
+
     if not requirements_path.is_file():
         violations.append("tools/copier/requirements.txt: missing hash-pinned lockfile")
         return violations
@@ -219,11 +239,22 @@ def check_copier_requirements(copier_dockerfile_text, requirements_path, copier_
             continue
         pkg, ver, rest = pin_match.group(1), pin_match.group(2), pin_match.group(3)
         hashes = REQ_HASH_RE.findall(rest)
-        if not hashes:
+        unique_hashes = set(hashes)
+        if not unique_hashes:
             violations.append(
                 f"tools/copier/requirements.txt:{line_no}: package {pkg}=={ver} is missing --hash=sha256:..."
             )
-        if pkg.lower() == "copier":
+        elif len(unique_hashes) != len(hashes):
+            violations.append(
+                f"tools/copier/requirements.txt:{line_no}: package {pkg}=={ver} has duplicate --hash entries"
+            )
+        pkg_norm = pkg.lower().replace("_", "-")
+        if pkg_norm in MULTIARCH_COPIER_PACKAGES and len(unique_hashes) < 2:
+            violations.append(
+                f"tools/copier/requirements.txt:{line_no}: platform-specific package {pkg}=={ver} "
+                "must pin distinct wheel hashes for both linux/amd64 and linux/arm64"
+            )
+        if pkg_norm == "copier":
             req_copier_version = ver
 
     if not req_copier_version:

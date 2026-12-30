@@ -57,14 +57,32 @@ func resolveTraceID() string {
 	return cachedTraceID
 }
 
+func fallbackWriteExisting(path string, data []byte, primaryErr error) error {
+	// Support pre-created writable files in read-only dirs and single-file bind
+	// mounts where CreateTemp/Rename cannot operate in the parent directory.
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return primaryErr
+	}
+	return os.WriteFile(path, data, info.Mode().Perm())
+}
+
+func targetFileMode(path string) os.FileMode {
+	if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+		return info.Mode().Perm()
+	}
+	return 0600
+}
+
 func writeFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0750); err != nil {
 		return err
 	}
+	mode := targetFileMode(path)
 	tmp, err := os.CreateTemp(dir, ".rdc-tmp-*")
 	if err != nil {
-		return err
+		return fallbackWriteExisting(path, data, err)
 	}
 	tmpName := tmp.Name()
 	cleanup := true
@@ -77,7 +95,7 @@ func writeFileAtomic(path string, data []byte) error {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Chmod(0600); err != nil {
+	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -85,7 +103,7 @@ func writeFileAtomic(path string, data []byte) error {
 		return err
 	}
 	if err := os.Rename(tmpName, path); err != nil {
-		return err
+		return fallbackWriteExisting(path, data, err)
 	}
 	cleanup = false
 	return nil

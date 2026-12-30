@@ -65,17 +65,23 @@ func monitorSnapshots(metricsPath, errorPath string, done <-chan struct{}) error
 	}
 }
 
-func countAnalyticsEvents(path string) (int, int, error) {
+func countAnalyticsEvents(path string) (int, int, string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, "", err
 	}
 	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
 	okCount, errCount := 0, 0
+	traceID := ""
 	for _, line := range lines {
 		var ev lspAnalyticsEvent
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			return 0, 0, fmt.Errorf("invalid analytics JSON line %q: %w", line, err)
+			return 0, 0, "", fmt.Errorf("invalid analytics JSON line %q: %w", line, err)
+		}
+		if traceID == "" {
+			traceID = ev.TraceID
+		} else if ev.TraceID != traceID {
+			return 0, 0, "", fmt.Errorf("inconsistent trace_id %q != %q", ev.TraceID, traceID)
 		}
 		switch ev.Event {
 		case "lsp_write_message":
@@ -84,7 +90,7 @@ func countAnalyticsEvents(path string) (int, int, error) {
 			errCount++
 		}
 	}
-	return okCount, errCount, nil
+	return okCount, errCount, traceID, nil
 }
 
 func TestSavedChangesNotifyCheckOnSave(t *testing.T) {
@@ -251,13 +257,44 @@ func TestAnalyticsEventRecording(t *testing.T) {
 	}
 }
 
+func runConcurrentWriteWorkers(numWorkers, perWorker int) error {
+	errCh := make(chan error, numWorkers*perWorker)
+	var wg sync.WaitGroup
+	for i := 0; i < numWorkers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < perWorker; j++ {
+				if j%2 == 0 {
+					if err := WriteMessage(&captureBuffer{}, &Message{JSONRPC: "2.0", Method: "initialized"}); err != nil {
+						errCh <- fmt.Errorf("unexpected write error: %w", err)
+					}
+				} else if err := WriteMessage(&failingWriter{err: errors.New("concurrent fail")}, &Message{JSONRPC: "2.0", Method: "textDocument/hover"}); err == nil {
+					errCh <- errors.New("expected write error from failingWriter")
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		return err
+	}
+	return nil
+}
+
 func TestObservabilityConcurrentWrites(t *testing.T) {
 	dir := t.TempDir()
 	metricsPath := filepath.Join(dir, "lsp.prom")
 	errorPath := filepath.Join(dir, "lsp-error.json")
 	analyticsPath := filepath.Join(dir, "lsp-analytics.jsonl")
 
-	t.Setenv("RDC_TRACE_ID", "00112233445566778899aabbccddeeff")
+	// Reset cachedTraceID with RDC_TRACE_ID unset so concurrent goroutines
+	// race lazy trace-ID initialization under -race.
+	traceMu.Lock()
+	cachedTraceID = ""
+	traceMu.Unlock()
+	t.Setenv("RDC_TRACE_ID", "")
 	t.Setenv("RDC_LSP_METRICS_FILE", metricsPath)
 	t.Setenv("RDC_LSP_ERROR_REPORT_FILE", errorPath)
 	t.Setenv("RDC_LSP_ANALYTICS_FILE", analyticsPath)
@@ -273,23 +310,9 @@ func TestObservabilityConcurrentWrites(t *testing.T) {
 		monitorErrCh <- monitorSnapshots(metricsPath, errorPath, done)
 	}()
 
-	var wg sync.WaitGroup
-	for i := 0; i < numWorkers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < perWorker; j++ {
-				if j%2 == 0 {
-					if err := WriteMessage(&captureBuffer{}, &Message{JSONRPC: "2.0", Method: "initialized"}); err != nil {
-						t.Errorf("unexpected write error: %v", err)
-					}
-				} else if err := WriteMessage(&failingWriter{err: errors.New("concurrent fail")}, &Message{JSONRPC: "2.0", Method: "textDocument/hover"}); err == nil {
-					t.Error("expected write error from failingWriter")
-				}
-			}
-		}()
+	if err := runConcurrentWriteWorkers(numWorkers, perWorker); err != nil {
+		t.Error(err)
 	}
-	wg.Wait()
 	close(done)
 	if err := <-monitorErrCh; err != nil {
 		t.Fatal(err)
@@ -307,12 +330,44 @@ func TestObservabilityConcurrentWrites(t *testing.T) {
 		t.Fatalf("final metrics mismatch: got (%d,%d), want (%d,%d)", gotMsgs, gotErrs, wantMsgs, wantErrs)
 	}
 
-	okCount, errCount, err := countAnalyticsEvents(analyticsPath)
+	okCount, errCount, traceID, err := countAnalyticsEvents(analyticsPath)
 	if err != nil {
 		t.Fatalf("analytics verification failed: %v", err)
+	}
+	if len(traceID) != 32 {
+		t.Fatalf("expected 32-hex auto trace ID, got %q", traceID)
 	}
 	expectedHalf := numWorkers * (perWorker / 2)
 	if okCount != expectedHalf || errCount != expectedHalf {
 		t.Fatalf("unexpected event counts: ok=%d err=%d want=%d", okCount, errCount, expectedHalf)
+	}
+}
+
+func TestObservabilityReadOnlyDirFallback(t *testing.T) {
+	dir := t.TempDir()
+	metricsPath := filepath.Join(dir, "lsp.prom")
+	if err := os.WriteFile(metricsPath, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Verify atomic rename preserves pre-created file mode (e.g. 0644 for collectors).
+	if err := writePrometheusMetrics(metricsPath); err != nil {
+		t.Fatalf("atomic write failed: %v", err)
+	}
+	if info, err := os.Stat(metricsPath); err != nil || info.Mode().Perm() != 0644 {
+		t.Fatalf("expected preserved mode 0644 after atomic write, got err=%v info=%v", err, info)
+	}
+
+	// Verify read-only parent directory falls back to in-place write on existing file.
+	if err := os.Chmod(dir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+
+	if err := writePrometheusMetrics(metricsPath); err != nil {
+		t.Fatalf("expected fallback write to pre-created file in read-only dir to succeed: %v", err)
+	}
+	raw, err := os.ReadFile(metricsPath)
+	if err != nil || !strings.Contains(string(raw), "rdc_lsp_messages_total") {
+		t.Fatalf("unexpected fallback metrics content: err=%v raw=%q", err, string(raw))
 	}
 }

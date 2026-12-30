@@ -121,13 +121,14 @@ RUN mkdir -p /etc/rust-devcontainer \
 # the read-only /usr/local/cargo/bin. RUSTUP_AUTO_INSTALL=0: a toolchain or
 # component the image lacks is an error, never a download.
 # On aarch64-unknown-linux-gnu (which still defaults to ld.bfd in Rust 1.100.1),
-# opt into the pinned mold linker; x86_64 already defaults to rust-lld.
+# select mold via a cc wrapper rather than RUSTFLAGS so consumer [build]
+# rustflags and RUSTFLAGS still compose; x86_64 already defaults to rust-lld.
 ENV CARGO_HOME=/cache/cargo \
     CARGO_TARGET_DIR=/cache/target \
     RUSTUP_HOME=/usr/local/rustup \
     RUSTUP_AUTO_INSTALL=0 \
     CARGO_TERM_COLOR=auto \
-    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold" \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=/usr/local/bin/rdc-mold-cc \
     RUST_DEVCONTAINER=1 \
     PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 

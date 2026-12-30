@@ -244,6 +244,8 @@ main() {
     "$gh/rui314/mold/releases/download/v$MOLD_VERSION/mold-$MOLD_VERSION-$linux_arch-linux.tar.gz" \
     "$(select_sha256 "$arch" "$MOLD_SHA256_AMD64" "$MOLD_SHA256_ARM64")" mold
   ln -sf mold /usr/local/bin/ld.mold
+  printf '#!/bin/sh\nexec cc -fuse-ld=mold "$@"\n' >/usr/local/bin/rdc-mold-cc
+  chmod 0755 /usr/local/bin/rdc-mold-cc
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
