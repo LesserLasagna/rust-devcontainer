@@ -8,15 +8,20 @@ import sys
 from _git_checks import parse_rust_pins, repo_root
 
 
-FROM_STAGE_RE = re.compile(r"^FROM\s+\S+(?:\s+AS\s+([A-Za-z0-9_.-]+))?\s*$", re.I)
+FROM_STAGE_RE = re.compile(
+    r"^FROM\s+(?:--platform=\S+\s+)?\S+(?:\s+AS\s+([A-Za-z0-9_.-]+))?\s*$", re.I
+)
 COPY_FROM_RE = re.compile(r"^COPY\s+.*--from=([A-Za-z0-9_.-]+)\b", re.I)
+MUTANTS_ARG_RE = re.compile(r"^ARG\s+CARGO_MUTANTS_VERSION=([0-9]+\.[0-9]+\.[0-9]+[^\s'\"]*)\s*$")
 LOCK_VAR_RE = re.compile(r"^([A-Z][A-Z0-9_]*)=(.+)$")
 LOCK_SHA_RE = re.compile(r"^([A-Z][A-Z0-9_]*)_SHA256(?:_([A-Z0-9_]+))?$")
 HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 REQUIRED_TOOL_ARCHES = ("AMD64", "ARM64")
 DIGEST_IMAGE_RE = re.compile(r"^[^\s'\"]+@sha256:[0-9a-f]{64}$")
-COPIER_FROM_RE = re.compile(r"^FROM\s+(\S+)(?:\s+AS\s+\S+)?\s*$", re.I)
+COPIER_FROM_RE = re.compile(r"^FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+\S+)?\s*$", re.I)
 COPIER_ARG_RE = re.compile(r"^ARG\s+COPIER_VERSION=([0-9]+\.[0-9]+\.[0-9]+[^\s'\"]*)\s*$")
+REQ_PIN_RE = re.compile(r"^([A-Za-z0-9_.-]+)==([^\s\\]+)(.*)$")
+REQ_HASH_RE = re.compile(r"--hash=sha256:([0-9a-f]{64})\b")
 KIT_PYTHON_IMAGE_RE = re.compile(r"^python_image=['\"]?([^\s'\"]+)['\"]?\s*$")
 KIT_COPIER_VERSION_RE = re.compile(r"^copier_version=['\"]?([0-9]+\.[0-9]+\.[0-9]+[^\s'\"]*)['\"]?\s*$")
 KIT_INLINE_COPIER_RE = re.compile(r"\bcopier==([0-9]+\.[0-9]+\.[0-9]+[^\s'\"]*)")
@@ -93,6 +98,7 @@ def check_apt_packages(logical_lines):
 def check_tools_lock(lock_path, consumers_text):
     defined = []
     seen = {}
+    values = {}
     versions = set()
     sha_by_tool = {}
     violations = []
@@ -112,6 +118,7 @@ def check_tools_lock(lock_path, consumers_text):
             )
             continue
         seen[var] = line_no
+        values[var] = value
         defined.append((line_no, var))
 
         if var.endswith("_VERSION"):
@@ -154,16 +161,89 @@ def check_tools_lock(lock_path, consumers_text):
                     f"(multi-arch tools.lock requires both AMD64 and ARM64 checksums)"
                 )
 
-    return len(defined), violations
+    return len(defined), values, violations
 
 
-def check_copier_pin_parity(copier_dockerfile_path, kit_status_path):
-    """Verify template/scripts/kit-status matches tools/copier/Dockerfile pins."""
+def check_cargo_mutants_parity(logical_lines, lock_values):
+    """Verify ARG CARGO_MUTANTS_VERSION in image/Dockerfile matches image/tools.lock."""
+    lock_ver = lock_values.get("CARGO_MUTANTS_VERSION")
+    if not lock_ver:
+        return ["image/tools.lock: missing CARGO_MUTANTS_VERSION"]
+
+    dockerfile_ver = None
+    for _, stmt in logical_lines:
+        match = MUTANTS_ARG_RE.match(stmt)
+        if match:
+            dockerfile_ver = match.group(1)
+            break
+
+    if not dockerfile_ver:
+        return [
+            "image/Dockerfile: missing ARG CARGO_MUTANTS_VERSION=<semver> in mutants stage"
+        ]
+    if dockerfile_ver != lock_ver:
+        return [
+            f"image/Dockerfile: ARG CARGO_MUTANTS_VERSION ({dockerfile_ver}) does not match "
+            f"image/tools.lock CARGO_MUTANTS_VERSION ({lock_ver})"
+        ]
+    return []
+
+
+def check_copier_requirements(copier_dockerfile_text, requirements_path, copier_version):
+    """Verify tools/copier/requirements.txt hash-pins copier==<COPIER_VERSION> and all deps."""
+    violations = []
+    if "--require-hashes" not in copier_dockerfile_text:
+        violations.append(
+            "tools/copier/Dockerfile: pip install must enforce --require-hashes"
+        )
+    if "--only-binary=:all:" not in copier_dockerfile_text:
+        violations.append(
+            "tools/copier/Dockerfile: pip install must enforce --only-binary=:all:"
+        )
+    if not requirements_path.is_file():
+        violations.append("tools/copier/requirements.txt: missing hash-pinned lockfile")
+        return violations
+
+    req_copier_version = None
+    entries = logical_dockerfile_lines(requirements_path.read_text(encoding="utf-8"))
+    if not entries:
+        violations.append("tools/copier/requirements.txt: lockfile is empty")
+        return violations
+
+    for line_no, stmt in entries:
+        pin_match = REQ_PIN_RE.match(stmt)
+        if not pin_match:
+            violations.append(
+                f"tools/copier/requirements.txt:{line_no}: expected exact pin <pkg>==<version>"
+            )
+            continue
+        pkg, ver, rest = pin_match.group(1), pin_match.group(2), pin_match.group(3)
+        hashes = REQ_HASH_RE.findall(rest)
+        if not hashes:
+            violations.append(
+                f"tools/copier/requirements.txt:{line_no}: package {pkg}=={ver} is missing --hash=sha256:..."
+            )
+        if pkg.lower() == "copier":
+            req_copier_version = ver
+
+    if not req_copier_version:
+        violations.append("tools/copier/requirements.txt: missing copier==<semver> entry")
+    elif copier_version and req_copier_version != copier_version:
+        violations.append(
+            f"tools/copier/requirements.txt: copier=={req_copier_version} does not match "
+            f"tools/copier/Dockerfile ARG COPIER_VERSION ({copier_version})"
+        )
+    return violations
+
+
+def check_copier_pin_parity(copier_dockerfile_path, kit_status_path, requirements_path=None):
+    """Verify template/scripts/kit-status and requirements.txt match tools/copier/Dockerfile pins."""
     violations = []
 
+    copier_dockerfile_text = copier_dockerfile_path.read_text(encoding="utf-8")
     copier_image = None
     copier_version = None
-    for _, stmt in logical_dockerfile_lines(copier_dockerfile_path.read_text(encoding="utf-8")):
+    for _, stmt in logical_dockerfile_lines(copier_dockerfile_text):
         if copier_image is None:
             from_match = COPIER_FROM_RE.match(stmt)
             if from_match:
@@ -224,6 +304,11 @@ def check_copier_pin_parity(copier_dockerfile_path, kit_status_path):
             f"tools/copier/Dockerfile ARG COPIER_VERSION ({copier_version})"
         )
 
+    if requirements_path is not None:
+        violations.extend(
+            check_copier_requirements(copier_dockerfile_text, requirements_path, copier_version)
+        )
+
     return copier_version, violations
 
 
@@ -264,6 +349,7 @@ def main(argv=None):
     tools_lock_path = root / "image" / "tools.lock"
     install_tools_path = root / "image" / "install-tools.sh"
     copier_dockerfile_path = root / "tools" / "copier" / "Dockerfile"
+    copier_requirements_path = root / "tools" / "copier" / "requirements.txt"
     kit_status_path = root / "template" / "scripts" / "kit-status"
 
     dockerfile_text = dockerfile_path.read_text(encoding="utf-8")
@@ -272,19 +358,22 @@ def main(argv=None):
 
     stage_count, stage_violations = check_dockerfile_stages(logical_lines)
     pkg_count, pkg_violations = check_apt_packages(logical_lines)
-    var_count, var_violations = check_tools_lock(
+    var_count, lock_values, var_violations = check_tools_lock(
         tools_lock_path,
         dockerfile_text + "\n" + install_tools_text,
     )
+    mutants_violations = check_cargo_mutants_parity(logical_lines, lock_values)
     copier_version, copier_violations = check_copier_pin_parity(
         copier_dockerfile_path,
         kit_status_path,
+        copier_requirements_path,
     )
     rust_version, rust_violations = check_rust_pin_parity(root)
 
     violations = [
         *stage_violations,
         *var_violations,
+        *mutants_violations,
         *pkg_violations,
         *copier_violations,
         *rust_violations,

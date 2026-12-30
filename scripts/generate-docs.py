@@ -62,7 +62,7 @@ def parse_copier_yml(path):
 
 def parse_dockerfiles(paths):
     images = []
-    pattern = re.compile(r"^FROM\s+(\S+)(?:\s+AS\s+(\S+))?\s*$")
+    pattern = re.compile(r"^FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?\s*$")
     for rel_path in paths:
         full = ROOT / rel_path
         for line in full.read_text(encoding="utf-8").splitlines():
