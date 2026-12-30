@@ -14,11 +14,9 @@ changelog:
     - title: Features
       labels:
         - "type: feature"
-        - enhancement
     - title: Bug Fixes
       labels:
         - "type: bug"
-        - bug
     - title: Documentation
       labels:
         - "type: docs"

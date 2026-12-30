@@ -69,6 +69,12 @@ expect_fail "wrong column count" "expected 3 tab-separated columns" \
 expect_pass "valid P2 issue" \
   scripts/audit-labels --labels-json '["type: feature", "area: ci", "P2"]'
 
+expect_pass "valid untriaged bug template issue without area:*" \
+  scripts/audit-labels --labels-json '["type: bug", "needs-triage"]'
+
+expect_pass "valid untriaged feature template issue without area:*" \
+  scripts/audit-labels --labels-json '["type: feature", "needs-triage"]'
+
 expect_pass "valid needs-triage multi-area pipeline issue" \
   scripts/audit-labels --labels-json '{"number":42,"labels":[{"name":"type: bug"},{"name":"area: image"},{"name":"area: lsp"},{"name":"needs-triage"},{"name":"feature-pipeline"},{"name":"stage:implement"},{"name":"breaking"}]}'
 
@@ -76,11 +82,20 @@ expect_pass "valid needs-triage multi-area pipeline issue" \
 expect_fail "missing type:*" "missing required 'type: *' label" \
   scripts/audit-labels --labels-json '["area: ci", "P2"]'
 
+expect_fail "untriaged missing type:*" "missing required 'type: *' label" \
+  scripts/audit-labels --labels-json '["needs-triage"]'
+
 expect_fail "duplicate type:*" "duplicate 'type: *' labels" \
   scripts/audit-labels --labels-json '["type: bug", "type: chore", "area: ci", "P1"]'
 
-expect_fail "missing area:*" "missing required 'area: *' label" \
-  scripts/audit-labels --labels-json '["type: bug", "needs-triage"]'
+expect_fail "triaged missing area:*" "missing required 'area: *' label" \
+  scripts/audit-labels --labels-json '["type: bug", "P2"]'
+
+expect_fail "needs-triage with priority still requires area:*" "missing required 'area: *' label" \
+  scripts/audit-labels --labels-json '["type: bug", "needs-triage", "P2"]'
+
+expect_fail "untriaged with unknown label" "unknown label(s) not in catalog" \
+  scripts/audit-labels --labels-json '["type: bug", "needs-triage", "nonexistent-label"]'
 
 expect_fail "missing priority or triage" "missing priority (P0-P3) or 'needs-triage'" \
   scripts/audit-labels --labels-json '["type: chore", "area: docs"]'
@@ -176,8 +191,9 @@ grep -Fq 'label create area: ci --color 1d76db --description CI --repo owner/rep
 grep -Fq 'label create P0 --color b60205 --description Priority 0 --force --repo owner/repo' "$tmp/gh.log"
 grep -Fq 'label delete legacy-extra --yes --repo owner/repo' "$tmp/gh.log"
 
-# 6. Verify repository issue templates, Dependabot, and alert script use canonical labels.
+# 6. Verify repository issue templates, release.yml, Dependabot, canonical-board skill, and alert script use canonical labels.
 python3 - <<'PY'
+import importlib.machinery
 import importlib.util
 from pathlib import Path
 import re
@@ -186,6 +202,11 @@ import sys
 root = Path.cwd()
 sys.path.insert(0, str(root / "scripts"))
 from _labels import load_catalog  # noqa: E402
+
+audit_loader = importlib.machinery.SourceFileLoader("audit_labels", str(root / "scripts" / "audit-labels"))
+audit_spec = importlib.util.spec_from_loader(audit_loader.name, audit_loader)
+audit_mod = importlib.util.module_from_spec(audit_spec)
+audit_loader.exec_module(audit_mod)
 
 catalog = {spec.name for spec in load_catalog(root / ".github" / "labels.tsv")}
 
@@ -198,6 +219,95 @@ for tmpl in sorted((root / ".github" / "ISSUE_TEMPLATE").glob("*.yml")):
     labels = [item.strip().strip("\"'") for item in match.group(1).split(",") if item.strip()]
     unknown = [name for name in labels if name not in catalog]
     assert not unknown, f"{tmpl}: non-canonical labels: {unknown}"
+    violations = audit_mod.audit_issue_labels(labels, catalog)
+    assert not violations, f"{tmpl}: template labels fail audit-labels: {violations}"
+
+config_text = (root / ".github" / "ISSUE_TEMPLATE" / "config.yml").read_text(encoding="utf-8")
+assert "contact_links:" in config_text, ".github/ISSUE_TEMPLATE/config.yml: missing contact_links"
+assert "https://github.com/LesserLasagna/rust-devcontainer/security/advisories/new" in config_text, (
+    ".github/ISSUE_TEMPLATE/config.yml: missing private security advisory URL"
+)
+assert "SECURITY.md" in config_text, ".github/ISSUE_TEMPLATE/config.yml: missing SECURITY.md reference"
+
+release_text = (root / ".github" / "release.yml").read_text(encoding="utf-8")
+release_labels = []
+for block in re.finditer(r"^([ ]*)labels:\n((?:\1[ ]+-\s+.+(?:\n|$))+)", release_text, re.M):
+    for line in block.group(2).splitlines():
+        lbl = line.strip().lstrip("-").strip().strip("\"'")
+        if lbl and lbl != "*":
+            release_labels.append(lbl)
+assert len(release_labels) >= 8, f".github/release.yml: expected category/exclude labels, got {release_labels}"
+unknown_rel = [name for name in release_labels if name not in catalog]
+assert not unknown_rel, f".github/release.yml: non-canonical labels: {unknown_rel}"
+
+# Verify pr-review.yml stale type:*/breaking removal keys off previous Conventional Commit title
+pr_review_text = (root / ".github" / "workflows" / "pr-review.yml").read_text(encoding="utf-8")
+snippet_match = re.search(r"python3 -c '\n(.*?)\n[ ]*'\)", pr_review_text, re.S)
+assert snippet_match, ".github/workflows/pr-review.yml: missing stale-label pruning python snippet"
+snippet = "\n".join(line[10:] if line.startswith(" " * 10) else line for line in snippet_match.group(1).splitlines())
+
+import os, subprocess
+
+def run_pr_review_prune(current, inferred, previous_title=""):
+    env = dict(os.environ)
+    env["CURRENT_JSON"] = __import__("json").dumps(current)
+    env["INFERRED_JSON"] = __import__("json").dumps(inferred)
+    env["PREVIOUS_TITLE"] = previous_title
+    proc = subprocess.run([sys.executable, "-c", snippet], env=env, capture_output=True, text=True, check=True)
+    return [line for line in proc.stdout.splitlines() if line]
+
+# Title edited from feat!: ... to non-conventional title -> drops both type: feature and breaking
+assert run_pr_review_prune(
+    ["type: feature", "breaking", "area: ci"],
+    [],
+    "feat!: drop legacy key",
+) == ["type%3A%20feature", "breaking"]
+# Title edited from feat: ... to fix: ... -> drops stale type: feature
+assert run_pr_review_prune(
+    ["type: feature", "area: ci"],
+    ["type: bug"],
+    "feat: add check",
+) == ["type%3A%20feature"]
+# Non-conventional title edited to another non-conventional title -> preserves hand-applied type:* and breaking
+assert run_pr_review_prune(
+    ["type: bug", "breaking", "area: ci"],
+    [],
+    "Fix crash",
+) == []
+# Non-conventional title edited to conventional title -> replaces hand-applied type:* with inferred type:*
+assert run_pr_review_prune(
+    ["type: bug", "area: ci"],
+    ["type: feature"],
+    "Fix crash",
+) == ["type%3A%20bug"]
+# Non-edit event with new derived type: bug clears pre-existing stale type: feature
+assert run_pr_review_prune(
+    ["type: feature", "area: ci"],
+    ["type: bug", "area: ci"],
+    "",
+) == ["type%3A%20feature"]
+# Non-edit event without derived type preserves manual type label
+assert run_pr_review_prune(
+    ["type: bug", "area: ci"],
+    ["area: ci"],
+    "",
+) == []
+
+board_skill = (root / ".factory" / "skills" / "canonical-board" / "SKILL.md").read_text(encoding="utf-8")
+for stale in ("status: in-progress", "`refactor`", "`test`", "`perf`"):
+    assert stale not in board_skill, f"canonical-board/SKILL.md still references non-canonical {stale}"
+
+# Verify bootstrap-project-board Issue Type options stay aligned with canonical type:* labels
+boot_loader = importlib.machinery.SourceFileLoader(
+    "bootstrap_project_board", str(root / "scripts" / "bootstrap-project-board")
+)
+boot_spec = importlib.util.spec_from_loader(boot_loader.name, boot_loader)
+boot_mod = importlib.util.module_from_spec(boot_spec)
+boot_loader.exec_module(boot_mod)
+catalog_types = {name.split(":", 1)[1].strip() for name in catalog if name.startswith("type: ")}
+assert set(boot_mod.CANONICAL_ISSUE_TYPE_OPTIONS) == catalog_types, (
+    f"bootstrap-project-board Issue Type drift: {boot_mod.CANONICAL_ISSUE_TYPE_OPTIONS} != {sorted(catalog_types)}"
+)
 
 dep_text = (root / ".github" / "dependabot.yml").read_text(encoding="utf-8")
 dep_block = re.search(r"^\s*labels:\n((?:\s+-\s+.+\n)+)", dep_text, re.M)
@@ -273,10 +383,25 @@ assert_pr_labels "ops(ci) + ci files" \
   --title 'ops(ci): wire automated PR labeling' \
   --files scripts/pr-labels.py tests/test-labels.sh .githooks/pre-commit justfile
 
-assert_pr_labels "factory area" \
+assert_pr_labels "factory and .factory areas" \
   '["area: factory", "type: feature"]' \
   --title 'feat(factory): add Open Factory Spec manifest' \
-  --files factory/factory.yaml
+  --files factory/factory.yaml .factory/hooks/protect-critical-files.sh .factory/settings.json
+
+assert_pr_labels "config and .devcontainer -> area: ci" \
+  '["area: ci", "type: chore"]' \
+  --title 'chore(ci): update flags and maintainer devcontainer' \
+  --files config/feature-flags.json config/rollout-channels.json .devcontainer/Dockerfile .devcontainer/devcontainer.json
+
+assert_pr_labels "tools -> area: template" \
+  '["area: template", "type: chore"]' \
+  --title 'chore(template): pin copier image' \
+  --files tools/copier/Dockerfile
+
+assert_pr_labels "examples, CONTRIBUTING.md, SECURITY.md -> area: docs" \
+  '["area: docs", "type: docs"]' \
+  --title 'docs: add contributor and example guides' \
+  --files examples/claude-stop-hook/README.md CONTRIBUTING.md SECURITY.md
 
 assert_pr_labels "unknown prefix fallback" \
   '[]' \

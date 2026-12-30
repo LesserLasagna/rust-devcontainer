@@ -13,6 +13,7 @@ Status, Priority, Issue Type, and Area fields on the project board.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import json
 import re
 import subprocess
@@ -22,11 +23,112 @@ from typing import Any
 CLOSE_RE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b", re.IGNORECASE)
 PRIORITY_RE = re.compile(r"^(?:priority:\s*)?(p[0-3])$", re.IGNORECASE)
 
+# Canonical .github/labels.tsv stage:* -> Project #5 Status option mappings.
+STAGE_STATUS_MAP: dict[str, str] = {
+    "stage:done": "Done",
+    "stage:handoff": "In Review",
+    "stage:spec": "In Progress",
+    "stage:implement": "In Progress",
+    "stage:score": "In Progress",
+    "stage:blocked": "In Progress",
+    "stage:triage": "Triage",
+}
 
-def run_gh(args: list[str]) -> str:
-    proc = subprocess.run(["gh", *args], capture_output=True, text=True)
+IN_PROGRESS_STAGE_LABELS = frozenset(
+    label for label, status in STAGE_STATUS_MAP.items() if status == "In Progress"
+)
+
+PROJECT_ITEMS_QUERY = """
+query($projectId: ID!, $cursor: String) {
+  node(id: $projectId) {
+    ... on ProjectV2 {
+      items(first: 100, after: $cursor) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          content {
+            __typename
+            ... on Issue {
+              number
+              repository {
+                nameWithOwner
+              }
+            }
+          }
+          fieldValues(first: 50) {
+            nodes {
+              ... on ProjectV2ItemFieldSingleSelectValue {
+                name
+                field {
+                  ... on ProjectV2FieldCommon {
+                    name
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+REPO_ISSUES_QUERY = """
+query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    issues(first: 100, after: $cursor, states: [OPEN, CLOSED]) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        number
+        state
+        url
+        labels(first: 100) {
+          nodes {
+            name
+          }
+        }
+        assignees(first: 50) {
+          nodes {
+            login
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+OPEN_PRS_QUERY = """
+query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 100, after: $cursor, states: [OPEN]) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        number
+        body
+        isDraft
+      }
+    }
+  }
+}
+"""
+
+
+def run_gh(args: list[str], stdin_text: str | None = None) -> str:
+    proc = subprocess.run(["gh", *args], input=stdin_text, capture_output=True, text=True)
     if proc.returncode != 0:
-        raise RuntimeError(f"gh {' '.join(args)} failed ({proc.returncode}): {proc.stderr.strip()}")
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise RuntimeError(f"gh {' '.join(args)} failed ({proc.returncode}): {detail}")
     return proc.stdout
 
 
@@ -34,22 +136,80 @@ def gh_json(args: list[str]) -> Any:
     return json.loads(run_gh(args))
 
 
-def collect_open_pr_issues(repo: str) -> set[int]:
-    prs = gh_json(["pr", "list", "--repo", repo, "--state", "open", "--limit", "200", "--json", "number,body"])
-    linked: set[int] = set()
+def gh_graphql(query: str, variables: dict[str, Any]) -> dict[str, Any]:
+    payload = json.dumps({"query": query, "variables": variables})
+    raw = run_gh(["api", "graphql", "--input", "-"], stdin_text=payload)
+    parsed = json.loads(raw)
+    if parsed.get("errors"):
+        messages = "; ".join(str(err.get("message", err)) for err in parsed["errors"])
+        raise RuntimeError(f"gh api graphql returned errors: {messages}")
+    data = parsed.get("data")
+    if not isinstance(data, dict):
+        raise RuntimeError("gh api graphql response missing 'data' object")
+    return data
+
+
+def split_repo(repo: str) -> tuple[str, str]:
+    owner, sep, name = repo.partition("/")
+    if not sep or not owner or not name or "/" in name:
+        raise ValueError(f"invalid repository slug (expected OWNER/REPO): {repo!r}")
+    return owner, name
+
+
+def iter_graphql_pages(
+    query: str,
+    variables: dict[str, Any],
+    extract_connection: Callable[[dict[str, Any]], dict[str, Any]],
+) -> list[dict[str, Any]]:
+    nodes: list[dict[str, Any]] = []
+    cursor: str | None = None
+    while True:
+        page_vars = dict(variables, cursor=cursor)
+        data = gh_graphql(query, page_vars)
+        conn = extract_connection(data)
+        for node in conn.get("nodes") or []:
+            if isinstance(node, dict):
+                nodes.append(node)
+        page_info = conn.get("pageInfo") or {}
+        if not page_info.get("hasNextPage"):
+            break
+        next_cursor = page_info.get("endCursor")
+        if not next_cursor or next_cursor == cursor:
+            raise RuntimeError("GraphQL pagination stalled: hasNextPage=true without advancing endCursor")
+        cursor = str(next_cursor)
+    return nodes
+
+
+def collect_pr_issue_links(repo: str) -> tuple[set[int], set[int]]:
+    """Return (ready_pr_issues, draft_pr_issues) referenced by open pull requests."""
+    owner, name = split_repo(repo)
+    prs = iter_graphql_pages(
+        OPEN_PRS_QUERY,
+        {"owner": owner, "name": name},
+        lambda data: (data.get("repository") or {}).get("pullRequests") or {},
+    )
+    ready: set[int] = set()
+    draft: set[int] = set()
     for pr in prs:
         body = pr.get("body") or ""
+        target = draft if pr.get("isDraft") else ready
         for match in CLOSE_RE.finditer(body):
-            linked.add(int(match.group(1)))
-    return linked
+            target.add(int(match.group(1)))
+    draft -= ready
+    return ready, draft
 
 
-def extract_fields(issue: dict[str, Any], open_pr_issues: set[int]) -> dict[str, str]:
+def extract_fields(
+    issue: dict[str, Any],
+    open_pr_issues: set[int],
+    draft_pr_issues: set[int] | None = None,
+) -> dict[str, str]:
     labels = [lbl.get("name", "") for lbl in issue.get("labels", [])]
     labels_lower = {lbl.lower() for lbl in labels}
     assignees = issue.get("assignees") or []
     state = (issue.get("state") or "").upper()
     number = int(issue["number"])
+    draft_set = draft_pr_issues or set()
 
     priority = ""
     issue_type = ""
@@ -63,13 +223,19 @@ def extract_fields(issue: dict[str, Any], open_pr_issues: set[int]) -> dict[str,
         elif lbl.lower().startswith("area:") and not area:
             area = lbl.split(":", 1)[1].strip().lower()
 
+    # Only CLOSED issues map to Done; a reopened OPEN issue with stale stage:done
+    # must fall through to open-PR / active-stage / triage / todo derivation.
     if state == "CLOSED":
         status = "Done"
-    elif number in open_pr_issues:
+    elif number in open_pr_issues or "stage:handoff" in labels_lower:
         status = "In Review"
-    elif "status: in-progress" in labels_lower or len(assignees) > 0:
+    elif (
+        bool(labels_lower & IN_PROGRESS_STAGE_LABELS)
+        or number in draft_set
+        or len(assignees) > 0
+    ):
         status = "In Progress"
-    elif "needs-triage" in labels_lower or not priority:
+    elif "stage:triage" in labels_lower or "needs-triage" in labels_lower or not priority:
         status = "Triage"
     else:
         status = "Todo"
@@ -104,13 +270,47 @@ def load_field_map(owner: str, project: int) -> dict[str, tuple[str, dict[str, s
     return field_map
 
 
-def load_project_items(owner: str, project: int) -> dict[int, dict[str, Any]]:
-    raw = gh_json(["project", "item-list", str(project), "--owner", owner, "--limit", "500", "--format", "json"])
+def load_project_items(
+    owner: str,
+    project: int,
+    project_id: str | None = None,
+    repo: str | None = None,
+) -> dict[int, dict[str, Any]]:
+    if not project_id:
+        project_meta = gh_json(["project", "view", str(project), "--owner", owner, "--format", "json"])
+        project_id = project_meta["id"]
+
+    def _extract_items(data: dict[str, Any]) -> dict[str, Any]:
+        node = data.get("node")
+        if not isinstance(node, dict) or not isinstance(node.get("items"), dict):
+            raise RuntimeError(f"project node {project_id!r} not found or inaccessible")
+        return node["items"]
+
+    nodes = iter_graphql_pages(PROJECT_ITEMS_QUERY, {"projectId": project_id}, _extract_items)
+    repo_lower = repo.lower() if repo else None
     by_issue: dict[int, dict[str, Any]] = {}
-    for item in raw.get("items", []):
-        content = item.get("content") or {}
-        if content.get("type") == "Issue" and "number" in content:
-            by_issue[int(content["number"])] = item
+    for node in nodes:
+        content = node.get("content") or {}
+        typename = content.get("__typename") or content.get("type")
+        if typename != "Issue" or "number" not in content:
+            continue
+        item_repo = (content.get("repository") or {}).get("nameWithOwner")
+        if repo_lower and isinstance(item_repo, str) and item_repo.lower() != repo_lower:
+            continue
+        number = int(content["number"])
+        entry: dict[str, Any] = {
+            "id": node["id"],
+            "content": {"type": "Issue", "number": number},
+        }
+        for fv in (node.get("fieldValues") or {}).get("nodes") or []:
+            if not isinstance(fv, dict):
+                continue
+            field_obj = fv.get("field") or {}
+            fname = field_obj.get("name")
+            fval = fv.get("name")
+            if isinstance(fname, str) and isinstance(fval, str):
+                entry[fname] = fval
+        by_issue[number] = entry
     return by_issue
 
 
@@ -118,7 +318,28 @@ def load_issues(repo: str, issue_num: int | None) -> list[dict[str, Any]]:
     fields = "number,state,url,labels,assignees"
     if issue_num is not None:
         return [gh_json(["issue", "view", str(issue_num), "--repo", repo, "--json", fields])]
-    return gh_json(["issue", "list", "--repo", repo, "--state", "all", "--limit", "500", "--json", fields])
+    owner, name = split_repo(repo)
+    nodes = iter_graphql_pages(
+        REPO_ISSUES_QUERY,
+        {"owner": owner, "name": name},
+        lambda data: (data.get("repository") or {}).get("issues") or {},
+    )
+    issues: list[dict[str, Any]] = []
+    for node in nodes:
+        labels_nodes = (node.get("labels") or {}).get("nodes") or []
+        assignee_nodes = (node.get("assignees") or {}).get("nodes") or []
+        issues.append(
+            {
+                "number": int(node["number"]),
+                "state": node.get("state") or "",
+                "url": node.get("url") or "",
+                "labels": [{"name": lbl["name"]} for lbl in labels_nodes if isinstance(lbl, dict) and "name" in lbl],
+                "assignees": [
+                    {"login": user["login"]} for user in assignee_nodes if isinstance(user, dict) and "login" in user
+                ],
+            }
+        )
+    return issues
 
 
 def main() -> int:
@@ -133,15 +354,15 @@ def main() -> int:
     project_meta = gh_json(["project", "view", str(args.project), "--owner", args.owner, "--format", "json"])
     project_id = project_meta["id"]
     field_map = load_field_map(args.owner, args.project)
-    items_by_issue = load_project_items(args.owner, args.project)
-    open_pr_issues = collect_open_pr_issues(args.repo)
+    items_by_issue = load_project_items(args.owner, args.project, project_id=project_id, repo=args.repo)
+    open_pr_issues, draft_pr_issues = collect_pr_issue_links(args.repo)
     issues = sorted(load_issues(args.repo, args.issue), key=lambda i: int(i["number"]))
 
     mode = "APPLY" if args.apply else "DRY-RUN"
     updates = 0
     for issue in issues:
         num = int(issue["number"])
-        desired = extract_fields(issue, open_pr_issues)
+        desired = extract_fields(issue, open_pr_issues, draft_pr_issues)
         item = items_by_issue.get(num)
 
         if item is None:

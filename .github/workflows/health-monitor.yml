@@ -9,6 +9,10 @@ permissions:
   contents: read
   issues: write
 
+concurrency:
+  group: health-monitor
+  cancel-in-progress: false
+
 jobs:
   kit-health:
     name: Kit health monitor
