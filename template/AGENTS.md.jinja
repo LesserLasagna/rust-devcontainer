@@ -29,18 +29,22 @@ In multi-crate workspaces, use `just check-pkg <pkg>` (or
 `just check -p <pkg1> -p <pkg2>`) during inner-loop iteration to scope clippy
 and tests to the crate(s) you are editing. `just gate` always checks the full
 workspace and refuses package scoping. Set `RDC_CARGO_BUILD_JOBS` to bound
-parallel `rustc` jobs when memory is tight, and `RDC_CARGO_HOME_VOLUME` /
-`RDC_TARGET_VOLUME` / `RDC_GATE_TARGET_VOLUME` / `RDC_LSP_TARGET_VOLUME` to
-share or isolate Docker cache volumes across worktrees.
+parallel `rustc` jobs when memory is tight, `RDC_CARGO_INCREMENTAL` to
+override incremental compilation (defaults to `0` in `full`/snapshot runs and
+`1` in interactive `check`), and `RDC_CARGO_HOME_VOLUME` /
+`RDC_TARGET_VOLUME` / `RDC_GATE_TARGET_VOLUME`{% if with_lsp %} /
+`RDC_LSP_TARGET_VOLUME`{% endif %} to share or isolate Docker cache volumes
+across worktrees.
 
-`just gate` runs, in order: `cargo fmt --check`, `taplo fmt --check`,
-`typos`, `editorconfig-checker`, `gitleaks`, `cargo clippy --workspace
---all-targets --all-features --locked -- -D warnings`, the tests through
-`cargo-nextest` under `cargo-llvm-cov` plus `cargo test --doc`, `cargo doc`
-with `-D warnings`, `cargo deny check bans licenses sources`, `cargo
-machete`, the line-coverage floor (`GATE_COVERAGE_MIN`, default 90), then
-`shellcheck`, `actionlint` and `hadolint` when the tree has files for them.
-The git hooks, CI and you run this same command.
+`just gate` runs fast static checks first (`cargo fmt --check`, `taplo fmt
+--check`, `typos`, `editorconfig-checker`, `gitleaks`, `cargo deny check bans
+licenses sources`, `cargo machete`, then `shellcheck`, `actionlint` and
+`hadolint` when the tree has files for them), followed by `cargo clippy
+--workspace --all-targets --all-features --locked -- -D warnings`, the tests
+through `cargo-nextest` under `cargo-llvm-cov` plus `cargo test --doc`,
+`cargo doc` with `-D warnings`, and the line-coverage floor
+(`GATE_COVERAGE_MIN`, default {{ coverage_min }}). The git hooks, CI and you
+run this same command.
 
 - Report the gate green only when it printed `gate: PASSED, every step ran`.
   `gate: INCOMPLETE` (exit 3) means a step did not run: say "gate
@@ -52,9 +56,9 @@ The git hooks, CI and you run this same command.
   floor, no new `allow` in `deny.toml`, `clippy.toml` or `Cargo.toml`
   without the user's agreement in this session.
 - Advisories need the network: `just audit` in the devcontainer, or
-  `scripts/in-container --network just audit` from the host; CI runs them
-  weekly.
-  A network error there is "not run", never a pass.
+  `scripts/in-container --network just audit` from the host; CI runs them on
+  `push` to `main`, `pull_request`, and on a weekly schedule. A network error
+  there is "not run", never a pass.
 
 Optional, when the change calls for it: `just hack` (every feature
 combination compiles), `just semver BASELINE` (public API breakage),

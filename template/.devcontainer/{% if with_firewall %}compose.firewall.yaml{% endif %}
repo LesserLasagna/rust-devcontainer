@@ -13,8 +13,9 @@
 # Allowed: DNS, and HTTPS to the hosts in RDC_FIREWALL_ALLOW, resolved once
 # when the sidecar starts. Everything else, IPv6 included, is dropped.
 # CDN-backed hosts (crates.io) can move to addresses not resolved at start:
-# restart the sidecar (`docker compose ... restart firewall dev`) if a fetch
-# that worked starts failing. Once `cargo fetch` has filled the cache, the
+# recreate the sidecar (`docker compose ... up -d --force-recreate firewall dev`)
+# if a fetch that worked starts failing (avoid `restart`, which skips
+# `condition: service_healthy`). Once `cargo fetch` has filled the cache, the
 # gate needs no network at all.
 services:
   firewall:

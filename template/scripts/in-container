@@ -1,23 +1,27 @@
 #!/usr/bin/env bash
 # Run COMMAND where the tools are.
 #
-#   scripts/in-container [--tree DIR] [--no-fetch] [--network] COMMAND...
+#   scripts/in-container [--tree DIR] [--no-fetch | --force-fetch] [--network]
+#                        [--compose-override FILE]... COMMAND...
 #   e.g. scripts/in-container just gate
 #        scripts/in-container --network just audit
 #
 # Inside the dev container (RUST_DEVCONTAINER=1): runs COMMAND here, in DIR.
 # On the host: pulls the pinned image if it is missing, runs `cargo fetch
-# --locked` in the `fetch` service (network on, tree read-only), then COMMAND
-# in the `gate` service: tree read-only, no network, no capabilities, its own
-# target volume. --network runs COMMAND in the `fetch` service instead (tree
-# read-only, network on), for the few commands that need it (`just audit`).
-# DIR defaults to this checkout; the hooks pass an export.
+# --locked` in the `fetch` service (network on, tree read-only) whenever
+# Cargo.lock changed since the last successful fetch into the active cache,
+# then COMMAND in the `gate` service: tree read-only, no network, no
+# capabilities, its own target volume. --network runs COMMAND in the `fetch`
+# service instead (tree read-only, network on), for the few commands that need
+# it (`just audit`). DIR defaults to this checkout; the hooks pass an export.
 set -euo pipefail
 top=$(cd "$(dirname "$0")/.." && pwd)
 
 tree=$top
 fetch=1
+force_fetch=0
 service=gate
+compose_overrides=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --tree)
@@ -26,11 +30,21 @@ while [ "$#" -gt 0 ]; do
       ;;
     --no-fetch)
       fetch=0
+      force_fetch=0
+      shift
+      ;;
+    --force-fetch)
+      fetch=1
+      force_fetch=1
       shift
       ;;
     --network)
       service=fetch
       shift
+      ;;
+    --compose-override)
+      compose_overrides+=("${2:?--compose-override needs a file}")
+      shift 2
       ;;
     --)
       shift
@@ -40,13 +54,17 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 [ "$#" -gt 0 ] || {
-  printf 'usage: scripts/in-container [--tree DIR] [--no-fetch] [--network] COMMAND...\n' >&2
+  printf 'usage: scripts/in-container [--tree DIR] [--no-fetch | --force-fetch] [--network] [--compose-override FILE]... COMMAND...\n' >&2
   exit 2
 }
 
 if [ "${RUST_DEVCONTAINER:-}" = 1 ]; then
   cd "$tree"
   exec "$@"
+fi
+
+if [ "${PREFLIGHT_NO_FETCH:-0}" = 1 ] && [ "$force_fetch" = 0 ]; then
+  fetch=0
 fi
 
 command -v docker >/dev/null 2>&1 || {
@@ -56,13 +74,220 @@ command -v docker >/dev/null 2>&1 || {
 export HOST_UID=${HOST_UID:-$(id -u)} HOST_GID=${HOST_GID:-$(id -g)}
 export RDC_TREE=$tree
 compose=(docker compose --ansi never -f "$top/.devcontainer/compose.yaml")
+for override in "${compose_overrides[@]}"; do
+  compose+=(-f "$override")
+done
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
+  else
+    return 1
+  fi
+}
+
+sha256_string() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    printf '%s' "$1" | openssl dgst -sha256 | awk '{print $NF}'
+  else
+    printf '%s' "${1//[^A-Za-z0-9._-]/_}"
+  fi
+}
+
+resolve_cargo_mount() {
+  "${compose[@]}" config 2>/dev/null | awk -v sq="'" '
+    function unquote(s) {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+      if ((substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") ||
+          (substr(s, 1, 1) == sq && substr(s, length(s), 1) == sq)) {
+        return substr(s, 2, length(s) - 2)
+      }
+      return s
+    }
+    function flush_item() {
+      if (item_target == "/cache/cargo" && item_type != "" && item_source != "") {
+        found_type = item_type
+        found_source = item_source
+      }
+      item_type = ""; item_source = ""; item_target = ""
+    }
+    function parse_kv(s,    k, v, pos) {
+      pos = index(s, ":")
+      if (pos == 0) return
+      k = substr(s, 1, pos - 1)
+      v = substr(s, pos + 1)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+      v = unquote(v)
+      if (k == "type") item_type = v
+      else if (k == "source") item_source = v
+      else if (k == "target") item_target = v
+    }
+    BEGIN {
+      section = ""; svc = ""; in_fetch_vols = 0; cur_vol = ""
+      item_type = ""; item_source = ""; item_target = ""
+      found_type = ""; found_source = ""
+    }
+    /^[^[:space:]#]/ {
+      flush_item()
+      in_fetch_vols = 0; svc = ""; cur_vol = ""
+      if ($0 ~ /^services:[[:space:]]*$/) section = "services"
+      else if ($0 ~ /^volumes:[[:space:]]*$/) section = "volumes"
+      else section = ""
+      next
+    }
+    section == "services" {
+      if ($0 ~ /^  [A-Za-z0-9_.-]+:[[:space:]]*$/) {
+        flush_item()
+        in_fetch_vols = 0
+        svc = $0
+        gsub(/^[[:space:]]+|:[[:space:]]*$/, "", svc)
+        next
+      }
+      if (svc == "fetch") {
+        if ($0 ~ /^    volumes:[[:space:]]*$/) {
+          in_fetch_vols = 1
+          next
+        }
+        if ($0 ~ /^    [A-Za-z0-9_.-]+:/) {
+          flush_item()
+          in_fetch_vols = 0
+          next
+        }
+        if (in_fetch_vols) {
+          if ($0 ~ /^    [[:space:]]*-[[:space:]]+/) {
+            flush_item()
+            rest = $0
+            sub(/^    [[:space:]]*-[[:space:]]+/, "", rest)
+            parse_kv(rest)
+          } else if ($0 ~ /^      [[:space:]]*[A-Za-z0-9_.-]+:/) {
+            rest = $0
+            sub(/^[[:space:]]+/, "", rest)
+            parse_kv(rest)
+          }
+        }
+      }
+      next
+    }
+    section == "volumes" {
+      if ($0 ~ /^  [A-Za-z0-9_.-]+:[[:space:]]*$/) {
+        cur_vol = $0
+        gsub(/^[[:space:]]+|:[[:space:]]*$/, "", cur_vol)
+        next
+      }
+      if (cur_vol != "" && $0 ~ /^    name:[[:space:]]*/) {
+        vname = $0
+        sub(/^    name:[[:space:]]*/, "", vname)
+        vol_names[cur_vol] = unquote(vname)
+      }
+      next
+    }
+    END {
+      flush_item()
+      if (found_type == "bind" && found_source != "") {
+        printf "bind\t%s\n", found_source
+      } else if (found_type == "volume" && found_source != "") {
+        resolved = (found_source in vol_names && vol_names[found_source] != "") ? vol_names[found_source] : found_source
+        printf "volume\t%s\n", resolved
+      }
+    }
+  '
+}
+
+volume_stamp_file() {
+  local vol_name=$1 safe_vol git_dir cache_base top_key
+  safe_vol=${vol_name//[^A-Za-z0-9._-]/_}
+  if git_dir=$(git -C "$top" rev-parse --git-common-dir 2>/dev/null); then
+    case "$git_dir" in
+      /*) ;;
+      *) git_dir="$top/$git_dir" ;;
+    esac
+    if [ -d "$git_dir" ] && [ -w "$git_dir" ]; then
+      printf '%s/rdc-fetch-%s.stamp\n' "$git_dir" "$safe_vol"
+      return 0
+    fi
+  fi
+  cache_base=${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/rust-devcontainer
+  mkdir -p "$cache_base" 2>/dev/null || return 1
+  top_key=$(sha256_string "$top")
+  printf '%s/%s-%s.fetch.stamp\n' "$cache_base" "$top_key" "$safe_vol"
+}
+
+write_stamp() {
+  local file=$1 value=$2 dir tmp_stamp
+  dir=$(dirname "$file")
+  [ -d "$dir" ] && [ -w "$dir" ] || return 1
+  tmp_stamp=$(mktemp "$dir/.rdc-fetch-stamp.XXXXXX") || return 1
+  if printf '%s\n' "$value" >"$tmp_stamp" && mv -f "$tmp_stamp" "$file"; then
+    return 0
+  fi
+  rm -f "$tmp_stamp"
+  return 1
+}
 
 image=$("${compose[@]}" config --images dev | head -n1)
 if ! docker image inspect "$image" >/dev/null 2>&1; then
   printf 'in-container: pulling %s (first run; a private image needs docker login ghcr.io)...\n' "$image" >&2
   "${compose[@]}" pull dev >&2
 fi
-if [ "$fetch" = 1 ] && ! "${compose[@]}" run --rm -T fetch >&2; then
-  printf 'in-container: cargo fetch --locked failed; going on with the cache as it is.\n' >&2
+
+if [ "$fetch" = 1 ]; then
+  lock_sha=
+  mount_type=
+  mount_target=
+  stamp_file=
+  need_fetch=1
+
+  if [ -f "$tree/Cargo.lock" ] && lock_sha=$(sha256_file "$tree/Cargo.lock") && [ -n "$lock_sha" ]; then
+    mount_spec=$(resolve_cargo_mount || true)
+    if [ -n "$mount_spec" ]; then
+      IFS=$'\t' read -r mount_type mount_target <<<"$mount_spec"
+      case "$mount_type" in
+        bind)
+          stamp_file="$mount_target/.rdc-fetch.sha256"
+          if [ "$force_fetch" = 0 ] && [ -d "$mount_target/registry" ] && [ -f "$stamp_file" ] \
+            && [ "$(cat "$stamp_file" 2>/dev/null || true)" = "bind $lock_sha" ]; then
+            need_fetch=0
+          fi
+          ;;
+        volume)
+          stamp_file=$(volume_stamp_file "$mount_target" || true)
+          vol_created=$(docker volume inspect --format '{{.CreatedAt}}' "$mount_target" 2>/dev/null || true)
+          if [ "$force_fetch" = 0 ] && [ -n "$vol_created" ] && [ -n "$stamp_file" ] && [ -f "$stamp_file" ] \
+            && [ "$(cat "$stamp_file" 2>/dev/null || true)" = "volume $mount_target $vol_created $lock_sha" ]; then
+            need_fetch=0
+          fi
+          ;;
+      esac
+    fi
+  fi
+
+  if [ "$need_fetch" = 1 ]; then
+    if "${compose[@]}" run --rm -T fetch >&2; then
+      if [ -n "$lock_sha" ] && [ -n "$stamp_file" ]; then
+        case "$mount_type" in
+          bind)
+            write_stamp "$stamp_file" "bind $lock_sha" || true
+            ;;
+          volume)
+            vol_created=$(docker volume inspect --format '{{.CreatedAt}}' "$mount_target" 2>/dev/null || true)
+            if [ -n "$vol_created" ]; then
+              write_stamp "$stamp_file" "volume $mount_target $vol_created $lock_sha" || true
+            fi
+            ;;
+        esac
+      fi
+    else
+      printf 'in-container: cargo fetch --locked failed; going on with the cache as it is.\n' >&2
+    fi
+  fi
 fi
+
 exec "${compose[@]}" run --rm -T "$service" "$@"

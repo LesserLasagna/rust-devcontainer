@@ -130,11 +130,14 @@ TOML
 
 # Fake tool shims that record cargo invocations and emit realistic multi-crate metadata
 log_file="$tmp/cargo.log"
+step_log="$tmp/steps.log"
 meta_count_file="$tmp/meta.count"
+meta_mode_file="$tmp/meta.mode"
+printf 'with-id\n' >"$meta_mode_file"
 cat >"$tmp/bin/cargo" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-printf 'JOBS=%s INC=%s ARGS=%s\n' "\${CARGO_BUILD_JOBS:-}" "\${CARGO_INCREMENTAL:-}" "\$*" >>"$log_file"
+printf 'JOBS=%s INC=%s DEBUG=%s ARGS=%s\n' "\${CARGO_BUILD_JOBS:-}" "\${CARGO_INCREMENTAL:-}" "\${CARGO_PROFILE_DEV_DEBUG:-}" "\$*" >>"$log_file"
 case "\${1:-}" in
   --version)
     printf 'cargo 1.100.1\n'
@@ -143,16 +146,43 @@ case "\${1:-}" in
     n=0
     [ -f "$meta_count_file" ] && n=\$(cat "$meta_count_file")
     printf '%d\n' "\$((n + 1))" >"$meta_count_file"
-    cat <<'JSON'
+    if [ "\$(cat "$meta_mode_file")" = "version-only" ]; then
+      cat <<'JSON'
 {
   "packages": [
-    {"name": "ws-core", "targets": [{"kind": ["lib"]}]},
-    {"name": "ws-cli", "targets": [{"kind": ["bin"]}]}
+    {"name": "ws-core", "version": "0.1.0", "targets": [{"kind": ["lib"]}]},
+    {"name": "ws-cli", "version": "0.2.0", "targets": [{"kind": ["bin"]}]}
   ]
 }
 JSON
+    else
+      cat <<'JSON'
+{
+  "packages": [
+    {"id": "path+file:///ws/crates/ws-core#0.1.0", "name": "ws-core", "version": "0.1.0", "targets": [{"kind": ["lib"]}]},
+    {"id": "path+file:///ws/crates/ws-cli#0.2.0", "name": "ws-cli", "version": "0.2.0", "targets": [{"kind": ["bin"]}]}
+  ]
+}
+JSON
+    fi
     ;;
-  fmt|clippy|nextest|test|clean|fetch|doc)
+  deny)
+    printf 'deny\n' >>"$step_log"
+    [ "\${FAKE_DENY_FAIL:-0}" != 1 ]
+    ;;
+  machete)
+    printf 'machete\n' >>"$step_log"
+    ;;
+  clippy)
+    printf 'clippy\n' >>"$step_log"
+    ;;
+  llvm-cov)
+    printf 'llvm-cov:%s\n' "\${2:-}" >>"$step_log"
+    ;;
+  doc)
+    printf 'doc\n' >>"$step_log"
+    ;;
+  fmt|nextest|test|clean|fetch)
     exit 0
     ;;
   *)
@@ -179,10 +209,21 @@ printf 'rustfmt-x86_64-unknown-linux-gnu\nclippy-x86_64-unknown-linux-gnu\n'
 EOF
 chmod +x "$tmp/bin/rustup"
 
-for tool in rustfmt cargo-clippy cargo-nextest cargo-llvm-cov cargo-deny cargo-machete \
+sc_log="$tmp/shellcheck.log"
+hl_log="$tmp/hadolint.log"
+for tool in rustfmt rustdoc cargo-clippy cargo-nextest cargo-llvm-cov cargo-deny cargo-machete \
   rust-analyzer just taplo typos gitleaks editorconfig-checker shellcheck actionlint hadolint; do
   cat >"$tmp/bin/$tool" <<EOF
 #!/usr/bin/env bash
+if [ "$tool" = "shellcheck" ] && [ "\${1:-}" != "--version" ]; then
+  printf 'shellcheck\n' >>"$step_log"
+  printf '%s\n' "\$@" >>"$sc_log"
+elif [ "$tool" = "hadolint" ] && [ "\${1:-}" != "--version" ]; then
+  printf 'hadolint\n' >>"$step_log"
+  printf '%s\n' "\$@" >>"$hl_log"
+elif [ "$tool" = "actionlint" ] && [ "\${1:-}" != "--version" ]; then
+  printf 'actionlint\n' >>"$step_log"
+fi
 printf '%s 1.0.0\n' "$tool"
 EOF
   chmod +x "$tmp/bin/$tool"
@@ -234,7 +275,7 @@ printf '%s\n' "$out_core" | grep -q 'check (packages: ws-core): passed' || {
   echo "FAIL: expected scoped summary for ws-core: $out_core" >&2
   exit 1
 }
-grep -q 'JOBS=2 INC=1 ARGS=clippy -p ws-core --all-targets --all-features --locked -- -D warnings' "$log_file" || {
+grep -q 'JOBS=2 INC=1 DEBUG= ARGS=clippy -p ws-core --all-targets --all-features --locked -- -D warnings' "$log_file" || {
   echo "FAIL: clippy did not run scoped with JOBS=2 INC=1" >&2
   cat "$log_file" >&2
   exit 1
@@ -271,17 +312,42 @@ if grep -q 'ARGS=test --doc' "$log_file"; then
   exit 1
 fi
 
-# 3f. GATE_SNAPSHOT=1 batches cargo clean across all workspace members and sets CARGO_INCREMENTAL=0
+# 3f. GATE_SNAPSHOT=1 uses unambiguous package specs in clean_local, sets INC=0 and DEBUG=line-tables-only
 : >"$log_file"
 GATE_SNAPSHOT=1 "$ws/scripts/gate" check >/dev/null
-clean_lines=$(grep -c 'ARGS=clean --locked --offline -p ws-core -p ws-cli' "$log_file" || true)
+clean_lines=$(grep -c 'ARGS=clean --locked --offline -p path+file:///ws/crates/ws-core#0.1.0 -p path+file:///ws/crates/ws-cli#0.2.0' "$log_file" || true)
 test "$clean_lines" -eq 1 || {
-  echo "FAIL: expected 1 batched cargo clean call across workspace members, got $clean_lines" >&2
+  echo "FAIL: expected 1 batched cargo clean call with unambiguous pkgid specs, got $clean_lines" >&2
   cat "$log_file" >&2
   exit 1
 }
-grep -q 'INC=0 ARGS=clippy --workspace' "$log_file" || {
-  echo "FAIL: expected CARGO_INCREMENTAL=0 under GATE_SNAPSHOT=1" >&2
+grep -q 'INC=0 DEBUG=line-tables-only ARGS=clippy --workspace' "$log_file" || {
+  echo "FAIL: expected CARGO_INCREMENTAL=0 and CARGO_PROFILE_DEV_DEBUG=line-tables-only under GATE_SNAPSHOT=1" >&2
+  cat "$log_file" >&2
+  exit 1
+}
+
+# Fallback to name@version when metadata omits .id, and respect user CARGO_PROFILE_DEV_DEBUG override
+printf 'version-only\n' >"$meta_mode_file"
+: >"$log_file"
+GATE_SNAPSHOT=1 CARGO_PROFILE_DEV_DEBUG=2 "$ws/scripts/gate" check >/dev/null
+grep -q 'ARGS=clean --locked --offline -p ws-core@0.1.0 -p ws-cli@0.2.0' "$log_file" || {
+  echo "FAIL: expected name@version fallback in clean_local" >&2
+  cat "$log_file" >&2
+  exit 1
+}
+grep -q 'INC=0 DEBUG=2 ARGS=clippy --workspace' "$log_file" || {
+  echo "FAIL: user CARGO_PROFILE_DEV_DEBUG override was not preserved" >&2
+  cat "$log_file" >&2
+  exit 1
+}
+printf 'with-id\n' >"$meta_mode_file"
+
+# Interactive GATE_SNAPSHOT=0 must leave CARGO_PROFILE_DEV_DEBUG untouched
+: >"$log_file"
+env -u CARGO_PROFILE_DEV_DEBUG GATE_SNAPSHOT=0 "$ws/scripts/gate" check >/dev/null
+grep -q 'INC=1 DEBUG= ARGS=clippy --workspace' "$log_file" || {
+  echo "FAIL: GATE_SNAPSHOT=0 should leave CARGO_PROFILE_DEV_DEBUG unset" >&2
   cat "$log_file" >&2
   exit 1
 }
@@ -310,4 +376,504 @@ printf '%s\n' "$pf_bad" | grep -q "workspace package 'missing-crate' not found" 
   exit 1
 }
 
-printf 'PASS: multi-crate workspace DX, caching, and sandbox invariants verified\n'
+# 3h. scripts/gate always acquires $target/.gate.lock even when GATE_SNAPSHOT=0
+lock_target="$tmp/lock-target"
+mkdir -p "$lock_target"
+(
+  flock -x 9
+  set +e
+  CARGO_TARGET_DIR="$lock_target" GATE_SNAPSHOT=0 GATE_LOCK_WAIT=1 "$ws/scripts/gate" check >/dev/null 2>&1
+  locked_rc=$?
+  set -e
+  test "$locked_rc" -ne 0 || {
+    echo "FAIL: GATE_SNAPSHOT=0 bypassed .gate.lock while lock was held" >&2
+    exit 1
+  }
+) 9>"$lock_target/.gate.lock"
+CARGO_TARGET_DIR="$lock_target" GATE_SNAPSHOT=0 "$ws/scripts/gate" check >/dev/null
+
+# 3i. tree_files prunes ./-prefixed CARGO_TARGET_DIR and nested workspace target/ dirs
+mkdir -p "$ws/custom-target" "$ws/crates/ws-core/target/debug"
+printf '#!/usr/bin/env bash\necho ok\n' >"$ws/scripts/good.sh"
+printf '#!/usr/bin/env bash\necho custom\n' >"$ws/custom-target/bad-custom.sh"
+printf '#!/usr/bin/env bash\necho nested\n' >"$ws/crates/ws-core/target/debug/bad-nested.sh"
+printf 'FROM scratch\n' >"$ws/crates/ws-core/target/Dockerfile"
+: >"$sc_log"
+: >"$hl_log"
+: >"$step_log"
+out_full=$(CARGO_TARGET_DIR=./custom-target "$ws/scripts/gate" full)
+grep -q 'scripts/good.sh' "$sc_log" || {
+  echo "FAIL: shellcheck did not receive scripts/good.sh" >&2
+  cat "$sc_log" >&2
+  exit 1
+}
+if grep -qE 'bad-custom\.sh|bad-nested\.sh' "$sc_log"; then
+  echo "FAIL: tree_files failed to prune ./custom-target or nested target/ for shellcheck" >&2
+  cat "$sc_log" >&2
+  exit 1
+fi
+if [ -s "$hl_log" ]; then
+  echo "FAIL: tree_files failed to prune nested target/Dockerfile for hadolint" >&2
+  cat "$hl_log" >&2
+  exit 1
+fi
+printf '%s\n' "$out_full" | grep -q 'hadolint      n/a (no Dockerfiles)' || {
+  echo "FAIL: expected hadolint n/a when only nested target/Dockerfile exists: $out_full" >&2
+  exit 1
+}
+
+# 3j. RUST-5: fast static checks (deny, machete, shellcheck) run before clippy / llvm-cov, and fail fast
+python3 - "$step_log" <<'PY'
+from pathlib import Path
+import sys
+
+steps = [line.strip() for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if line.strip()]
+for fast in ("deny", "machete", "shellcheck"):
+    assert fast in steps, f"missing fast step {fast!r} in {steps}"
+    assert steps.index(fast) < steps.index("clippy"), f"{fast!r} ran after clippy: {steps}"
+assert steps.index("clippy") < steps.index("llvm-cov:nextest"), f"clippy must precede llvm-cov: {steps}"
+PY
+
+: >"$step_log"
+set +e
+FAKE_DENY_FAIL=1 "$ws/scripts/gate" full >/dev/null 2>&1
+deny_fail_rc=$?
+set -e
+test "$deny_fail_rc" -eq 1 || {
+  echo "FAIL: expected exit 1 when cargo deny fails, got $deny_fail_rc" >&2
+  exit 1
+}
+if grep -qE '^clippy$|^llvm-cov:' "$step_log"; then
+  echo "FAIL: clippy or llvm-cov ran after fast static deny failure" >&2
+  cat "$step_log" >&2
+  exit 1
+fi
+
+# 3k. preflight.sh parses multiline & single-quoted components and fails on empty/malformed declarations
+cat >"$ws/rust-toolchain.toml" <<'TOML'
+[toolchain]
+channel = '1.100.1'
+components = [
+  "rustfmt",   # formatter
+  'clippy',
+  # comment inside multiline array
+  "llvm-tools-preview",
+]
+TOML
+cat >"$tmp/bin/rustup" <<'EOF'
+#!/usr/bin/env bash
+printf 'rustfmt-x86_64-unknown-linux-gnu\nclippy-x86_64-unknown-linux-gnu\nllvm-tools-x86_64-unknown-linux-gnu\n'
+EOF
+chmod +x "$tmp/bin/rustup"
+pf_multi=$(PREFLIGHT_NO_FETCH=1 "$ws/scripts/preflight.sh")
+for comp in rustfmt clippy llvm-tools; do
+  printf '%s\n' "$pf_multi" | grep -q "ok       component $comp" || {
+    echo "FAIL: preflight did not verify multiline component $comp: $pf_multi" >&2
+    exit 1
+  }
+done
+
+# Missing component inside a multiline array must fail preflight
+cat >"$ws/rust-toolchain.toml" <<'TOML'
+[toolchain]
+channel = "1.100.1"
+components = [
+  "rustfmt",
+  'rust-analyzer',
+]
+TOML
+set +e
+pf_miss=$(PREFLIGHT_NO_FETCH=1 "$ws/scripts/preflight.sh" 2>&1)
+pf_miss_rc=$?
+set -e
+test "$pf_miss_rc" -eq 1 || {
+  echo "FAIL: preflight should fail for missing multiline component, got $pf_miss_rc" >&2
+  exit 1
+}
+printf '%s\n' "$pf_miss" | grep -q 'MISSING  component rust-analyzer' || {
+  echo "FAIL: preflight did not report missing multiline component: $pf_miss" >&2
+  exit 1
+}
+
+# Declared empty components = [] must fail loudly
+cat >"$ws/rust-toolchain.toml" <<'TOML'
+[toolchain]
+channel = "1.100.1"
+components = []
+TOML
+set +e
+pf_empty=$(PREFLIGHT_NO_FETCH=1 "$ws/scripts/preflight.sh" 2>&1)
+pf_empty_rc=$?
+set -e
+test "$pf_empty_rc" -eq 1 || {
+  echo "FAIL: preflight should fail on empty components = [], got $pf_empty_rc" >&2
+  exit 1
+}
+printf '%s\n' "$pf_empty" | grep -q 'components in rust-toolchain.toml' || {
+  echo "FAIL: preflight did not report empty components parse error: $pf_empty" >&2
+  exit 1
+}
+
+# 4. Verify RUST-3 in-container Cargo.lock SHA-256 fetch-skip logic (named volume + bind override)
+ic_proj="$tmp/ic-proj"
+mkdir -p "$ic_proj/scripts" "$ic_proj/.devcontainer" "$tmp/ic-bin" "$tmp/ic-cache/cargo-home" "$tmp/ic-cache/gate-target"
+cp "$root/template/scripts/in-container" "$ic_proj/scripts/in-container"
+chmod +x "$ic_proj/scripts/in-container"
+touch "$ic_proj/.devcontainer/compose.yaml"
+git -C "$ic_proj" init -q -b main
+printf 'lock-v1\n' >"$ic_proj/Cargo.lock"
+
+docker_log="$tmp/docker.log"
+vol_state="$tmp/vol.created"
+cat >"$tmp/ic-bin/docker" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "\$*" >>"$docker_log"
+if [ "\${1:-}" = "image" ] && [ "\${2:-}" = "inspect" ]; then
+  exit 0
+fi
+if [ "\${1:-}" = "volume" ] && [ "\${2:-}" = "inspect" ]; then
+  [ -s "$vol_state" ] || exit 1
+  cat "$vol_state"
+  exit 0
+fi
+if [ "\${1:-}" = "compose" ]; then
+  has_override=0
+  override_file=
+  args=("\$@")
+  for ((i=0; i<\${#args[@]}; i++)); do
+    if [ "\${args[i]}" = "-f" ] && [ "\${args[i+1]}" != "$ic_proj/.devcontainer/compose.yaml" ]; then
+      has_override=1
+      override_file="\${args[i+1]}"
+    fi
+  done
+  for arg in "\$@"; do
+    if [ "\$arg" = "--images" ]; then
+      printf 'ghcr.io/example/rust-devcontainer@sha256:0000\n'
+      exit 0
+    fi
+  done
+  for arg in "\$@"; do
+    if [ "\$arg" = "config" ]; then
+      if [ "\$has_override" = 1 ]; then
+        cat "\$override_file"
+      else
+        cat <<'YAML'
+name: demo
+services:
+  fetch:
+    volumes:
+      - type: volume
+        source: cargo-home
+        target: /cache/cargo
+volumes:
+  cargo-home:
+    name: demo-cargo-home
+YAML
+      fi
+      exit 0
+    fi
+  done
+  for arg in "\$@"; do
+    if [ "\$arg" = "fetch" ]; then
+      if [ "\$has_override" = 1 ]; then
+        mkdir -p "$tmp/ic-cache/cargo-home/registry"
+      elif [ ! -s "$vol_state" ]; then
+        printf '2026-12-30T10:00:00Z\n' >"$vol_state"
+      fi
+      exit 0
+    fi
+  done
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "$tmp/ic-bin/docker"
+
+ic_run() {
+  : >"$docker_log"
+  PATH="$tmp/ic-bin:$PATH" "$@"
+}
+
+# 4a. First run on fresh volume triggers fetch
+ic_run "$ic_proj/scripts/in-container" just gate
+grep -q 'run --rm -T fetch' "$docker_log" || { echo "FAIL: initial run should trigger fetch" >&2; exit 1; }
+grep -q 'run --rm -T gate just gate' "$docker_log" || { echo "FAIL: initial run should run gate" >&2; exit 1; }
+
+# 4b. Second run with unchanged Cargo.lock skips fetch
+ic_run "$ic_proj/scripts/in-container" just gate
+if grep -q 'run --rm -T fetch' "$docker_log"; then
+  echo "FAIL: unchanged Cargo.lock should skip fetch" >&2
+  cat "$docker_log" >&2
+  exit 1
+fi
+grep -q 'run --rm -T gate just gate' "$docker_log" || { echo "FAIL: cached run should still run gate" >&2; exit 1; }
+
+# 4c. Changed Cargo.lock triggers fetch again, then skips on next run
+printf 'lock-v2\n' >"$ic_proj/Cargo.lock"
+ic_run "$ic_proj/scripts/in-container" just gate
+grep -q 'run --rm -T fetch' "$docker_log" || { echo "FAIL: changed Cargo.lock should trigger fetch" >&2; exit 1; }
+ic_run "$ic_proj/scripts/in-container" just gate
+if grep -q 'run --rm -T fetch' "$docker_log"; then
+  echo "FAIL: second run after Cargo.lock change should skip fetch" >&2
+  exit 1
+fi
+
+# 4d. --force-fetch triggers fetch even when Cargo.lock matches
+ic_run "$ic_proj/scripts/in-container" --force-fetch just gate
+grep -q 'run --rm -T fetch' "$docker_log" || { echo "FAIL: --force-fetch should run fetch" >&2; exit 1; }
+
+# 4e. Recreated Docker volume invalidates stamp and triggers fetch
+printf '2026-12-30T11:00:00Z\n' >"$vol_state"
+ic_run "$ic_proj/scripts/in-container" just gate
+grep -q 'run --rm -T fetch' "$docker_log" || { echo "FAIL: recreated volume should trigger fetch" >&2; exit 1; }
+
+# 4f. Missing Cargo.lock always triggers fetch
+rm -f "$ic_proj/Cargo.lock"
+ic_run "$ic_proj/scripts/in-container" just gate
+grep -q 'run --rm -T fetch' "$docker_log" || { echo "FAIL: missing Cargo.lock should trigger fetch" >&2; exit 1; }
+
+# 4g. PREFLIGHT_NO_FETCH=1 skips fetch even when Cargo.lock is missing or changed
+ic_run env PREFLIGHT_NO_FETCH=1 "$ic_proj/scripts/in-container" just preflight
+if grep -q 'run --rm -T fetch' "$docker_log"; then
+  echo "FAIL: PREFLIGHT_NO_FETCH=1 should skip fetch" >&2
+  exit 1
+fi
+
+# 4h. Bind-mount --compose-override stores stamp inside cargo-home cache dir
+printf 'lock-v3\n' >"$ic_proj/Cargo.lock"
+cat >"$tmp/compose.override.yaml" <<EOF
+services:
+  fetch:
+    volumes:
+      - type: bind
+        source: "$tmp/ic-cache/cargo-home"
+        target: /cache/cargo
+EOF
+ic_run "$ic_proj/scripts/in-container" --compose-override "$tmp/compose.override.yaml" just gate
+grep -q 'run --rm -T fetch' "$docker_log" || { echo "FAIL: cold bind-mount cache should run fetch" >&2; exit 1; }
+test -f "$tmp/ic-cache/cargo-home/.rdc-fetch.sha256" || { echo "FAIL: bind-mount fetch did not write .rdc-fetch.sha256" >&2; exit 1; }
+ic_run "$ic_proj/scripts/in-container" --compose-override "$tmp/compose.override.yaml" just gate
+if grep -q 'run --rm -T fetch' "$docker_log"; then
+  echo "FAIL: warm bind-mount cache with matching Cargo.lock should skip fetch" >&2
+  exit 1
+fi
+
+# 5. Verify #111 init-firewall.sh static & dynamic invariants and compose.firewall.yaml
+fw_src="$root/template/.devcontainer/{% if with_firewall %}firewall{% endif %}/init-firewall.sh"
+fw_compose="$root/template/.devcontainer/{% if with_firewall %}compose.firewall.yaml{% endif %}"
+if grep -v '^[[:space:]]*#' "$fw_src" | grep -q 'OUTPUT ACCEPT'; then
+  echo "FAIL: init-firewall.sh must not set OUTPUT ACCEPT" >&2
+  exit 1
+fi
+if grep -q 'curl -fsS' "$fw_src"; then
+  echo "FAIL: init-firewall.sh must use curl -sS (not -fsS) on reachability checks" >&2
+  exit 1
+fi
+grep -q '\[ ! -d /proc/sys/net/ipv6 \]' "$fw_src" || {
+  echo "FAIL: init-firewall.sh must handle ipv6.disable=1 (missing /proc/sys/net/ipv6)" >&2
+  exit 1
+}
+grep -q -- '--force-recreate firewall dev' "$fw_compose" || {
+  echo "FAIL: compose.firewall.yaml should recommend up -d --force-recreate firewall dev" >&2
+  exit 1
+}
+if grep -q 'restart firewall dev' "$fw_compose"; then
+  echo "FAIL: compose.firewall.yaml must not recommend restart firewall dev" >&2
+  exit 1
+fi
+
+# Dynamic behavioral check of init-firewall.sh with stubbed iptables-restore/ip6tables-restore/getent/curl/sleep
+fw_dir="$tmp/fw-test"
+mkdir -p "$fw_dir/bin" "$fw_dir/cwd" "$fw_dir/proc-enabled/conf/all"
+printf '0\n' >"$fw_dir/proc-enabled/conf/all/disable_ipv6"
+touch "$fw_dir/cwd/glob-expanded-file"
+printf 'nameserver 1.1.1.1\n' >"$fw_dir/resolv.conf"
+fw_events="$fw_dir/events.log"
+fw_v4_rules="$fw_dir/v4.rules"
+cat >"$fw_dir/bin/iptables-restore" <<EOF
+#!/usr/bin/env bash
+printf 'iptables-restore\n' >>"$fw_events"
+printf '=== COMMIT ===\n' >>"$fw_v4_rules"
+cat >>"$fw_v4_rules"
+EOF
+cat >"$fw_dir/bin/ip6tables-restore" <<EOF
+#!/usr/bin/env bash
+printf 'ip6tables-restore\n' >>"$fw_events"
+[ "\${FAKE_IP6_FAIL:-0}" != 1 ]
+EOF
+cat >"$fw_dir/bin/getent" <<EOF
+#!/usr/bin/env bash
+host="\${!#}"
+printf 'getent:%s\n' "\$host" >>"$fw_events"
+case "\$host" in
+  index.crates.io) printf '198.51.100.10 STREAM index.crates.io\n' ;;
+  crates.io) printf '198.51.100.20 STREAM crates.io\n' ;;
+  *) exit 2 ;;
+esac
+EOF
+cat >"$fw_dir/bin/curl" <<EOF
+#!/usr/bin/env bash
+printf 'curl:%s\n' "\$*" >>"$fw_events"
+case "\$*" in
+  *https://example.com*) exit 7 ;;
+  *) exit 0 ;;
+esac
+EOF
+cat >"$fw_dir/bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$fw_dir/bin/"*
+
+make_fw_copy() {
+  local dst=$1 ready_path=$2 proc6_path=$3
+  python3 - "$fw_src" "$dst" "$ready_path" "$fw_dir/resolv.conf" "$proc6_path" <<'PY'
+from pathlib import Path
+import sys
+src, dst, ready, resolv, proc6 = sys.argv[1:]
+text = Path(src).read_text(encoding="utf-8")
+text = text.replace("ready=/run/firewall-ready", f"ready={ready}")
+text = text.replace("/etc/resolv.conf", resolv)
+text = text.replace("/proc/sys/net/ipv6", proc6)
+Path(dst).write_text(text, encoding="utf-8")
+PY
+  chmod +x "$dst"
+}
+
+make_fw_copy "$fw_dir/init-firewall-disabled6.sh" "$fw_dir/ready" "$fw_dir/proc-missing"
+make_fw_copy "$fw_dir/init-firewall-enabled6.sh" "$fw_dir/ready6" "$fw_dir/proc-enabled"
+
+# 5a. Normal start with ipv6.disable=1 (missing /proc/sys/net/ipv6) + ip6tables-restore failing
+: >"$fw_events"
+: >"$fw_v4_rules"
+(cd "$fw_dir/cwd" && PATH="$fw_dir/bin:$PATH" FAKE_IP6_FAIL=1 \
+  RDC_FIREWALL_ALLOW=$'  index.crates.io\tcrates.io\n' "$fw_dir/init-firewall-disabled6.sh" 2>/dev/null)
+test -f "$fw_dir/ready" || { echo "FAIL: init-firewall did not mark ready when ipv6.disable=1" >&2; exit 1; }
+python3 - "$fw_events" "$fw_v4_rules" <<'PY'
+from pathlib import Path
+import sys
+
+events = Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+v4_commits = [c.strip() for c in Path(sys.argv[2]).read_text(encoding="utf-8").split("=== COMMIT ===") if c.strip()]
+assert len(v4_commits) == 2, f"expected 2 atomic iptables-restore commits, got {len(v4_commits)}"
+first_v4_idx = events.index("iptables-restore")
+first_getent_idx = next(i for i, e in enumerate(events) if e.startswith("getent:"))
+assert first_v4_idx < first_getent_idx, f"iptables-restore must lock down before getent: {events}"
+for commit in v4_commits:
+    assert ":OUTPUT DROP [0:0]" in commit, f"missing OUTPUT DROP in commit:\n{commit}"
+    assert "OUTPUT ACCEPT" not in commit, f"unexpected OUTPUT ACCEPT in commit:\n{commit}"
+    assert "-A OUTPUT -d 1.1.1.1 -p udp --dport 53 -j ACCEPT" in commit
+    assert "-A OUTPUT -j REJECT --reject-with icmp-admin-prohibited" in commit
+final = v4_commits[1]
+assert final.index("198.51.100.10") < final.index("-A OUTPUT -j REJECT"), final
+assert final.index("198.51.100.20") < final.index("-A OUTPUT -j REJECT"), final
+curl_calls = [e for e in events if e.startswith("curl:")]
+assert len(curl_calls) == 2 and all("-sS" in c and "-fsS" not in c for c in curl_calls), curl_calls
+PY
+
+# 5b. Glob metacharacters in RDC_FIREWALL_ALLOW must not expand against cwd
+: >"$fw_events"
+set +e
+glob_out=$(cd "$fw_dir/cwd" && PATH="$fw_dir/bin:$PATH" FAKE_IP6_FAIL=1 \
+  RDC_FIREWALL_ALLOW='*' "$fw_dir/init-firewall-disabled6.sh" 2>&1)
+glob_rc=$?
+set -e
+test "$glob_rc" -eq 1 || { echo "FAIL: glob allowlist should fail resolution, got $glob_rc" >&2; exit 1; }
+grep -qxF 'getent:*' "$fw_events" || {
+  echo "FAIL: pathname globbing expanded * in RDC_FIREWALL_ALLOW: $(cat "$fw_events")" >&2
+  exit 1
+}
+if printf '%s\n' "$glob_out" | grep -q 'glob-expanded-file'; then
+  echo "FAIL: glob expanded filename leaked into firewall output: $glob_out" >&2
+  exit 1
+fi
+
+# 5c. IPv6 enabled (disable_ipv6=0) with failing ip6tables-restore must refuse to start
+set +e
+ip6_err=$(PATH="$fw_dir/bin:$PATH" FAKE_IP6_FAIL=1 RDC_FIREWALL_ALLOW='index.crates.io' \
+  "$fw_dir/init-firewall-enabled6.sh" 2>&1)
+ip6_rc=$?
+set -e
+test "$ip6_rc" -eq 1 || { echo "FAIL: expected exit 1 when ip6tables fails with IPv6 enabled" >&2; exit 1; }
+printf '%s\n' "$ip6_err" | grep -q 'ip6tables unavailable while IPv6 is enabled' || {
+  echo "FAIL: missing IPv6 refusal message: $ip6_err" >&2
+  exit 1
+}
+
+# 6. Verify RUST-1 gate.yml, TASK-88 P1-9/P2 polish (deny.toml, rust-toolchain.toml, .editorconfig, compose.yaml.jinja, AGENTS.md.jinja)
+python3 - "$root" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+root = Path(sys.argv[1])
+
+# gate.yml checks
+gate_yml = (root / "template/.github/workflows/gate.yml").read_text(encoding="utf-8")
+cache_pins = re.findall(r"uses:\s*actions/cache@([0-9a-f]{40})\b", gate_yml)
+assert len(cache_pins) == 2, f"expected 2 SHA-pinned actions/cache steps in gate.yml, got {cache_pins}"
+assert "github.event_name" in gate_yml and "github.event.pull_request.number || github.ref" in gate_yml, (
+    "gate.yml concurrency group must include event_name and PR number/ref"
+)
+assert "cancel-in-progress: ${{ github.event_name != 'schedule' }}" in gate_yml, (
+    "gate.yml concurrency must not cancel scheduled advisories runs"
+)
+assert gate_yml.count("scripts/in-container") == 1, (
+    f"gate.yml should merge duplicate in-container calls (found {gate_yml.count('scripts/in-container')})"
+)
+assert "--compose-override" in gate_yml and "scripts/kit-drift && just gate" in gate_yml
+assert re.search(r"gate:\s*\n\s+volumes:[\s\S]*?target:\s*/cache/cargo\s*\n\s+read_only:\s*true", gate_yml), (
+    "gate.yml CI override must preserve /cache/cargo read_only: true on gate"
+)
+assert 'GATE_SNAPSHOT: "1"' in gate_yml and "KIT_DRIFT: strict" in gate_yml
+
+# deny.toml aarch64 + x86_64 targets
+deny_toml = (root / "template/deny.toml").read_text(encoding="utf-8")
+assert '"x86_64-unknown-linux-gnu"' in deny_toml and '"aarch64-unknown-linux-gnu"' in deny_toml, (
+    "template/deny.toml must include both x86_64 and aarch64 Linux targets"
+)
+
+# rust-toolchain.toml and .editorconfig comments
+tc_toml = (root / "template/rust-toolchain.toml").read_text(encoding="utf-8")
+assert "image/Dockerfile" in tc_toml and ".devcontainer/Dockerfile" not in tc_toml
+editorconfig = (root / "template/.editorconfig").read_text(encoding="utf-8")
+assert ".devcontainer/rust-lsp/" not in editorconfig
+
+# compose.yaml.jinja polish checks
+compose_raw = (root / "template/.devcontainer/compose.yaml.jinja").read_text(encoding="utf-8")
+assert 'name: "{{ project_slug }}"' in compose_raw, "compose.yaml.jinja must quote project_slug"
+assert "Trust boundary: dev mounts cargo-home read-write" in compose_raw
+assert "/cache/target/..." in compose_raw
+
+# AGENTS.md.jinja rendering with with_lsp=true/false and custom coverage_min
+agents_raw = (root / "template/AGENTS.md.jinja").read_text(encoding="utf-8")
+assert "default 90" not in agents_raw, "AGENTS.md.jinja must not hardcode default 90"
+assert "{{ coverage_min }}" in agents_raw
+assert "RDC_CARGO_INCREMENTAL" in agents_raw
+assert "`push` to `main`, `pull_request`, and on a weekly schedule" in agents_raw
+
+
+def render_agents(with_lsp: bool, coverage_min: int) -> str:
+    text = agents_raw.replace("{{ coverage_min }}", str(coverage_min))
+    if with_lsp:
+        text = re.sub(r"\{%-?\s*if\s+with_lsp\s*-?%\}", "", text)
+        text = re.sub(r"\{%-?\s*endif\s*-?%\}", "", text)
+    else:
+        text = re.sub(r"\{%-?\s*if\s+with_lsp\s*-?%\}[\s\S]*?\{%-?\s*endif\s*-?%\}", "", text)
+    return text
+
+
+rendered_lsp = render_agents(True, 85)
+assert "default 85" in rendered_lsp
+assert "RDC_LSP_TARGET_VOLUME" in rendered_lsp
+assert "Code intelligence (LSP)" in rendered_lsp
+
+rendered_nolsp = render_agents(False, 75)
+assert "default 75" in rendered_nolsp
+assert "RDC_LSP_TARGET_VOLUME" not in rendered_nolsp
+assert "Code intelligence (LSP)" not in rendered_nolsp
+assert "{{" not in rendered_nolsp and "{%" not in rendered_nolsp
+PY
+
+printf 'PASS: multi-crate workspace DX, caching, firewall hardening, and template invariants verified\n'

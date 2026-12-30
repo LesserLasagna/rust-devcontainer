@@ -20,7 +20,7 @@
 # The image line is written by the kit's release (scripts/release) and must
 # match .kit-image-digest; scripts/kit-drift checks both. RDC_IMAGE
 # overrides it, e.g. with a local build of the kit's image/ directory.
-name: {{ project_slug }}
+name: "{{ project_slug }}"
 
 x-image: &image
   image: ${RDC_IMAGE:-ghcr.io/lesserlasagna/rust-devcontainer@sha256:ab90f80478d1e7638a31e777297f23fe105467e250391ade1c620c016e57618c}
@@ -49,8 +49,8 @@ x-env: &env
 # Offline services (gate{% if with_lsp %}, rust-lsp{% endif %}) mount cargo-home read-only and build an
 # ephemeral per-container CARGO_HOME in /tmp, symlinking fetched archives/index
 # read-only and keeping unpacked crate sources in their own target volume.
-# This stops untrusted build.rs/proc-macros from planting config.toml or
-# tampering with shared caches read by fetch or other services.
+# This stops build.rs/proc-macros inside gate{% if with_lsp %} or rust-lsp{% endif %} from planting
+# config.toml or mutating cargo-home while other services read it.
 x-offline-cargo-entrypoint: &offline-cargo-entrypoint
   entrypoint:
     - bash
@@ -83,6 +83,10 @@ services:
       - type: bind
         source: ..
         target: /workspace
+      # Trust boundary: dev mounts cargo-home read-write so interactive
+      # `cargo fetch`/`cargo add` warm the cache shared with gate{% if with_lsp %}/rust-lsp{% endif %} (:ro).
+      # Code or agents in dev can therefore modify cached registry/git data
+      # read by offline services; isolate via RDC_CARGO_HOME_VOLUME if needed.
       - cargo-home:/cache/cargo
       - cargo-target:/cache/target
     command: ["sleep", "infinity"]
@@ -159,6 +163,9 @@ services:
       LOG_LEVEL: ERROR
       RA_LOG: "off"
       RDC_TRACE_ID: ${RDC_TRACE_ID:-}
+      # rust-lsp runs with read_only: true, a :ro workspace mount, and --rm:
+      # point these file paths under /cache/target/... (the persistent writable
+      # lsp-target volume) to keep output across runs; host paths fail EROFS.
       RDC_LSP_METRICS_FILE: ${RDC_LSP_METRICS_FILE:-}
       RDC_LSP_ERROR_REPORT_FILE: ${RDC_LSP_ERROR_REPORT_FILE:-}
       RDC_LSP_ANALYTICS_FILE: ${RDC_LSP_ANALYTICS_FILE:-}
