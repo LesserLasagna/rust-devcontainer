@@ -170,7 +170,7 @@ jobs:
           ACTOR: ${{ github.actor }}
         run: printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
 
-      - name: Create multi-arch index
+      - name: Verify candidate index and publish multi-arch tag
         id: create
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -188,6 +188,34 @@ jobs:
               exit 1
             fi
           done
+          dry_run_raw=$(docker buildx imagetools create \
+            --dry-run \
+            "$repo@$amd64_digest" \
+            "$repo@$arm64_digest")
+          if ! dry_run_report=$(printf '%s' "$dry_run_raw" | python3 scripts/verify-merged-index.py \
+            --expect "linux/amd64=$amd64_image_digest" \
+            --expect "linux/arm64=$arm64_image_digest" \
+            --json); then
+            printf '%s\n' "$dry_run_report" >&2
+            exit 1
+          fi
+          amd64_att_digest=$(jq -r '.attestations["linux/amd64"]' <<<"$dry_run_report")
+          arm64_att_digest=$(jq -r '.attestations["linux/arm64"]' <<<"$dry_run_report")
+          for d in "$amd64_att_digest" "$arm64_att_digest"; do
+            if ! [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::invalid attestation manifest digest: $d"
+              exit 1
+            fi
+          done
+          docker buildx imagetools inspect --raw "$repo@$amd64_att_digest" >"$DIGESTS_DIR/att-amd64.json"
+          docker buildx imagetools inspect --raw "$repo@$arm64_att_digest" >"$DIGESTS_DIR/att-arm64.json"
+          printf '%s' "$dry_run_raw" | python3 scripts/verify-merged-index.py \
+            --expect "linux/amd64=$amd64_image_digest" \
+            --expect "linux/arm64=$arm64_image_digest" \
+            --attestation "$amd64_att_digest=$DIGESTS_DIR/att-amd64.json" \
+            --attestation "$arm64_att_digest=$DIGESTS_DIR/att-arm64.json" \
+            --require-provenance \
+            --require-sbom
           docker buildx imagetools create \
             --tag "$repo:$VERSION" \
             "$repo@$amd64_digest" \
@@ -206,18 +234,40 @@ jobs:
             echo "arm64_image_digest=$arm64_image_digest"
           } >>"$GITHUB_OUTPUT"
 
-      - name: Verify merged multi-arch index
+      - name: Verify published multi-arch index
         env:
           REPO: ${{ steps.create.outputs.repo }}
           DIGEST: ${{ steps.create.outputs.digest }}
           AMD64_IMAGE_DIGEST: ${{ steps.create.outputs.amd64_image_digest }}
           ARM64_IMAGE_DIGEST: ${{ steps.create.outputs.arm64_image_digest }}
+          DIGESTS_DIR: ${{ runner.temp }}/digests
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           merged_raw=$(docker buildx imagetools inspect --raw "$REPO@$DIGEST")
+          if ! merged_report=$(printf '%s' "$merged_raw" | python3 scripts/verify-merged-index.py \
+            --expect "linux/amd64=$AMD64_IMAGE_DIGEST" \
+            --expect "linux/arm64=$ARM64_IMAGE_DIGEST" \
+            --json); then
+            printf '%s\n' "$merged_report" >&2
+            exit 1
+          fi
+          amd64_att_digest=$(jq -r '.attestations["linux/amd64"]' <<<"$merged_report")
+          arm64_att_digest=$(jq -r '.attestations["linux/arm64"]' <<<"$merged_report")
+          for d in "$amd64_att_digest" "$arm64_att_digest"; do
+            if ! [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::invalid published attestation manifest digest: $d"
+              exit 1
+            fi
+          done
+          docker buildx imagetools inspect --raw "$REPO@$amd64_att_digest" >"$DIGESTS_DIR/published-att-amd64.json"
+          docker buildx imagetools inspect --raw "$REPO@$arm64_att_digest" >"$DIGESTS_DIR/published-att-arm64.json"
           printf '%s' "$merged_raw" | python3 scripts/verify-merged-index.py \
             --expect "linux/amd64=$AMD64_IMAGE_DIGEST" \
-            --expect "linux/arm64=$ARM64_IMAGE_DIGEST"
+            --expect "linux/arm64=$ARM64_IMAGE_DIGEST" \
+            --attestation "$amd64_att_digest=$DIGESTS_DIR/published-att-amd64.json" \
+            --attestation "$arm64_att_digest=$DIGESTS_DIR/published-att-arm64.json" \
+            --require-provenance \
+            --require-sbom
           ./scripts/verify-image-attestation \
             --image "$REPO@$DIGEST" \
             --verify \

@@ -3,9 +3,11 @@
 Used by .github/workflows/publish.yml to:
 1. Extract and validate each per-arch image manifest digest from the per-arch
    OCI index produced by BuildKit (--extract-image-digest --platform <os/arch>).
-2. Assert that the merged multi-arch OCI index contains the exact expected
-   platform image manifests and exactly one BuildKit attestation manifest per
-   platform referencing that platform's image manifest digest.
+2. Assert that an OCI image index contains the exact expected platform image
+   manifests and exactly one BuildKit attestation manifest per platform
+   referencing that platform's image manifest digest, and optionally assert
+   per-platform SLSA provenance and SBOM predicates inside each attestation
+   manifest payload (--attestation DIGEST=PATH --require-provenance --require-sbom).
 """
 
 import argparse
@@ -21,6 +23,10 @@ PLATFORM_RE = re.compile(r"^[a-z0-9._-]+/[a-z0-9._-]+(?:/[a-z0-9._-]+)?$")
 ATTESTATION_REF_TYPE_KEY = "vnd.docker.reference.type"
 ATTESTATION_REF_DIGEST_KEY = "vnd.docker.reference.digest"
 ATTESTATION_REF_TYPE_VALUE = "attestation-manifest"
+PREDICATE_TYPE_KEY = "in-toto.io/predicate-type"
+
+PROVENANCE_PREDICATE_MARKERS = ("slsa.dev/provenance",)
+SBOM_PREDICATE_MARKERS = ("spdx.dev/document", "cyclonedx.org/bom")
 
 VALID_INDEX_MEDIA_TYPES = frozenset(
     {
@@ -59,6 +65,18 @@ def parse_expectation(raw):
             )
         return platform, digest
     return normalize_platform(raw), None
+
+
+def parse_attestation_arg(raw):
+    if "=" not in raw:
+        raise ValueError(f"--attestation expects DIGEST=PATH, got {raw!r}")
+    digest_part, path_part = raw.split("=", 1)
+    digest = digest_part.strip()
+    if not DIGEST_RE.match(digest):
+        raise ValueError(f"invalid attestation digest in --attestation: {digest!r}")
+    if not path_part.strip():
+        raise ValueError(f"missing attestation file path for {digest}")
+    return digest, path_part
 
 
 def _normalize_expected_platforms(expected_platforms):
@@ -125,9 +143,7 @@ def _classify_manifest_entries(entries, errors):
             continue
 
         media_type = desc.get("mediaType")
-        if media_type is not None and (
-            not isinstance(media_type, str) or media_type not in VALID_MANIFEST_MEDIA_TYPES
-        ):
+        if not isinstance(media_type, str) or media_type not in VALID_MANIFEST_MEDIA_TYPES:
             errors.append(
                 f"manifest entry #{idx} ({digest}) has unsupported mediaType: {media_type!r}"
             )
@@ -296,12 +312,127 @@ def _check_attestations(normalized_expected, image_manifests, attestation_entrie
     return verified
 
 
-def verify_merged_index(index_doc, expected_platforms):
+def _extract_attestation_predicates(plat, att_digest, target_digest, att_doc, errors):
+    if not isinstance(att_doc, dict):
+        errors.append(
+            f"platform {plat} attestation manifest {att_digest} payload must be a JSON object"
+        )
+        return []
+
+    sv = att_doc.get("schemaVersion")
+    if isinstance(sv, bool) or sv != 2:
+        errors.append(
+            f"platform {plat} attestation manifest {att_digest} has unsupported schemaVersion: {sv!r}"
+        )
+
+    mt = att_doc.get("mediaType")
+    if not isinstance(mt, str) or mt not in VALID_MANIFEST_MEDIA_TYPES:
+        errors.append(
+            f"platform {plat} attestation manifest {att_digest} has unsupported mediaType: {mt!r}"
+        )
+
+    if "subject" in att_doc and att_doc["subject"] is not None:
+        subj = att_doc["subject"]
+        subj_digest = subj.get("digest") if isinstance(subj, dict) else None
+        if subj_digest != target_digest:
+            errors.append(
+                f"platform {plat} attestation manifest {att_digest} subject.digest "
+                f"mismatch: expected {target_digest}, got {subj_digest!r}"
+            )
+
+    layers = att_doc.get("layers")
+    if not isinstance(layers, list):
+        errors.append(
+            f"platform {plat} attestation manifest {att_digest} is missing layers list"
+        )
+        return []
+
+    predicates = []
+    for layer_idx, layer in enumerate(layers):
+        if not isinstance(layer, dict):
+            errors.append(
+                f"platform {plat} attestation manifest {att_digest} layer #{layer_idx} "
+                "must be a JSON object"
+            )
+            continue
+        ann = layer.get("annotations")
+        if ann is None:
+            continue
+        if not isinstance(ann, dict):
+            errors.append(
+                f"platform {plat} attestation manifest {att_digest} layer #{layer_idx} "
+                "has non-object annotations"
+            )
+            continue
+        pred = ann.get(PREDICATE_TYPE_KEY)
+        if isinstance(pred, str) and pred.strip():
+            predicates.append(pred.strip())
+    return predicates
+
+
+def _check_attestation_payloads(
+    normalized_expected,
+    image_manifests,
+    verified_attestations,
+    attestation_manifests,
+    require_provenance,
+    require_sbom,
+    errors,
+):
+    if attestation_manifests is None and not (require_provenance or require_sbom):
+        return {}
+
+    payload_map = attestation_manifests or {}
+    verified_predicates = {}
+    for plat, expected_digest in normalized_expected.items():
+        att_digest = verified_attestations.get(plat)
+        target = expected_digest if expected_digest is not None else image_manifests.get(plat)
+        if not att_digest or not target:
+            continue
+        if att_digest not in payload_map:
+            errors.append(
+                f"missing attestation manifest payload for platform {plat} ({att_digest})"
+            )
+            continue
+        preds = _extract_attestation_predicates(
+            plat, att_digest, target, payload_map[att_digest], errors
+        )
+        verified_predicates[plat] = sorted(set(preds))
+        lower_preds = [p.lower() for p in preds]
+        has_prov = any(
+            marker in lp for lp in lower_preds for marker in PROVENANCE_PREDICATE_MARKERS
+        )
+        has_sbom = any(
+            marker in lp for lp in lower_preds for marker in SBOM_PREDICATE_MARKERS
+        )
+        if require_provenance and not has_prov:
+            errors.append(
+                f"platform {plat} attestation manifest {att_digest} is missing "
+                "SLSA provenance predicate"
+            )
+        if require_sbom and not has_sbom:
+            errors.append(
+                f"platform {plat} attestation manifest {att_digest} is missing "
+                "SBOM predicate"
+            )
+    return verified_predicates
+
+
+def verify_merged_index(
+    index_doc,
+    expected_platforms,
+    attestation_manifests=None,
+    require_provenance=False,
+    require_sbom=False,
+):
     """Validate an OCI image index against an expected platform -> digest mapping.
 
     `expected_platforms` maps normalized platform labels (e.g. 'linux/amd64')
     to an expected sha256 digest string, or None to accept and return any valid
-    digest for that platform.
+    digest for that platform. When `attestation_manifests` (mapping attestation
+    digest -> parsed OCI manifest JSON), `require_provenance`, or `require_sbom`
+    is supplied, every platform's attestation manifest is also validated for its
+    per-platform predicates.
     """
     normalized_expected = _normalize_expected_platforms(expected_platforms)
     if not isinstance(index_doc, dict):
@@ -309,18 +440,17 @@ def verify_merged_index(index_doc, expected_platforms):
             "ok": False,
             "platforms": {},
             "attestations": {},
+            "predicates": {},
             "errors": ["OCI index payload must be a JSON object"],
         }
 
     errors = []
     schema_version = index_doc.get("schemaVersion")
-    if schema_version is not None and (
-        isinstance(schema_version, bool) or schema_version != 2
-    ):
-        errors.append(f"unsupported OCI index schemaVersion: {schema_version!r}")
+    if isinstance(schema_version, bool) or schema_version != 2:
+        errors.append(f"expected OCI index schemaVersion 2, got {schema_version!r}")
 
     index_media_type = index_doc.get("mediaType")
-    if index_media_type is not None and (
+    if (
         not isinstance(index_media_type, str)
         or index_media_type not in VALID_INDEX_MEDIA_TYPES
     ):
@@ -329,18 +459,34 @@ def verify_merged_index(index_doc, expected_platforms):
     entries = index_doc.get("manifests")
     if not isinstance(entries, list):
         errors.append("OCI payload is not an image index (missing manifests list)")
-        return {"ok": False, "platforms": {}, "attestations": {}, "errors": errors}
+        return {
+            "ok": False,
+            "platforms": {},
+            "attestations": {},
+            "predicates": {},
+            "errors": errors,
+        }
 
     image_manifests, attestation_entries = _classify_manifest_entries(entries, errors)
     _check_platforms(normalized_expected, image_manifests, errors)
     verified_attestations = _check_attestations(
         normalized_expected, image_manifests, attestation_entries, errors
     )
+    verified_predicates = _check_attestation_payloads(
+        normalized_expected,
+        image_manifests,
+        verified_attestations,
+        attestation_manifests,
+        require_provenance,
+        require_sbom,
+        errors,
+    )
 
     return {
         "ok": len(errors) == 0,
         "platforms": image_manifests,
         "attestations": verified_attestations,
+        "predicates": verified_predicates,
         "errors": errors,
     }
 
@@ -376,6 +522,28 @@ def build_parser():
         ),
     )
     parser.add_argument(
+        "--attestation",
+        action="append",
+        default=[],
+        metavar="DIGEST=PATH",
+        help=(
+            "Raw OCI attestation manifest JSON file for DIGEST (repeatable) to "
+            "verify per-platform provenance and SBOM predicates."
+        ),
+    )
+    parser.add_argument(
+        "--require-provenance",
+        action="store_true",
+        default=False,
+        help="Fail unless every expected platform's attestation manifest includes SLSA provenance.",
+    )
+    parser.add_argument(
+        "--require-sbom",
+        action="store_true",
+        default=False,
+        help="Fail unless every expected platform's attestation manifest includes an SBOM.",
+    )
+    parser.add_argument(
         "--extract-image-digest",
         action="store_true",
         default=False,
@@ -408,6 +576,11 @@ def main(argv=None):
             parser.error("--extract-image-digest cannot be combined with --expect")
         if args.as_json:
             parser.error("--extract-image-digest cannot be combined with --json")
+        if args.attestation or args.require_provenance or args.require_sbom:
+            parser.error(
+                "--extract-image-digest cannot be combined with --attestation, "
+                "--require-provenance, or --require-sbom"
+            )
         if not args.platform:
             parser.error("--extract-image-digest requires --platform")
         try:
@@ -428,6 +601,8 @@ def main(argv=None):
         parser.error("--platform is only valid with --extract-image-digest")
     if not args.expect:
         parser.error("at least one --expect PLATFORM[=DIGEST] is required")
+    if (args.require_provenance or args.require_sbom) and not args.attestation:
+        parser.error("--require-provenance and --require-sbom require --attestation DIGEST=PATH")
 
     try:
         expected = {}
@@ -436,8 +611,24 @@ def main(argv=None):
             if plat in expected:
                 raise ValueError(f"duplicate --expect platform: {plat}")
             expected[plat] = digest
+        att_manifests = None
+        if args.attestation:
+            att_manifests = {}
+            for pair in args.attestation:
+                att_digest, att_path = parse_attestation_arg(pair)
+                if att_digest in att_manifests:
+                    raise ValueError(f"duplicate --attestation digest: {att_digest}")
+                att_manifests[att_digest] = json.loads(
+                    Path(att_path).read_text(encoding="utf-8")
+                )
         index_doc = load_index_json(args.index_file)
-        result = verify_merged_index(index_doc, expected)
+        result = verify_merged_index(
+            index_doc,
+            expected,
+            attestation_manifests=att_manifests,
+            require_provenance=args.require_provenance,
+            require_sbom=args.require_sbom,
+        )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         if args.as_json:
             print(json.dumps({"ok": False, "errors": [str(exc)]}, indent=2))
@@ -463,9 +654,11 @@ def main(argv=None):
         f"{len(result['attestations'])} attestation manifest(s) verified"
     )
     for plat in sorted(result["platforms"]):
+        preds = result["predicates"].get(plat)
+        pred_suffix = f"; predicates: {', '.join(preds)}" if preds else ""
         print(
             f"  - {plat}: {result['platforms'][plat]} "
-            f"(attestation: {result['attestations'][plat]})"
+            f"(attestation: {result['attestations'][plat]}{pred_suffix})"
         )
     return 0
 
