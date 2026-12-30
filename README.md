@@ -112,8 +112,8 @@ If a publish fails or a released image is bad, see the
 | `copier.yml` | Template questions, `_subdirectory: template`, and `_skip_if_exists` for the nine project-owned files (`AGENTS.md`, `CLAUDE.md`, `Cargo.lints.toml`, `deny.toml`, `_typos.toml`, `.gitleaks.toml`, `.config/nextest.toml`, `.claude/settings.json`, `.gitignore`). |
 | `template/.devcontainer/` | `compose.yaml` with four services (`dev`, `fetch`, `gate`, `rust-lsp`), `devcontainer.json` (rust-analyzer settings and extensions), opt-in `compose.debug.yaml` (ptrace and perf), and opt-in `compose.firewall.yaml` + `firewall/`. |
 | `template/justfile`, `scripts/gate`, `scripts/check` | `just gate` (always full-workspace) and `just check` / `just check-pkg PKG` (fast inner loop, optionally package-scoped for multi-crate workspaces), plus `fmt`, `preflight-pkg`, `audit`, `semver`, `mutants`, `hack`, `kit-status`, and `hooks` recipes. |
-| `template/scripts/preflight.sh` | Checks that the toolchain matches `rust-toolchain.toml`, that each listed component is installed, and that every tool is present. Then runs `cargo fetch --locked` (unless `PREFLIGHT_NO_FETCH=1`), proves the workspace resolves offline, and runs `scripts/kit-drift`. Never installs anything. |
-| `template/scripts/in-container` | Runs a command in the hardened `gate` service from the host (read-only tree, no network) after a networked `cargo fetch` (skipped when the `Cargo.lock` SHA-256 stamp matches the active cache; supports `--force-fetch`, `--no-fetch`, `--network`, `--compose-override FILE`). Runs directly inside the devcontainer (`RUST_DEVCONTAINER=1`). |
+| `template/scripts/preflight.sh` | Checks that the toolchain matches `rust-toolchain.toml`, that each listed component is installed, and that every tool is present. Then runs `cargo fetch --locked` (unless `PREFLIGHT_NO_FETCH=1`, which also skips host-side fetches in `scripts/in-container` including git hooks unless `--force-fetch` is passed), proves the workspace resolves offline, and runs `scripts/kit-drift`. Never installs anything. |
+| `template/scripts/in-container` | Runs a command in the hardened `gate` service from the host (read-only tree, no network) after a networked `cargo fetch --locked`. Skips the fetch (printing a hint to stderr) when the active cache stamp matches both the `Cargo.lock` SHA-256 and the resolved image reference (plus volume name and `CreatedAt` for named volumes), or when `--no-fetch` or `PREFLIGHT_NO_FETCH=1` is set (affecting every host `in-container` call, including git hooks). Pass `--force-fetch` to refresh a pruned or stale cache (overrides both the stamp and `PREFLIGHT_NO_FETCH=1`); also supports `--network` and `--compose-override FILE`. Runs directly inside the devcontainer (`RUST_DEVCONTAINER=1`). |
 | `template/.githooks/` | `commit-msg` enforces Conventional Commits and rejects AI attribution. `pre-commit` runs `just check` on the staged snapshot. `pre-push` runs `just gate` on each pushed tip. `scripts/install-hooks` refuses to replace an existing hooks setup. |
 | `template/scripts/rust-lsp`, `.mcp.json`, `.claude/settings.json` | The agent's offline, read-only rust-analyzer over MCP. `edit_file` and `rename_symbol` are denied. `scripts/check-rust-lsp SYMBOL FILE` is the end-to-end smoke test. |
 | `template/AGENTS.md.jinja`, `CLAUDE.md` | Agent rules covering preflight, the gate, lint policy, LSP use, pitfalls in tests that spawn processes, workspace DX env vars, and parallel worktrees. |
@@ -214,8 +214,8 @@ Exit codes:
 
 - `0`: every step ran and passed.
 - `1`: a step failed.
-- `2`: usage or configuration error (for example, unknown flags, `-p`/`--package` in `full` mode, or an invalid `GATE_COVERAGE_MIN` or `RDC_CARGO_BUILD_JOBS`).
-- `3`: `INCOMPLETE` (a step could not run, e.g. its tool is missing); never reported green.
+- `2`: usage or configuration error (for example, unknown flags, `-p`/`--package` in `full` mode, or an invalid `GATE_COVERAGE_MIN`, `GATE_LOCK_WAIT`, or `RDC_CARGO_BUILD_JOBS`).
+- `3`: `INCOMPLETE` (a step could not run, e.g. its tool is missing, or waiting on `.gate.lock` timed out after `GATE_LOCK_WAIT` seconds); never reported green.
 
 RustSec advisories need the network, so they run in `just audit`
 (`scripts/in-container --network just audit` from the host) and in a separate
@@ -291,8 +291,9 @@ copy of the kit as v0.1.0 with a fake digest, installs it into a copy of
   `RDC_CARGO_BUILD_JOBS`, and `RDC_CARGO_INCREMENTAL` (see
   [docs/contract.md](docs/contract.md#2-rdc_-environment-variables)).
   `scripts/gate` serializes concurrent runs per target directory with `flock`
-  on `.gate.lock`, and hooks/CI (`GATE_SNAPSHOT=1`) clean and rebuild the
-  workspace's own crates.
+  on `.gate.lock` (waiting up to `GATE_LOCK_WAIT` seconds, default `1800`,
+  before printing an error and exiting `3` / `INCOMPLETE`), and hooks/CI
+  (`GATE_SNAPSHOT=1`) clean and rebuild the workspace's own crates.
 - The published image's `dev` user is uid 1000. The devcontainer remaps it
   with `updateRemoteUserUID`, and the tool services run with `user: HOST_UID`.
 - The image is about 4 GB.

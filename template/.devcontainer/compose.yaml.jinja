@@ -139,6 +139,7 @@ services:
       # workspace's own crates, never trusting a build of another tree.
       GATE_SNAPSHOT: ${GATE_SNAPSHOT:-0}
       GATE_KEEP_GOING: ${GATE_KEEP_GOING:-0}
+      GATE_LOCK_WAIT: ${GATE_LOCK_WAIT:-1800}
       KIT_DRIFT: ${KIT_DRIFT:-warn}
     volumes:
       - type: bind

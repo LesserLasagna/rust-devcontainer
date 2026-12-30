@@ -36,6 +36,15 @@ override incremental compilation (defaults to `0` in `full`/snapshot runs and
 `RDC_LSP_TARGET_VOLUME`{% endif %} to share or isolate Docker cache volumes
 across worktrees.
 
+On the host, `scripts/in-container` runs `cargo fetch --locked` before `gate`
+and skips it (printing a hint to stderr) when the active cache stamp matches
+both `Cargo.lock` and the resolved image reference. Pass `--force-fetch`
+(for example `scripts/in-container --force-fetch just gate`) to refresh the
+cache if dependencies were pruned or offline resolution fails against a warm
+stamp. Setting `PREFLIGHT_NO_FETCH=1` skips `cargo fetch --locked` both in
+`scripts/preflight.sh` and for every host `scripts/in-container` call
+(including the git hooks) unless `--force-fetch` is passed.
+
 `just gate` runs fast static checks first (`cargo fmt --check`, `taplo fmt
 --check`, `typos`, `editorconfig-checker`, `gitleaks`, `cargo deny check bans
 licenses sources`, `cargo machete`, then `shellcheck`, `actionlint` and
@@ -47,8 +56,10 @@ through `cargo-nextest` under `cargo-llvm-cov` plus `cargo test --doc`,
 run this same command.
 
 - Report the gate green only when it printed `gate: PASSED, every step ran`.
-  `gate: INCOMPLETE` (exit 3) means a step did not run: say "gate
-  incomplete" and name the step. `just check` passing is not the gate.
+  `gate: INCOMPLETE` (exit 3) means a step did not run (or waiting on
+  `.gate.lock` timed out after `GATE_LOCK_WAIT` seconds, default `1800`): say
+  "gate incomplete" and name the step or blocker. `just check` passing is not
+  the gate.
 - With timing, signal or process tests, run the tests 5 to 10 times; one
   green run proves nothing about a flake. A test nextest reports as FLAKY is
   a bug to fix, not a pass.

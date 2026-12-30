@@ -40,12 +40,14 @@ base_rules=(
   '-A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT'
   '-A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT'
 )
-for ns in "${resolvers[@]}"; do
-  base_rules+=(
-    "-A OUTPUT -d $ns -p udp --dport 53 -j ACCEPT"
-    "-A OUTPUT -d $ns -p tcp --dport 53 -j ACCEPT"
-  )
-done
+if [ "${#resolvers[@]}" -gt 0 ]; then
+  for ns in "${resolvers[@]}"; do
+    base_rules+=(
+      "-A OUTPUT -d $ns -p udp --dport 53 -j ACCEPT"
+      "-A OUTPUT -d $ns -p tcp --dport 53 -j ACCEPT"
+    )
+  done
+fi
 
 apply_ipv4_rules() {
   {

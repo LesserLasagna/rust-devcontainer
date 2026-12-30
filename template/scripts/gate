@@ -12,13 +12,16 @@
 #        optional -p/--package scopes clippy and tests to selected workspace
 #        member(s) for faster iteration in multi-crate workspaces
 #
-# Exit status: 0 every step passed; 1 a step failed; 3 the gate is
-# incomplete (a step could not run, e.g. its tool is missing). A skipped step
-# is never reported as green.
+# Exit status: 0 every step passed; 1 a step failed; 2 usage or configuration
+# error; 3 the gate is incomplete (a step could not run, e.g. its tool is
+# missing, or waiting for .gate.lock timed out). A skipped step is never
+# reported as green.
 #
 # Environment:
 #   GATE_COVERAGE_MIN      line-coverage floor in percent (default 90)
 #   GATE_KEEP_GOING=1      run every step even after a failure
+#   GATE_LOCK_WAIT         seconds to wait for $target/.gate.lock before
+#                          exiting 3 (INCOMPLETE) (default 1800)
 #   GATE_SNAPSHOT=1        the tree is an export (hooks, CI): rebuild the
 #                          workspace's own crates, so another tree's build is
 #                          never taken as fresh, and default
@@ -31,10 +34,7 @@
 # scripts/in-container. scripts/preflight.sh checks the tools first.
 set -uo pipefail
 script_dir=$(cd "$(dirname "$0")" && pwd) || exit 2
-self="$script_dir/$(basename "$0")"
 cd "$script_dir/.." || exit 2
-
-orig_args=("$@")
 mode=full
 packages=()
 if [ "$#" -gt 0 ]; then
@@ -116,13 +116,40 @@ case "$coverage_min" in
     ;;
 esac
 
+lock_wait=${GATE_LOCK_WAIT:-1800}
+case "$lock_wait" in
+  '' | *[!0-9]*)
+    printf 'gate: GATE_LOCK_WAIT must be a non-negative integer (seconds), not %s\n' "$lock_wait" >&2
+    exit 2
+    ;;
+esac
+
 # One gate at a time per target directory: hooks, CI, and interactive runs can
 # share one cache volume, and gate writes nextest-gate.toml, reports, and
 # (under GATE_SNAPSHOT=1) cleans local crates inside $target.
 if [ -z "${GATE_LOCKED:-}" ]; then
   mkdir -p "$target" || exit 2
+  if ! command -v flock >/dev/null 2>&1; then
+    printf 'gate: INCOMPLETE, missing required lock tool: flock\n' >&2
+    exit 3
+  fi
+  lock_file=$target/.gate.lock
+  exec {gate_lock_fd}>>"$lock_file" || exit 2
+  if ! flock -n "$gate_lock_fd"; then
+    printf 'gate: waiting for another gate run (lock: %s, timeout: %ss)\n' "$lock_file" "$lock_wait" >&2
+    lock_rc=0
+    flock -E 3 -w "$lock_wait" "$gate_lock_fd" || lock_rc=$?
+    if [ "$lock_rc" -ne 0 ]; then
+      if [ "$lock_rc" -eq 3 ]; then
+        printf 'gate: INCOMPLETE, timed out after %ss waiting for %s (another gate run holds the lock; set GATE_LOCK_WAIT to adjust)\n' \
+          "$lock_wait" "$lock_file" >&2
+      else
+        printf 'gate: INCOMPLETE, failed to acquire %s (flock exit %d)\n' "$lock_file" "$lock_rc" >&2
+      fi
+      exit 3
+    fi
+  fi
   export GATE_LOCKED=1
-  exec flock -w "${GATE_LOCK_WAIT:-1800}" "$target/.gate.lock" "$self" "${orig_args[@]}"
 fi
 
 reports=$target/gate-reports
@@ -242,6 +269,7 @@ load_workspace_meta() {
 }
 
 validate_packages() {
+  [ "${#packages[@]}" -gt 0 ] || return 0
   load_workspace_meta || return
   local members pkg
   members=$(printf '%s\n' "$workspace_meta" | jq -r '.packages[].name') || return
