@@ -12,7 +12,7 @@ outward action (comment, push, issue, advisory) needs the maintainer's go.
 ## Collect the pull requests
 
 Preconditions: `git remote -v` shows `origin` is this repository and
-`gh auth status` shows the `project` scope.
+`gh auth status` shows the `project` and `read:org` scopes.
 
 1. List items:
    `gh project item-list 5 --owner LesserLasagna --limit 500 --format json`.
@@ -72,8 +72,9 @@ Describe the weakness and the fix; give no working payloads.
 
 ## Protected files
 
-`.github/workflows/publish.yml`, `.factory/readiness-report.json`, and
-`image-v*` tags need explicit maintainer sign-off (see
+`.github/workflows/publish.yml`, `.factory/readiness-report.json`,
+`.factory/hooks/protect-critical-files.sh`, `.factory/settings.json`, and
+`image-v*` release tags need explicit maintainer sign-off (see
 [CONTRIBUTING.md](../../CONTRIBUTING.md#pin-parity-and-protected-files)).
 Flag any PR that touches them and do not draft or push fixes there unasked.
 
