@@ -10,16 +10,13 @@ set -euo pipefail
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 
-python3 scripts/check-agents.py
+# Inspect staged Git index entries first so unstaged working-tree edits cannot mask them.
 python3 scripts/check-large-files.py --staged
 python3 scripts/check-debt-markers.py --staged
-python3 scripts/check-duplicates.py
-python3 scripts/check-test-conventions.py
-python3 scripts/check-image-deps.py
-python3 scripts/check-image-quality.py
-python3 scripts/check-feature-flags.py
-python3 scripts/check-factory-spec.py
-scripts/test-build-wiki
+
+# Run the shared repo-wide validators from scripts/run-pr-checks.sh without
+# linting working-tree shell scripts or requiring ShellCheck on the host.
+scripts/run-pr-checks.sh --validators-only
 
 staged=()
 while IFS= read -r -d '' file; do
@@ -60,6 +57,8 @@ if ! command -v shellcheck >/dev/null 2>&1; then
   exit 0
 fi
 
+# Export the staged index snapshot so ShellCheck -x resolves staged sources
+# rather than unstaged working-tree edits.
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/rdc-pre-commit.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 git checkout-index --all --prefix="$tmp/"

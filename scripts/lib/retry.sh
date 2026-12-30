@@ -12,13 +12,13 @@
 _RDC_BREAKER_FAILURES=${_RDC_BREAKER_FAILURES:-0}
 
 _rdc_breaker_read() {
+  local val
   if [ -n "${RDC_BREAKER_STATE_FILE:-}" ] && [ -f "$RDC_BREAKER_STATE_FILE" ]; then
-    local val
     val=$(cat "$RDC_BREAKER_STATE_FILE" 2>/dev/null || printf '0')
-    [[ "$val" =~ ^[0-9]+$ ]] && printf '%s' "$val" || printf '0'
   else
-    printf '%s' "${_RDC_BREAKER_FAILURES:-0}"
+    val=${_RDC_BREAKER_FAILURES:-0}
   fi
+  [[ "$val" =~ ^(0|[1-9][0-9]*)$ ]] && printf '%s' "$val" || printf '0'
 }
 
 _rdc_breaker_write() {
@@ -54,7 +54,24 @@ rdc_retry_with_breaker() {
   local base_delay=${RDC_RETRY_BASE_DELAY:-1}
   local max_delay=${RDC_RETRY_MAX_DELAY:-8}
   local threshold=${RDC_BREAKER_THRESHOLD:-3}
-  local failures attempt=1 rc=0 delay
+  local failures attempt=1 rc=1 delay
+
+  if ! [[ "$max_attempts" =~ ^[1-9][0-9]*$ ]]; then
+    _rdc_retry_log ERROR "$component" "invalid RDC_RETRY_MAX=${max_attempts} (must be an integer >= 1)"
+    return 2
+  fi
+  if ! [[ "$base_delay" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    _rdc_retry_log ERROR "$component" "invalid RDC_RETRY_BASE_DELAY=${base_delay} (must be a base-10 integer >= 0)"
+    return 2
+  fi
+  if ! [[ "$max_delay" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    _rdc_retry_log ERROR "$component" "invalid RDC_RETRY_MAX_DELAY=${max_delay} (must be a base-10 integer >= 0)"
+    return 2
+  fi
+  if ! [[ "$threshold" =~ ^[1-9][0-9]*$ ]]; then
+    _rdc_retry_log ERROR "$component" "invalid RDC_BREAKER_THRESHOLD=${threshold} (must be an integer >= 1)"
+    return 2
+  fi
 
   failures=$(_rdc_breaker_read)
   if [ "$failures" -ge "$threshold" ]; then
@@ -71,9 +88,9 @@ rdc_retry_with_breaker() {
       return 0
     fi
     if [ "$attempt" -lt "$max_attempts" ]; then
-      delay=$((base_delay << (attempt - 1)))
-      if [ "$delay" -gt "$max_delay" ]; then
-        delay=$max_delay
+      delay=$(((10#$base_delay) << (attempt - 1)))
+      if [ "$delay" -gt "$((10#$max_delay))" ]; then
+        delay=$((10#$max_delay))
       fi
       _rdc_retry_log WARN "$component" \
         "attempt ${attempt}/${max_attempts} failed (exit ${rc}); retrying in ${delay}s"

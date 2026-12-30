@@ -9,20 +9,12 @@ default:
     @just --list
 
 # Fast maintainer checks across kit scripts, workflows, Dockerfiles, and docs.
-check: docs-check check-kit
+check: check-kit
     tests/lint-dockerfiles.sh
 
-# Kit unit checks: shellcheck, AGENTS.md, file sizes, workflows, Copier render.
+# Kit unit checks: full PR validation suite plus workflow lint and Copier render smoke.
 check-kit:
-    bash -c 'mapfile -d "" -t files < <(git ls-files -z); scripts=(); for f in "${files[@]}"; do [[ -f "$f" && ! -L "$f" ]] || continue; if [[ "$f" == *.sh ]]; then scripts+=("$f"); continue; fi; IFS= read -r first < "$f" || continue; case "$first" in "#!/usr/bin/env bash"|"#!/bin/bash"|"#!/usr/bin/env sh"|"#!/bin/sh") scripts+=("$f") ;; esac; done; shellcheck -x -- "${scripts[@]}"'
-    python3 scripts/check-agents.py
-    python3 scripts/check-large-files.py
-    python3 scripts/check-debt-markers.py
-    python3 scripts/check-duplicates.py
-    python3 scripts/check-test-conventions.py
-    tests/test-labels.sh
-    python3 scripts/check-factory-spec.py
-    scripts/test-build-wiki
+    scripts/run-pr-checks.sh
     tests/lint-workflows.sh
     tests/render.sh
 

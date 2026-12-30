@@ -20,14 +20,35 @@ done
 container=(--rm --read-only --cap-drop ALL --security-opt no-new-privileges
   --tmpfs '/tmp:rw,nosuid,nodev,noexec' --user "$(id -u):$(id -g)" --env HOME=/tmp)
 
-# Install only binary wheels, in a container that cannot see the kit or project.
-docker run "${container[@]}" --mount "type=bind,src=$scratch/deps,dst=/deps" \
-  "$image" python -m pip --isolated install --disable-pip-version-check --no-cache-dir \
-  --only-binary=:all: --target /deps "copier==$version"
+deps_dir=$scratch/deps
+cache_stamp="$image|$version"
+if [[ -n "${COPIER_DEPS_CACHE_DIR:-}" ]]; then
+  mkdir -p -- "$COPIER_DEPS_CACHE_DIR"
+  deps_dir=$(cd -- "$COPIER_DEPS_CACHE_DIR" && pwd)
+fi
+
+if [[ ! -f "$deps_dir/.copier-cache-stamp" ]] \
+  || [[ "$(cat "$deps_dir/.copier-cache-stamp" 2>/dev/null || true)" != "$cache_stamp" ]]; then
+  if [[ ! -f "$deps_dir/.copier-cache-stamp" ]] \
+    && [[ -n "$(find "$deps_dir" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+    printf 'render smoke: refusing to wipe non-empty COPIER_DEPS_CACHE_DIR without .copier-cache-stamp: %s\n' \
+      "$deps_dir" >&2
+    exit 1
+  fi
+  find "$deps_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+  # Install only binary wheels, in a container that cannot see the kit or project.
+  docker run "${container[@]}" --mount "type=bind,src=$deps_dir,dst=/deps" \
+    "$image" python -m pip --isolated install --disable-pip-version-check --no-cache-dir \
+    --only-binary=:all: --target /deps "copier==$version"
+  printf '%s\n' "$cache_stamp" > "$deps_dir/.copier-cache-stamp"
+elif ! docker image inspect "$image" >/dev/null 2>&1; then
+  # Warm wheel cache skipped the install container; pull the digest-pinned base image before --pull=never.
+  docker pull -q "$image" >/dev/null
+fi
 
 docker run -i "${container[@]}" --pull=never --network none \
   --env PYTHONPATH=/deps --env PYTHONDONTWRITEBYTECODE=1 \
-  --mount "type=bind,src=$scratch/deps,dst=/deps,readonly" \
+  --mount "type=bind,src=$deps_dir,dst=/deps,readonly" \
   --mount "type=bind,src=$scratch/kit,dst=/kit,readonly" \
   --mount "type=bind,src=$scratch/projects,dst=/projects" \
   "$image" python - <<'PY'
