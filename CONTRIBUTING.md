@@ -10,6 +10,8 @@ run maintainer tasks on this checkout.
 For terse agent and maintainer operational rules, see [AGENTS.md](AGENTS.md).
 For generated inventories of Copier options, pinned digests, `image/tools.lock`
 checksums, and CI jobs, see [docs/reference.md](docs/reference.md).
+All participation in this repository is governed by our
+[Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Repository layout and boundaries
 
@@ -221,6 +223,9 @@ and `breaking` labels from the PR title and `area:*` labels from changed paths.
   Include the Copier kit version (`_commit` in `.copier-answers.yml`) and the
   Rust toolchain image tag or digest when reporting bugs. Never paste secrets,
   tokens, or private project details into public issues or pull requests.
+- **Code of conduct:** All community interactions follow
+  [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Report unacceptable behavior to
+  `github@lesserlasagna.com` (or via GitHub content reporting when enabled).
 - **Security and supply chain:** Report suspected security vulnerabilities
   privately following [SECURITY.md](SECURITY.md) (do not open public issues or
   pull requests for vulnerabilities). Review the
