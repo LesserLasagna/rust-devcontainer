@@ -5,9 +5,9 @@
 #
 #   scripts/gate [full|check] [-p PKG]...
 #
-# full   fmt taplo typos editorconfig gitleaks clippy test doc deny machete
-#        coverage, then shellcheck, actionlint and hadolint when the tree has
-#        files for them (always workspace-wide; rejects -p/--package)
+# full   fmt taplo typos editorconfig gitleaks deny machete, then shellcheck,
+#        actionlint and hadolint when the tree has files for them, followed by
+#        clippy test doc coverage (always workspace-wide; rejects -p/--package)
 # check  fmt taplo typos gitleaks clippy test (no coverage instrumentation);
 #        optional -p/--package scopes clippy and tests to selected workspace
 #        member(s) for faster iteration in multi-crate workspaces
@@ -19,10 +19,10 @@
 # Environment:
 #   GATE_COVERAGE_MIN      line-coverage floor in percent (default 90)
 #   GATE_KEEP_GOING=1      run every step even after a failure
-#   GATE_SNAPSHOT=1        the tree is an export (hooks, CI): serialize on the
-#                          target directory's lock and rebuild the workspace's
-#                          own crates, so another tree's build is never taken
-#                          as fresh
+#   GATE_SNAPSHOT=1        the tree is an export (hooks, CI): rebuild the
+#                          workspace's own crates, so another tree's build is
+#                          never taken as fresh, and default
+#                          CARGO_PROFILE_DEV_DEBUG=line-tables-only
 #   RDC_CARGO_BUILD_JOBS   positive integer passed to CARGO_BUILD_JOBS if unset
 #   RDC_CARGO_INCREMENTAL  passed to CARGO_INCREMENTAL if unset (defaults to 0
 #                          in full/snapshot runs, 1 in interactive check runs)
@@ -103,6 +103,10 @@ if [ -z "${CARGO_INCREMENTAL:-}" ]; then
   fi
 fi
 
+if [ "${GATE_SNAPSHOT:-0}" = 1 ] && [ -z "${CARGO_PROFILE_DEV_DEBUG:-}" ]; then
+  export CARGO_PROFILE_DEV_DEBUG=line-tables-only
+fi
+
 target=${CARGO_TARGET_DIR:-target}
 coverage_min=${GATE_COVERAGE_MIN:-90}
 case "$coverage_min" in
@@ -112,10 +116,11 @@ case "$coverage_min" in
     ;;
 esac
 
-# One gate at a time per target directory: the hooks of several worktrees
-# share one cache volume, and cargo judges a local crate fresh by mtime.
-if [ "${GATE_SNAPSHOT:-0}" = 1 ] && [ -z "${GATE_LOCKED:-}" ]; then
-  mkdir -p "$target"
+# One gate at a time per target directory: hooks, CI, and interactive runs can
+# share one cache volume, and gate writes nextest-gate.toml, reports, and
+# (under GATE_SNAPSHOT=1) cleans local crates inside $target.
+if [ -z "${GATE_LOCKED:-}" ]; then
+  mkdir -p "$target" || exit 2
   export GATE_LOCKED=1
   exec flock -w "${GATE_LOCK_WAIT:-1800}" "$target/.gate.lock" "$self" "${orig_args[@]}"
 fi
@@ -169,9 +174,36 @@ step() {
 # na NAME REASON: a step with nothing to check in this tree.
 na() { record "$1" "n/a ($2)"; }
 
+target_rel=
+case "$target" in
+  "$PWD"/*) target_rel=${target#"$PWD"/} ;;
+  /*) target_rel= ;;
+  *) target_rel=$target ;;
+esac
+while [[ "$target_rel" == ./* ]]; do
+  target_rel=${target_rel#./}
+done
+while [[ "$target_rel" == */ ]]; do
+  target_rel=${target_rel%/}
+done
+case "$target_rel" in
+  '' | . | .. | ../*) target_rel= ;;
+esac
+
 # Files outside the build output and VCS metadata, NUL-separated.
 tree_files() {
-  find . \( -path ./.git -o -path ./target -o -path "./$target" \) -prune -o -type f -print0
+  # Prune VCS metadata, the root/configured target dir, and nested Cargo
+  # target dirs (marked by CACHEDIR.TAG) without hiding tracked source dirs
+  # that happen to be named `target`.
+  local prune=(
+    -path ./.git
+    -o -path ./target
+    -o '(' -type d -name target -exec test -f '{}/CACHEDIR.TAG' ';' ')'
+  )
+  if [ -n "$target_rel" ] && [ "$target_rel" != target ]; then
+    prune+=(-o -path "./$target_rel")
+  fi
+  find . '(' "${prune[@]}" ')' -prune -o -type f -print0
 }
 
 shell_files() {
@@ -243,10 +275,13 @@ has_lib() {
 # repeated manifest/lockfile scans in multi-crate workspaces.
 clean_local() {
   load_workspace_meta || return
-  local name clean_args=()
-  while IFS= read -r name; do
-    [ -n "$name" ] && clean_args+=(-p "$name")
-  done < <(printf '%s\n' "$workspace_meta" | jq -r '.packages[].name')
+  local spec clean_args=()
+  while IFS= read -r spec; do
+    [ -n "$spec" ] && clean_args+=(-p "$spec")
+  done < <(
+    printf '%s\n' "$workspace_meta" \
+      | jq -r '.packages[] | if (.id // "") != "" then .id elif (.version // "") != "" then "\(.name)@\(.version)" else .name end'
+  )
   if [ "${#clean_args[@]}" -gt 0 ]; then
     cargo clean --locked --offline "${clean_args[@]}" || return
   fi
@@ -294,19 +329,8 @@ coverage() {
 gitleaks_args=(dir . --redact --no-banner --exit-code 1)
 [ ! -f .gitleaks.toml ] || gitleaks_args+=(--config .gitleaks.toml)
 
-mapfile -d '' shells < <(shell_files)
-mapfile -d '' docker_files < <(dockerfiles)
-
 if [ "${#packages[@]}" -gt 0 ]; then
   step packages cargo jq -- validate_packages
-fi
-
-if [ "${GATE_SNAPSHOT:-0}" = 1 ]; then
-  if [ "$mode" = full ]; then
-    step clean-local cargo cargo-llvm-cov jq -- clean_local
-  else
-    step clean-local cargo jq -- clean_local
-  fi
 fi
 
 step fmt cargo rustfmt -- cargo fmt --all --check
@@ -316,19 +340,12 @@ if [ "$mode" = full ]; then
   step editorconfig editorconfig-checker -- editorconfig-checker
 fi
 step gitleaks gitleaks -- gitleaks "${gitleaks_args[@]}"
-step clippy cargo cargo-clippy -- \
-  cargo clippy "${cargo_scope_args[@]}" --all-targets --all-features --locked -- -D warnings
 
-if [ "$mode" = check ]; then
-  step test cargo cargo-nextest jq -- tests_plain
-else
-  step test cargo cargo-nextest cargo-llvm-cov jq -- tests_covered
-  step doc cargo rustdoc -- \
-    env RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps --locked
+if [ "$mode" = full ]; then
   step deny cargo-deny -- cargo deny --offline check bans licenses sources
   step machete cargo-machete -- cargo machete
-  step coverage cargo-llvm-cov -- coverage
 
+  mapfile -d '' shells < <(shell_files)
   if [ "${#shells[@]}" -gt 0 ]; then
     step shellcheck shellcheck -- shellcheck -x "${shells[@]}"
   else
@@ -341,11 +358,32 @@ else
   else
     na actionlint 'no workflows'
   fi
+  mapfile -d '' docker_files < <(dockerfiles)
   if [ "${#docker_files[@]}" -gt 0 ]; then
     step hadolint hadolint -- hadolint "${docker_files[@]}"
   else
     na hadolint 'no Dockerfiles'
   fi
+fi
+
+if [ "${GATE_SNAPSHOT:-0}" = 1 ]; then
+  if [ "$mode" = full ]; then
+    step clean-local cargo cargo-llvm-cov jq -- clean_local
+  else
+    step clean-local cargo jq -- clean_local
+  fi
+fi
+
+step clippy cargo cargo-clippy -- \
+  cargo clippy "${cargo_scope_args[@]}" --all-targets --all-features --locked -- -D warnings
+
+if [ "$mode" = check ]; then
+  step test cargo cargo-nextest jq -- tests_plain
+else
+  step test cargo cargo-nextest cargo-llvm-cov jq -- tests_covered
+  step doc cargo rustdoc -- \
+    env RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps --locked
+  step coverage cargo-llvm-cov -- coverage
 fi
 
 printf '\n==> gate (%s) summary\n' "$mode"

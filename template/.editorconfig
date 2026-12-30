@@ -32,6 +32,6 @@ indent_style = unset
 [{justfile,*.just}]
 indent_size = 2
 
-# Go keeps gofmt's tabs (.devcontainer/rust-lsp/).
+# Go keeps gofmt's tabs (for example image/rust-lsp/ in the kit repo).
 [*.go]
 indent_style = tab

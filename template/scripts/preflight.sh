@@ -52,8 +52,78 @@ bad() {
 }
 note() { printf '  note     %s\n' "$*"; }
 
+parse_toolchain_components() {
+  awk -v sq="'" '
+    function strip_comment(s,    i, c, in_dq, in_sq, out) {
+      in_dq = 0; in_sq = 0; out = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "\"" && !in_sq) {
+          in_dq = !in_dq
+        } else if (c == sq && !in_dq) {
+          in_sq = !in_sq
+        } else if (c == "#" && !in_dq && !in_sq) {
+          break
+        }
+        out = out c
+      }
+      return out
+    }
+    BEGIN { in_arr = 0; closed = 0; found_key = 0; buf = "" }
+    {
+      line = strip_comment($0)
+      if (!in_arr && !closed) {
+        if (line ~ /^[[:space:]]*components[[:space:]]*=/) {
+          found_key = 1
+          sub(/^[[:space:]]*components[[:space:]]*=[[:space:]]*/, "", line)
+          if (line ~ /^\[/) {
+            in_arr = 1
+            sub(/^\[/, "", line)
+          } else {
+            next
+          }
+        } else {
+          next
+        }
+      }
+      if (in_arr) {
+        if (index(line, "]") > 0) {
+          sub(/\].*$/, "", line)
+          buf = buf " " line
+          in_arr = 0
+          closed = 1
+        } else {
+          buf = buf " " line
+        }
+      }
+    }
+    END {
+      if (!found_key) exit 0
+      if (!closed) exit 2
+      n = split(buf, items, ",")
+      count = 0
+      for (i = 1; i <= n; i++) {
+        item = items[i]
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", item)
+        if (item == "") continue
+        if ((substr(item, 1, 1) == "\"" && substr(item, length(item), 1) == "\"") ||
+            (substr(item, 1, 1) == sq && substr(item, length(item), 1) == sq)) {
+          item = substr(item, 2, length(item) - 2)
+        } else {
+          exit 2
+        }
+        if (item != "") {
+          print item
+          count++
+        }
+      }
+      if (count == 0) exit 2
+    }
+  ' "$1"
+}
+
 printf 'preflight: toolchain\n'
-channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml 2>/dev/null)
+channel=$(sed -n "s/^[[:space:]]*channel[[:space:]]*=[[:space:]]*[\"']\([^\"']*\)[\"'].*/\1/p" rust-toolchain.toml 2>/dev/null)
 if [ -z "$channel" ]; then
   bad 'rust-toolchain.toml with a pinned channel'
 elif ! command -v rustc >/dev/null 2>&1; then
@@ -64,10 +134,17 @@ else
     "rustc $channel "*) ok "$version (rust-toolchain.toml: $channel)" ;;
     *) bad "rustc $channel (rust-toolchain.toml), found: $version" ;;
   esac
-  components=$(sed -n 's/^[[:space:]]*components[[:space:]]*=[[:space:]]*\[\(.*\)\].*/\1/p' rust-toolchain.toml | tr -d '" ' | tr ',' ' ')
+  components=()
+  if parsed_components=$(parse_toolchain_components rust-toolchain.toml); then
+    while IFS= read -r component; do
+      [ -n "$component" ] && components+=("$component")
+    done <<<"$parsed_components"
+  else
+    bad 'components in rust-toolchain.toml (declared but could not parse any component)'
+  fi
   installed=$(rustup component list --installed 2>/dev/null)
   host=$(rustc -vV | sed -n 's/^host: //p')
-  for component in $components; do
+  for component in "${components[@]}"; do
     case "$component" in
       llvm-tools-preview) component=llvm-tools ;;
     esac
