@@ -5,8 +5,9 @@
 # caching for builder stages (--no-cache-filter dev ensures fresh apt
 # security updates and install-tools.sh SHA-256 verification on every
 # release), pushes by digest with SLSA provenance and SPDX SBOM attestations,
-# and merges into a single multi-arch OCI index at
-# ghcr.io/<owner>/rust-devcontainer:X.Y.Z. Then scripts/release X.Y.Z <digest>
+# merges into a single multi-arch OCI index at
+# ghcr.io/<owner>/rust-devcontainer:X.Y.Z, and verifies its platforms and
+# attestations before printing the pin command. Then scripts/release X.Y.Z <digest>
 # pins it into the template and prints the commands for the template tag vX.Y.Z.
 # The image is built from image/ only: it never contains the template.
 #
@@ -104,14 +105,26 @@ jobs:
             echo "::error::no digest in the build metadata"
             exit 1
           fi
+          per_arch_raw=$(docker buildx imagetools inspect --raw "$repo@$digest")
+          image_digest=$(printf '%s' "$per_arch_raw" | python3 scripts/verify-merged-index.py \
+            --extract-image-digest \
+            --platform "$PLATFORM")
+          if ! [[ "$image_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::no $PLATFORM image manifest digest in $repo@$digest"
+            exit 1
+          fi
           printf '%s\n' "$digest" >"digest-${ARCH}.txt"
+          printf '%s\n' "$image_digest" >"image-digest-${ARCH}.txt"
           echo "digest=$digest" >>"$GITHUB_OUTPUT"
+          echo "image_digest=$image_digest" >>"$GITHUB_OUTPUT"
 
-      - name: Upload platform digest
+      - name: Upload platform digests
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digest-${{ matrix.arch }}
-          path: digest-${{ matrix.arch }}.txt
+          path: |
+            digest-${{ matrix.arch }}.txt
+            image-digest-${{ matrix.arch }}.txt
           if-no-files-found: error
           retention-days: 7
 
@@ -128,6 +141,10 @@ jobs:
       contents: read
       packages: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Version from the tag
         id: version
         env:
@@ -144,7 +161,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: digest-*
-          path: digests
+          path: ${{ runner.temp }}/digests
           merge-multiple: true
 
       - name: Log in to ghcr.io
@@ -153,21 +170,52 @@ jobs:
           ACTOR: ${{ github.actor }}
         run: printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
 
-      - name: Create and inspect multi-arch index
-        id: merge
+      - name: Verify candidate index and publish multi-arch tag
+        id: create
         env:
           VERSION: ${{ steps.version.outputs.version }}
           OWNER: ${{ github.repository_owner }}
+          DIGESTS_DIR: ${{ runner.temp }}/digests
         run: |
           repo="ghcr.io/${OWNER,,}/rust-devcontainer"
-          amd64_digest=$(tr -d '[:space:]' <digests/digest-amd64.txt)
-          arm64_digest=$(tr -d '[:space:]' <digests/digest-arm64.txt)
-          for d in "$amd64_digest" "$arm64_digest"; do
+          amd64_digest=$(tr -d '[:space:]' <"$DIGESTS_DIR/digest-amd64.txt")
+          arm64_digest=$(tr -d '[:space:]' <"$DIGESTS_DIR/digest-arm64.txt")
+          amd64_image_digest=$(tr -d '[:space:]' <"$DIGESTS_DIR/image-digest-amd64.txt")
+          arm64_image_digest=$(tr -d '[:space:]' <"$DIGESTS_DIR/image-digest-arm64.txt")
+          for d in "$amd64_digest" "$arm64_digest" "$amd64_image_digest" "$arm64_image_digest"; do
             if ! [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]]; then
               echo "::error::invalid platform digest: $d"
               exit 1
             fi
           done
+          dry_run_raw=$(docker buildx imagetools create \
+            --dry-run \
+            "$repo@$amd64_digest" \
+            "$repo@$arm64_digest")
+          if ! dry_run_report=$(printf '%s' "$dry_run_raw" | python3 scripts/verify-merged-index.py \
+            --expect "linux/amd64=$amd64_image_digest" \
+            --expect "linux/arm64=$arm64_image_digest" \
+            --json); then
+            printf '%s\n' "$dry_run_report" >&2
+            exit 1
+          fi
+          amd64_att_digest=$(jq -r '.attestations["linux/amd64"]' <<<"$dry_run_report")
+          arm64_att_digest=$(jq -r '.attestations["linux/arm64"]' <<<"$dry_run_report")
+          for d in "$amd64_att_digest" "$arm64_att_digest"; do
+            if ! [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::invalid attestation manifest digest: $d"
+              exit 1
+            fi
+          done
+          docker buildx imagetools inspect --raw "$repo@$amd64_att_digest" >"$DIGESTS_DIR/att-amd64.json"
+          docker buildx imagetools inspect --raw "$repo@$arm64_att_digest" >"$DIGESTS_DIR/att-arm64.json"
+          printf '%s' "$dry_run_raw" | python3 scripts/verify-merged-index.py \
+            --expect "linux/amd64=$amd64_image_digest" \
+            --expect "linux/arm64=$arm64_image_digest" \
+            --attestation "$amd64_att_digest=$DIGESTS_DIR/att-amd64.json" \
+            --attestation "$arm64_att_digest=$DIGESTS_DIR/att-arm64.json" \
+            --require-provenance \
+            --require-sbom
           docker buildx imagetools create \
             --tag "$repo:$VERSION" \
             "$repo@$amd64_digest" \
@@ -177,16 +225,75 @@ jobs:
             echo "::error::no digest in the merged manifest inspect output"
             exit 1
           fi
-          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+          {
+            echo "repo=$repo"
+            echo "digest=$digest"
+            echo "amd64_digest=$amd64_digest"
+            echo "arm64_digest=$arm64_digest"
+            echo "amd64_image_digest=$amd64_image_digest"
+            echo "arm64_image_digest=$arm64_image_digest"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Verify published multi-arch index
+        env:
+          REPO: ${{ steps.create.outputs.repo }}
+          DIGEST: ${{ steps.create.outputs.digest }}
+          AMD64_IMAGE_DIGEST: ${{ steps.create.outputs.amd64_image_digest }}
+          ARM64_IMAGE_DIGEST: ${{ steps.create.outputs.arm64_image_digest }}
+          DIGESTS_DIR: ${{ runner.temp }}/digests
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          merged_raw=$(docker buildx imagetools inspect --raw "$REPO@$DIGEST")
+          if ! merged_report=$(printf '%s' "$merged_raw" | python3 scripts/verify-merged-index.py \
+            --expect "linux/amd64=$AMD64_IMAGE_DIGEST" \
+            --expect "linux/arm64=$ARM64_IMAGE_DIGEST" \
+            --json); then
+            printf '%s\n' "$merged_report" >&2
+            exit 1
+          fi
+          amd64_att_digest=$(jq -r '.attestations["linux/amd64"]' <<<"$merged_report")
+          arm64_att_digest=$(jq -r '.attestations["linux/arm64"]' <<<"$merged_report")
+          for d in "$amd64_att_digest" "$arm64_att_digest"; do
+            if ! [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::invalid published attestation manifest digest: $d"
+              exit 1
+            fi
+          done
+          docker buildx imagetools inspect --raw "$REPO@$amd64_att_digest" >"$DIGESTS_DIR/published-att-amd64.json"
+          docker buildx imagetools inspect --raw "$REPO@$arm64_att_digest" >"$DIGESTS_DIR/published-att-arm64.json"
+          printf '%s' "$merged_raw" | python3 scripts/verify-merged-index.py \
+            --expect "linux/amd64=$AMD64_IMAGE_DIGEST" \
+            --expect "linux/arm64=$ARM64_IMAGE_DIGEST" \
+            --attestation "$amd64_att_digest=$DIGESTS_DIR/published-att-amd64.json" \
+            --attestation "$arm64_att_digest=$DIGESTS_DIR/published-att-arm64.json" \
+            --require-provenance \
+            --require-sbom
+          ./scripts/verify-image-attestation \
+            --image "$REPO@$DIGEST" \
+            --verify \
+            --require-sbom
+
+      - name: Write release summary
+        id: merge
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          REPO: ${{ steps.create.outputs.repo }}
+          DIGEST: ${{ steps.create.outputs.digest }}
+          AMD64_DIGEST: ${{ steps.create.outputs.amd64_digest }}
+          ARM64_DIGEST: ${{ steps.create.outputs.arm64_digest }}
+          AMD64_IMAGE_DIGEST: ${{ steps.create.outputs.amd64_image_digest }}
+          ARM64_IMAGE_DIGEST: ${{ steps.create.outputs.arm64_image_digest }}
+        run: |
+          echo "digest=$DIGEST" >>"$GITHUB_OUTPUT"
           {
             echo "### rust-devcontainer $VERSION"
             echo
-            echo "\`$repo@$digest\`"
+            echo "\`$REPO@$DIGEST\`"
             echo
-            echo "- \`linux/amd64\`: \`$repo@$amd64_digest\`"
-            echo "- \`linux/arm64\`: \`$repo@$arm64_digest\`"
+            echo "- \`linux/amd64\`: \`$REPO@$AMD64_IMAGE_DIGEST\` (per-arch index \`$AMD64_DIGEST\`)"
+            echo "- \`linux/arm64\`: \`$REPO@$ARM64_IMAGE_DIGEST\` (per-arch index \`$ARM64_DIGEST\`)"
             echo
-            echo "Pin it: \`scripts/release $VERSION $digest --image $repo\`"
+            echo "Pin it: \`scripts/release $VERSION $DIGEST --image $REPO\`"
           } >>"$GITHUB_STEP_SUMMARY"
 
       - name: Log out
