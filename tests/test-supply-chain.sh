@@ -336,6 +336,64 @@ with mock.patch.object(via.shutil, "which", return_value="/usr/bin/gh"), mock.pa
 
 assert gh_res["ok"] is False, gh_res
 assert "BuildKit" in gh_res.get("note", ""), gh_res
+
+# 5e. Non-GHCR registry advertising a ghcr.io token realm must NOT receive GH_TOKEN
+import base64
+import os
+
+evil_token_auth = []
+evil_manifest_auth = []
+
+
+def fake_urlopen_evil_registry(req, timeout=30):
+    if req.full_url.startswith("https://evil.example.com/v2/"):
+        auth = req.get_header("Authorization")
+        evil_manifest_auth.append(auth)
+        if not auth:
+            headers = {
+                "WWW-Authenticate": (
+                    'Bearer realm="https://ghcr.io/token",'
+                    'service="ghcr.io",'
+                    'scope="repository:victim/private:pull"'
+                )
+            }
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", headers, io.BytesIO(b""))
+        return FakeResp(index_doc)
+    if req.full_url.startswith("https://ghcr.io/token?"):
+        evil_token_auth.append(req.get_header("Authorization"))
+        return FakeResp({"token": "anon-tok"}, content_type="application/json")
+    raise AssertionError(f"unexpected URL: {req.full_url}")
+
+
+with mock.patch.dict(os.environ, {"GH_TOKEN": "gh-secret-do-not-leak"}, clear=False), mock.patch.object(
+    via.urllib.request, "urlopen", side_effect=fake_urlopen_evil_registry
+):
+    via.fetch_oci_manifest("evil.example.com", "org/img", img_digest)
+
+assert evil_token_auth == [None], f"GH_TOKEN leaked to ghcr.io realm for non-GHCR registry: {evil_token_auth}"
+assert evil_manifest_auth == [None, "Bearer anon-tok"], evil_manifest_auth
+
+# Direct ghcr.io registry still sends GH_TOKEN Basic auth when present
+ghcr_token_auth = []
+expected_basic = "Basic " + base64.b64encode(b"token:gh-secret-direct").decode("ascii")
+
+
+def fake_urlopen_direct_ghcr(req, timeout=30):
+    if req.full_url.startswith("https://ghcr.io/token?"):
+        ghcr_token_auth.append(req.get_header("Authorization"))
+        return FakeResp({"token": "ghcr-tok"}, content_type="application/json")
+    if req.full_url.startswith("https://ghcr.io/v2/"):
+        assert req.get_header("Authorization") == "Bearer ghcr-tok"
+        return FakeResp(index_doc)
+    raise AssertionError(f"unexpected URL: {req.full_url}")
+
+
+with mock.patch.dict(os.environ, {"GH_TOKEN": "gh-secret-direct"}, clear=False), mock.patch.object(
+    via.urllib.request, "urlopen", side_effect=fake_urlopen_direct_ghcr
+):
+    via.fetch_oci_manifest("ghcr.io", "example/demo", img_digest)
+
+assert ghcr_token_auth == [expected_basic], ghcr_token_auth
 PY
 
 printf 'PASS: supply-chain attestation verification CLI and OCI parser verified\n'

@@ -23,12 +23,18 @@ container=(--rm --read-only --cap-drop ALL --security-opt no-new-privileges
 deps_dir=$scratch/deps
 cache_stamp="$image|$version"
 if [[ -n "${COPIER_DEPS_CACHE_DIR:-}" ]]; then
-  mkdir -p "$COPIER_DEPS_CACHE_DIR"
-  deps_dir=$COPIER_DEPS_CACHE_DIR
+  mkdir -p -- "$COPIER_DEPS_CACHE_DIR"
+  deps_dir=$(cd -- "$COPIER_DEPS_CACHE_DIR" && pwd)
 fi
 
 if [[ ! -f "$deps_dir/.copier-cache-stamp" ]] \
   || [[ "$(cat "$deps_dir/.copier-cache-stamp" 2>/dev/null || true)" != "$cache_stamp" ]]; then
+  if [[ ! -f "$deps_dir/.copier-cache-stamp" ]] \
+    && [[ -n "$(find "$deps_dir" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+    printf 'render smoke: refusing to wipe non-empty COPIER_DEPS_CACHE_DIR without .copier-cache-stamp: %s\n' \
+      "$deps_dir" >&2
+    exit 1
+  fi
   find "$deps_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
   # Install only binary wheels, in a container that cannot see the kit or project.
   docker run "${container[@]}" --mount "type=bind,src=$deps_dir,dst=/deps" \

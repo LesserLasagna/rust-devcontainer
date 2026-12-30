@@ -19,11 +19,19 @@ RUN set -euo pipefail \
     && install -m 0755 -d /etc/apt/keyrings \
     && curl -fsSL --proto '=https' --tlsv1.2 https://download.docker.com/linux/debian/gpg \
       -o /tmp/docker.asc \
-    && fpr=$(gpg --show-keys --with-colons /tmp/docker.asc | awk -F: '$1 == "fpr" {print $10; exit}') \
-    && test "$fpr" = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88" \
-    && gpg --dearmor --output /etc/apt/keyrings/docker.gpg /tmp/docker.asc \
+    && gpg --show-keys --with-colons /tmp/docker.asc | awk -F: ' \
+         $1 == "pub" { pubs++; want_fpr = 1; next } \
+         want_fpr && $1 == "fpr" { fpr = $10; want_fpr = 0 } \
+         END { exit !(pubs == 1 && fpr == "9DC858229FC7DD38854AE2D88D81803C0EBFCD88") } \
+       ' \
+    && gpghome=$(mktemp -d) \
+    && chmod 0700 "$gpghome" \
+    && gpg --batch --homedir "$gpghome" --import /tmp/docker.asc \
+    && gpg --batch --homedir "$gpghome" --export 9DC858229FC7DD38854AE2D88D81803C0EBFCD88 \
+      > /etc/apt/keyrings/docker.gpg \
+    && test -s /etc/apt/keyrings/docker.gpg \
     && chmod a+r /etc/apt/keyrings/docker.gpg \
-    && rm -f /tmp/docker.asc \
+    && rm -rf "$gpghome" /tmp/docker.asc \
     && arch=$(dpkg --print-architecture) \
     && printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian bookworm stable\n' "$arch" \
       > /etc/apt/sources.list.d/docker.list \
@@ -47,12 +55,16 @@ RUN set -euo pipefail \
     && rm -rf "$tmpdir" \
     && groupadd --gid 1000 dev \
     && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash dev \
-    && if [ "$DOCKER_GID" -gt 0 ] && ! getent group "$DOCKER_GID" >/dev/null 2>&1; then \
+    && if [[ "$DOCKER_GID" =~ ^[1-9][0-9]*$ ]] && ! getent group "$DOCKER_GID" >/dev/null 2>&1; then \
          groupadd --gid "$DOCKER_GID" docker; \
        elif ! getent group docker >/dev/null 2>&1; then \
          groupadd docker; \
        fi \
-    && sock_group=$(getent group "$DOCKER_GID" | cut -d: -f1 || true) \
+    && if [[ "$DOCKER_GID" =~ ^[1-9][0-9]*$ ]]; then \
+         sock_group=$(getent group "$DOCKER_GID" | cut -d: -f1); \
+       else \
+         sock_group=docker; \
+       fi \
     && usermod -aG "${sock_group:-docker}" dev \
     && printf '%s\n' \
       "#!/usr/bin/env bash" \

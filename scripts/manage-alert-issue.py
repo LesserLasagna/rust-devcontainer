@@ -17,6 +17,7 @@ BACKTICK_RUN_RE = re.compile(r"`+")
 GH_REMOTE_RE = re.compile(r"github\.com[:/]([^/\s]+/[^/\s.]+?)(?:\.git)?$")
 MAX_DETAILS_CHARS = 3500
 RUNBOOK_PATH = "docs/runbooks/image-release-recovery.md"
+DEFAULT_ALERT_AUTHORS = ("github-actions[bot]",)
 
 REDACTION_PATTERNS = (
     (
@@ -108,25 +109,40 @@ def markdown_code_fence(text):
     return "`" * max(3, longest + 1)
 
 
-def find_existing_issue(issues, marker):
+def default_allowed_authors(repo=""):
+    authors = list(DEFAULT_ALERT_AUTHORS)
+    owner = (repo.split("/", 1)[0] if "/" in (repo or "") else "").strip()
+    if owner and owner.lower() not in {a.lower() for a in authors}:
+        authors.append(owner)
+    return tuple(authors)
+
+
+def find_existing_issue(issues, marker, allowed_authors=DEFAULT_ALERT_AUTHORS):
+    allowed = {a.strip().lower() for a in (allowed_authors or ()) if a and a.strip()}
     for item in issues:
         if not isinstance(item, dict) or "pull_request" in item:
             continue
         if item.get("state", "open") != "open":
             continue
+        if allowed:
+            user = item.get("user")
+            login = (user.get("login") if isinstance(user, dict) else "") or ""
+            if login.strip().lower() not in allowed:
+                continue
         if marker in (item.get("body") or ""):
             return item
     return None
 
 
-def find_open_issue_via_api(repo, marker, per_page=100, max_pages=100):
+def find_open_issue_via_api(repo, marker, per_page=100, max_pages=100, allowed_authors=None):
+    authors = default_allowed_authors(repo) if allowed_authors is None else allowed_authors
     for page in range(1, max_pages + 1):
         batch = gh_api("GET", f"repos/{repo}/issues?state=open&per_page={per_page}&page={page}")
         if not isinstance(batch, list):
             raise RuntimeError(
                 f"expected JSON array from repos/{repo}/issues page {page}, got {type(batch).__name__}"
             )
-        match = find_existing_issue(batch, marker)
+        match = find_existing_issue(batch, marker, allowed_authors=authors)
         if match is not None:
             return match
         if len(batch) < per_page:
@@ -210,6 +226,13 @@ def parse_args(argv):
         help="Optional JSON list of open issues for offline dry-run testing.",
     )
     parser.add_argument(
+        "--allowed-author",
+        action="append",
+        dest="allowed_authors",
+        default=None,
+        help="GitHub login allowed to own matching alert issues (repeatable; defaults to github-actions[bot] and repo owner).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print planned action as JSON without calling GitHub APIs.",
@@ -231,7 +254,8 @@ def main(argv=None):
     if args.existing_issues_file:
         issues = json.loads(args.existing_issues_file.read_text(encoding="utf-8"))
         repo = args.repo or os.environ.get("GITHUB_REPOSITORY", "local/dry-run")
-        existing = find_existing_issue(issues, marker)
+        authors = tuple(args.allowed_authors) if args.allowed_authors else default_allowed_authors(repo)
+        existing = find_existing_issue(issues, marker, allowed_authors=authors)
     elif args.dry_run:
         repo = args.repo or os.environ.get("GITHUB_REPOSITORY", "local/dry-run")
         existing = None
@@ -239,7 +263,8 @@ def main(argv=None):
         repo = detect_repo(args.repo)
         if not repo:
             raise RuntimeError("could not determine GitHub repository")
-        existing = find_open_issue_via_api(repo, marker)
+        authors = tuple(args.allowed_authors) if args.allowed_authors else default_allowed_authors(repo)
+        existing = find_open_issue_via_api(repo, marker, allowed_authors=authors)
 
     if args.status == "failed" and existing is None:
         title = f"[health-monitor] {args.component}: {summary[:100]}"

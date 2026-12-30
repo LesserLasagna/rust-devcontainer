@@ -246,7 +246,7 @@ def _fetch_oci_manifest_http(reference, timeout=30):
     manifest_url = f"https://{registry}/v2/{quote(repo, safe='/')}/manifests/{digest}"
     headers = {"Accept": OCI_ACCEPT_HEADER}
 
-    if registry == "ghcr.io":
+    if registry.lower() == "ghcr.io":
         token = _fetch_ghcr_bearer_token(repo, timeout=timeout)
         headers["Authorization"] = f"Bearer {token}"
         return _http_get_json(manifest_url, headers=headers, timeout=timeout)

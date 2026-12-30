@@ -76,7 +76,7 @@ jobs:
           path: |
             ${{ runner.temp }}/go-mod-cache
             ${{ runner.temp }}/go-build-cache
-          key: lsp-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('image/Dockerfile', 'image/patches/**') }}
+          key: lsp-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('image/Dockerfile', 'image/rust-lsp/**') }}
           restore-keys: |
             lsp-go-${{ runner.os }}-${{ runner.arch }}-
       - name: Run patched Go LSP adapter unit tests

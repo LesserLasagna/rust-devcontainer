@@ -374,7 +374,7 @@ def evaluate_oci_verification(oci, require_sbom=False):
     return True
 
 
-def _obtain_registry_token(realm, service, scope, timeout=30):
+def _obtain_registry_token(realm, service, scope, timeout=30, registry=None):
     parsed_realm = _validate_https_realm(realm)
     query = {}
     if service:
@@ -385,7 +385,13 @@ def _obtain_registry_token(realm, service, scope, timeout=30):
 
     headers = {}
     gh_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
-    if gh_token and parsed_realm.scheme == "https" and parsed_realm.hostname == "ghcr.io":
+    registry_host = (registry or "").lower()
+    if (
+        gh_token
+        and registry_host == "ghcr.io"
+        and parsed_realm.scheme.lower() == "https"
+        and (parsed_realm.hostname or "").lower() == "ghcr.io"
+    ):
         basic = base64.b64encode(f"token:{gh_token}".encode("utf-8")).decode("ascii")
         headers["Authorization"] = f"Basic {basic}"
 
@@ -412,12 +418,13 @@ def fetch_oci_manifest(registry, repository, digest, timeout=30, token=None):
         doc, ctype = _http_json_get(url, headers=headers, timeout=timeout)
         return doc, ctype, token
 
-    if registry == "ghcr.io":
+    if registry.lower() == "ghcr.io":
         tok = _obtain_registry_token(
             "https://ghcr.io/token",
             service="ghcr.io",
             scope=f"repository:{repository}:pull",
             timeout=timeout,
+            registry=registry,
         )
         headers["Authorization"] = f"Bearer {tok}"
         doc, ctype = _http_json_get(url, headers=headers, timeout=timeout)
@@ -441,6 +448,7 @@ def fetch_oci_manifest(registry, repository, digest, timeout=30, token=None):
             service=params.get("service"),
             scope=params.get("scope") or f"repository:{repository}:pull",
             timeout=timeout,
+            registry=registry,
         )
         headers["Authorization"] = f"Bearer {tok}"
         doc, ctype = _http_json_get(url, headers=headers, timeout=timeout)

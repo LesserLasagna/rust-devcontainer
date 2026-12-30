@@ -192,6 +192,35 @@ for bad_realm in ("http://evil.example/token", "file:///etc/passwd"):
         else:
             raise AssertionError(f"expected ValueError for realm {bad_realm!r}")
     assert len(calls) == 1, calls
+
+# 1g. Non-GHCR registry advertising a ghcr.io realm must NOT receive GH_TOKEN
+evil_auth_seen = []
+
+
+def fake_urlopen_evil_ghcr_realm(req, timeout=30):
+    if req.full_url.startswith("https://evil.example.com/v2/"):
+        if not req.get_header("Authorization"):
+            headers = {
+                "WWW-Authenticate": (
+                    'Bearer realm="https://ghcr.io/token",'
+                    'service="ghcr.io",'
+                    'scope="repository:victim/private:pull"'
+                )
+            }
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", headers, io.BytesIO(b""))
+        return FakeResp({"schemaVersion": 2, "manifests": []})
+    if req.full_url.startswith("https://ghcr.io/token?"):
+        evil_auth_seen.append(req.get_header("Authorization"))
+        return FakeResp({"token": "anon-tok"})
+    raise AssertionError(f"unexpected URL: {req.full_url}")
+
+
+with mock.patch.dict(os.environ, {"GH_TOKEN": "gh-secret-test"}, clear=False), mock.patch.object(
+    crh.urllib.request, "urlopen", side_effect=fake_urlopen_evil_ghcr_realm
+):
+    crh._fetch_oci_manifest_http(f"evil.example.com/org/img@{digest}")
+
+assert evil_auth_seen == [None], evil_auth_seen
 PY
 
 # 2. #116: manage-alert-issue.py (open-issue pagination without label filter, dynamic code fences)
@@ -208,7 +237,7 @@ spec = importlib.util.spec_from_file_location(
 mai = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mai)
 
-# 2a. Pagination finds relabeled open alert on page 2 and never filters by labels=
+# 2a. Pagination ignores untrusted authors/PRs, finds relabeled bot alert on page 2, never filters by labels=
 marker = mai.marker_for("release-health-check")
 requested_endpoints = []
 
@@ -218,13 +247,32 @@ def fake_gh_api(method, endpoint, payload=None):
     assert "labels=" not in endpoint, f"must not filter by labels: {endpoint}"
     requested_endpoints.append(endpoint)
     if endpoint.endswith("&page=1"):
-        # 99 regular issues + 1 PR carrying marker (PR must be ignored)
-        items = [{"number": i, "state": "open", "body": f"issue {i}"} for i in range(1, 100)]
-        items.append({"number": 100, "state": "open", "body": marker, "pull_request": {"url": "x"}})
+        # 97 regular issues + untrusted spoofed issue + missing-user issue + bot PR (all must be ignored)
+        items = [
+            {"number": i, "state": "open", "user": {"login": "someone"}, "body": f"issue {i}"}
+            for i in range(1, 98)
+        ]
+        items.append({"number": 98, "state": "open", "user": {"login": "untrusted-user"}, "body": f"{marker}\nspoofed"})
+        items.append({"number": 99, "state": "open", "body": f"{marker}\nmissing user"})
+        items.append(
+            {
+                "number": 100,
+                "state": "open",
+                "user": {"login": "github-actions[bot]"},
+                "body": marker,
+                "pull_request": {"url": "x"},
+            }
+        )
         return items
     if endpoint.endswith("&page=2"):
         return [
-            {"number": 101, "state": "open", "labels": [], "body": f"{marker}\nrelabeled alert"},
+            {
+                "number": 101,
+                "state": "open",
+                "user": {"login": "github-actions[bot]"},
+                "labels": [],
+                "body": f"{marker}\nrelabeled alert",
+            },
         ]
     raise AssertionError(f"unexpected endpoint: {endpoint}")
 
@@ -234,6 +282,18 @@ with mock.patch.object(mai, "gh_api", side_effect=fake_gh_api):
 
 assert found is not None and found["number"] == 101, found
 assert len(requested_endpoints) == 2, requested_endpoints
+
+# Untrusted author is rejected; repo owner and explicit --allowed-author are honored
+owner_issue = {"number": 201, "state": "open", "user": {"login": "owner"}, "body": marker}
+spoof_issue = {"number": 200, "state": "open", "user": {"login": "attacker"}, "body": marker}
+assert mai.find_existing_issue([spoof_issue], marker, allowed_authors=mai.default_allowed_authors("owner/repo")) is None
+assert (
+    mai.find_existing_issue([spoof_issue, owner_issue], marker, allowed_authors=mai.default_allowed_authors("owner/repo"))[
+        "number"
+    ]
+    == 201
+)
+assert mai.find_existing_issue([owner_issue], marker, allowed_authors=("custom-bot[bot]",)) is None
 
 # 2b. Dynamic Markdown code fences escape embedded triple/quadruple backticks
 args = mai.parse_args(
@@ -281,6 +341,14 @@ RDC_RETRY_MAX=abc rdc_retry_with_breaker test true 2>/dev/null
 rc_nan=$?
 RDC_RETRY_BASE_DELAY=-1 rdc_retry_with_breaker test true 2>/dev/null
 rc_delay=$?
+RDC_RETRY_BASE_DELAY=08 rdc_retry_with_breaker test true 2>/dev/null
+rc_oct_base=$?
+RDC_RETRY_MAX_DELAY=09 rdc_retry_with_breaker test true 2>/dev/null
+rc_oct_max=$?
+RDC_RETRY_BASE_DELAY=010 rdc_retry_with_breaker test true 2>/dev/null
+rc_oct_010=$?
+RDC_RETRY_MAX=01 rdc_retry_with_breaker test true 2>/dev/null
+rc_oct_attempts=$?
 RDC_BREAKER_THRESHOLD=0 rdc_retry_with_breaker test true 2>/dev/null
 rc_thresh=$?
 set -e
@@ -289,9 +357,18 @@ test "$rc_zero" -eq 2 || { echo "FAIL: RDC_RETRY_MAX=0 returned $rc_zero (expect
 test "$rc_neg" -eq 2 || { echo "FAIL: RDC_RETRY_MAX=-1 returned $rc_neg (expected 2)" >&2; exit 1; }
 test "$rc_nan" -eq 2 || { echo "FAIL: RDC_RETRY_MAX=abc returned $rc_nan (expected 2)" >&2; exit 1; }
 test "$rc_delay" -eq 2 || { echo "FAIL: RDC_RETRY_BASE_DELAY=-1 returned $rc_delay (expected 2)" >&2; exit 1; }
+test "$rc_oct_base" -eq 2 || { echo "FAIL: RDC_RETRY_BASE_DELAY=08 returned $rc_oct_base (expected 2)" >&2; exit 1; }
+test "$rc_oct_max" -eq 2 || { echo "FAIL: RDC_RETRY_MAX_DELAY=09 returned $rc_oct_max (expected 2)" >&2; exit 1; }
+test "$rc_oct_010" -eq 2 || { echo "FAIL: RDC_RETRY_BASE_DELAY=010 returned $rc_oct_010 (expected 2)" >&2; exit 1; }
+test "$rc_oct_attempts" -eq 2 || { echo "FAIL: RDC_RETRY_MAX=01 returned $rc_oct_attempts (expected 2)" >&2; exit 1; }
 test "$rc_thresh" -eq 2 || { echo "FAIL: RDC_BREAKER_THRESHOLD=0 returned $rc_thresh (expected 2)" >&2; exit 1; }
 test ! -e "$marker" || { echo "FAIL: command ran when RDC_RETRY_MAX=0" >&2; exit 1; }
 test "$(cat "$RDC_BREAKER_STATE_FILE")" = "0" || { echo "FAIL: breaker state mutated on invalid config" >&2; exit 1; }
+
+# Corrupted octal breaker state file falls back safely to 0 without aborting bash arithmetic
+printf '08\n' > "$RDC_BREAKER_STATE_FILE"
+RDC_RETRY_MAX=1 RDC_RETRY_BASE_DELAY=0 RDC_RETRY_MAX_DELAY=0 rdc_retry_with_breaker test true 2>/dev/null
+test "$(cat "$RDC_BREAKER_STATE_FILE")" = "0" || { echo "FAIL: breaker state did not reset after 08 fallback" >&2; exit 1; }
 
 # Valid retry still retries and succeeds on attempt 2
 counter="$tmp/attempts"
@@ -378,10 +455,13 @@ exit 0
 STUB
 chmod 0755 "$tmp/fakebin/docker"
 
-# 5a. -- allows target directory starting with '-'
-PATH="$tmp/fakebin:$PATH" FAKE_DOCKER_MODE=ok \
-  "$root/scripts/install-into" -- "$tmp/install-work/-dash-target" >/dev/null 2>&1
-test -d "$tmp/install-work/-dash-target" || { echo "FAIL: -- target dir not created" >&2; exit 1; }
+# 5a. -- allows a relative target directory starting with '-'
+(
+  cd "$tmp/install-work"
+  PATH="$tmp/fakebin:$PATH" FAKE_DOCKER_MODE=ok \
+    "$root/scripts/install-into" -- -dash-target >/dev/null 2>&1
+)
+test -d "$tmp/install-work/-dash-target" || { echo "FAIL: -- relative -dash-target dir not created" >&2; exit 1; }
 
 # 5b. Non-zero docker run writes error report, failure metrics, and failure analytics
 fail_err="$tmp/install-fail-err.json"
@@ -494,11 +574,79 @@ if "$rel_kit/scripts/release" 2.4.0 "$new_digest" --image "ghcr.io/owner/repo" -
   exit 1
 fi
 
-# 7. CI-4: scripts/run-pr-checks.sh rejects invalid PR_CHECKS_JOBS
+# 7. CI-4: scripts/run-pr-checks.sh option/env validation
 set +e
 PR_CHECKS_JOBS=0 "$root/scripts/run-pr-checks.sh" >/dev/null 2>&1
 rc_jobs=$?
+"$root/scripts/run-pr-checks.sh" --unknown >/dev/null 2>&1
+rc_opt=$?
 set -e
 test "$rc_jobs" -eq 2 || { echo "FAIL: PR_CHECKS_JOBS=0 returned $rc_jobs (expected 2)" >&2; exit 1; }
+test "$rc_opt" -eq 2 || { echo "FAIL: --unknown returned $rc_opt (expected 2)" >&2; exit 1; }
 
-printf 'PASS: release health, alert issue, install-into, release, retry, and JSON log regression tests verified\n'
+# 8. CI-3 safety: tests/render.sh refuses to wipe a non-empty unstamped COPIER_DEPS_CACHE_DIR
+unsafe_cache="$tmp/unsafe-cache"
+mkdir -p "$unsafe_cache"
+printf 'keep-me\n' >"$unsafe_cache/precious.txt"
+set +e
+COPIER_DEPS_CACHE_DIR="$unsafe_cache" "$root/tests/render.sh" >/dev/null 2>"$tmp/render.err"
+rc_render=$?
+set -e
+test "$rc_render" -ne 0 || { echo "FAIL: render.sh should refuse non-empty unstamped cache dir" >&2; exit 1; }
+grep -q 'refusing to wipe' "$tmp/render.err"
+test -f "$unsafe_cache/precious.txt" || { echo "FAIL: render.sh deleted files in unstamped cache dir" >&2; exit 1; }
+
+# 9. P1-4: .githooks/pre-commit lints staged blobs (not working tree) and skips cleanly without shellcheck
+hook_repo="$tmp/hook-repo"
+mkdir -p "$hook_repo/.githooks" "$hook_repo/scripts"
+cp "$root/.githooks/pre-commit" "$hook_repo/.githooks/pre-commit"
+chmod 0755 "$hook_repo/.githooks/pre-commit"
+printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' >"$hook_repo/scripts/check-large-files.py"
+printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' >"$hook_repo/scripts/check-debt-markers.py"
+cat >"$hook_repo/scripts/run-pr-checks.sh" <<'STUB'
+#!/usr/bin/env bash
+test "${1:-}" = "--validators-only" || { echo "expected --validators-only" >&2; exit 1; }
+STUB
+chmod 0755 "$hook_repo/scripts/run-pr-checks.sh"
+
+git -C "$hook_repo" init -q
+# 9a. Broken staged script must fail even when the working tree copy is fixed
+cat >"$hook_repo/demo.sh" <<'SH'
+#!/usr/bin/env bash
+echo $1
+SH
+git -C "$hook_repo" add demo.sh
+cat >"$hook_repo/demo.sh" <<'SH'
+#!/usr/bin/env bash
+echo "${1:-}"
+SH
+if command -v shellcheck >/dev/null 2>&1; then
+  if (cd "$hook_repo" && ./.githooks/pre-commit >/dev/null 2>&1); then
+    echo "FAIL: pre-commit passed despite broken staged shell script" >&2
+    exit 1
+  fi
+fi
+
+# 9b. Clean staged script must pass even when an unstaged working-tree edit is broken
+cat >"$hook_repo/demo.sh" <<'SH'
+#!/usr/bin/env bash
+echo "${1:-}"
+SH
+git -C "$hook_repo" add demo.sh
+cat >"$hook_repo/demo.sh" <<'SH'
+#!/usr/bin/env bash
+echo $1
+SH
+(cd "$hook_repo" && ./.githooks/pre-commit >/dev/null 2>&1)
+
+# 9c. Missing shellcheck skips gracefully with exit 0 and stderr notice
+no_sc_bin="$tmp/no-shellcheck-bin"
+mkdir -p "$no_sc_bin"
+for bin_name in bash git mktemp python3 rm env; do
+  bin_path=$(command -v "$bin_name")
+  ln -s "$bin_path" "$no_sc_bin/$bin_name"
+done
+(cd "$hook_repo" && PATH="$no_sc_bin" ./.githooks/pre-commit 2>"$tmp/no-sc.err")
+grep -q 'shellcheck not found on host; skipping' "$tmp/no-sc.err"
+
+printf 'PASS: release health, alert issue, install-into, release, retry, JSON log, render guard, and pre-commit tests verified\n'
