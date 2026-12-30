@@ -19,11 +19,6 @@ from _git_checks import git_stdout, positive_int, repo_root
 
 
 SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
-SEMVER_EXTENDED_RE = re.compile(
-    r"^([0-9]+)\.([0-9]+)\.([0-9]+)"
-    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
-    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
-)
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 COMPOSE_IMAGE_RE = re.compile(r"^\s*image:\s*\$\{RDC_IMAGE:-([^}]+)\}\s*$", re.M)
 GH_REMOTE_RE = re.compile(r"github\.com[:/]([^/\s]+/[^/\s.]+?)(?:\.git)?$")
@@ -532,53 +527,46 @@ def github_tag_exists(repo, tag):
     return False
 
 
-def _parse_semver(version):
+def _parse_semver_tuple(version):
     if not isinstance(version, str):
         return None
-    match = SEMVER_EXTENDED_RE.match(version.strip())
-    if not match:
+    cleaned = version.strip()
+    if not SEMVER_RE.match(cleaned):
         return None
-    core = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-    pre = tuple(match.group(4).split(".")) if match.group(4) else None
-    return core, pre
-
-
-def _compare_semver(left, right):
-    if left[0] != right[0]:
-        return -1 if left[0] < right[0] else 1
-    l_pre, r_pre = left[1], right[1]
-    if l_pre is None and r_pre is None:
-        return 0
-    if l_pre is None:
-        return 1
-    if r_pre is None:
-        return -1
-    for l_part, r_part in zip(l_pre, r_pre):
-        if l_part == r_part:
-            continue
-        l_num, r_num = l_part.isdigit(), r_part.isdigit()
-        if l_num and r_num:
-            return -1 if int(l_part) < int(r_part) else 1
-        if l_num != r_num:
-            return -1 if l_num else 1
-        return -1 if l_part < r_part else 1
-    if len(l_pre) == len(r_pre):
-        return 0
-    return -1 if len(l_pre) < len(r_pre) else 1
+    major, minor, patch = cleaned.split(".")
+    return (int(major), int(minor), int(patch))
 
 
 def _parse_image_tag_version(tag):
     if not isinstance(tag, str) or not tag.startswith("image-v"):
         return None
-    return _parse_semver(tag[len("image-v") :])
+    return _parse_semver_tuple(tag[len("image-v") :])
 
 
 def _is_newer_image_tag(tag, pinned_version):
     candidate = _parse_image_tag_version(tag)
-    pinned = _parse_semver(pinned_version)
+    pinned = _parse_semver_tuple(pinned_version)
     if candidate is None or pinned is None:
         return False
-    return _compare_semver(candidate, pinned) > 0
+    return candidate > pinned
+
+
+def _select_latest_unpinned_publish_run(runs, pinned_version):
+    pinned_tuple = _parse_semver_tuple(pinned_version)
+    if pinned_tuple is None:
+        return None
+    newest_by_version = {}
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        ver = _parse_image_tag_version(run.get("head_branch"))
+        if ver is None or ver <= pinned_tuple:
+            continue
+        # GitHub returns workflow runs newest-first; keep only the newest run per tag version.
+        newest_by_version.setdefault(ver, run)
+    if not newest_by_version:
+        return None
+    return newest_by_version[max(newest_by_version)]
 
 
 def _summarize_publish_run(run):
@@ -673,32 +661,24 @@ def check_github_release(repo, image_version, kit_version=None):
         else:
             errors.append(str(exc))
 
-    # Advisory check: surface a failed publish.yml run for a newer unpinned image-v* tag as a warning
+    # Advisory check: inspect the 20 most recent publish.yml runs for strict image-vX.Y.Z tags
+    # SemVer-newer than the pin and surface a failed run for the highest such version as a warning
     # without failing a healthy pinned release. Skip when the pinned query already failed (e.g. 403).
-    if expected_image_tag and _parse_semver(image_version) is not None and pinned_runs_query_ok:
+    if expected_image_tag and _parse_semver_tuple(image_version) is not None and pinned_runs_query_ok:
         try:
             latest_runs_data = gh_api_json(f"repos/{repo}/actions/workflows/publish.yml/runs?per_page=20")
             latest_runs = latest_runs_data.get("workflow_runs") or []
-            newest_image_run = next(
-                (
-                    run
-                    for run in latest_runs
-                    if isinstance(run, dict) and _parse_image_tag_version(run.get("head_branch")) is not None
-                ),
-                None,
-            )
-            if newest_image_run is not None and _is_newer_image_tag(
-                newest_image_run.get("head_branch"), image_version
-            ):
-                latest_unpinned_info = _summarize_publish_run(newest_image_run)
+            selected_unpinned = _select_latest_unpinned_publish_run(latest_runs, image_version)
+            if selected_unpinned is not None:
+                latest_unpinned_info = _summarize_publish_run(selected_unpinned)
                 if (
-                    newest_image_run.get("status") == "completed"
-                    and newest_image_run.get("conclusion") != "success"
+                    selected_unpinned.get("status") == "completed"
+                    and selected_unpinned.get("conclusion") != "success"
                 ):
-                    newest_tag = newest_image_run.get("head_branch")
+                    newest_tag = selected_unpinned.get("head_branch")
                     warnings.append(
-                        f"newer unpinned publish.yml run #{newest_image_run.get('id')} for "
-                        f"{newest_tag!r} concluded with {newest_image_run.get('conclusion')!r} "
+                        f"newer unpinned publish.yml run #{selected_unpinned.get('id')} for "
+                        f"{newest_tag!r} concluded with {selected_unpinned.get('conclusion')!r} "
                         f"(pinned: {expected_image_tag!r})"
                     )
         except (

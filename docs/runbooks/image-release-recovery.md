@@ -21,18 +21,25 @@ and required platform resolution, a successful `publish.yml` run for the pinned
 `image-v<version>` tag, and existence of the pinned release tags
 (`v<kit_version>`, `image-v<version>`).
 
-With `--check-github`, the script also inspects the newest `publish.yml` run for
-an `image-v*` tag. If that run targets a SemVer-newer unpinned `image-v*` tag
-and completed without succeeding (`failure`, `timed_out`, `cancelled`,
-`startup_failure`, and so on), it records a non-failing warning in JSON, stderr,
-and `GITHUB_STEP_SUMMARY` (`Unpinned publish runs`) while keeping exit code `0`
-when the pinned release is healthy. When `--output <path>` is passed, the
-`github` object in the JSON report exposes:
+With `--check-github`, when the pinned `publish.yml` query succeeds, the script
+also fetches the 20 most recent `publish.yml` runs, filters to strict
+`image-vX.Y.Z` tags SemVer-newer than the pinned `image-v<version>` (ignoring
+prerelease or build-metadata tags, which `publish.yml` rejects), and inspects
+the newest run for the highest such version. If that run completed without
+succeeding (`failure`, `timed_out`, `cancelled`, `startup_failure`, and so on),
+it records a non-failing warning in JSON, stderr, and `GITHUB_STEP_SUMMARY`
+(`Unpinned publish runs`) while keeping exit code `0` when the pinned release
+is healthy. When `--output <path>` is passed, the `github` object in the JSON
+report exposes:
 
 - `github.pinned_publish_run`: selected `publish.yml` run for the pinned
   `image-v<version>` tag (determines pass/fail `github.errors`).
-- `github.latest_unpinned_publish_run`: newest `publish.yml` run for a
-  SemVer-newer unpinned `image-v*` tag, or `null` when none exists.
+- `github.latest_unpinned_publish_run`: newest `publish.yml` run for the
+  highest SemVer-newer unpinned `image-vX.Y.Z` tag found among the 20 most
+  recent runs (populated for failed, successful, and in-progress runs alike, so
+  presence alone does not indicate failure); `null` when no such run appears in
+  that window, when the pinned-tag runs query failed (skipping the advisory
+  check), or when the unpinned runs query itself errored.
 - `github.warnings`: non-failing warnings (such as a failed newer unpinned
   `publish.yml` run or GitHub HTTP 403 rate-limiting; sets `github.status` to
   `"degraded"` while keeping `github.ok` as `true` and exit code `0`).
