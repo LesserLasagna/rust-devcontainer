@@ -132,6 +132,7 @@ If a publish fails or a released image is bad, see the
 | `docs/contract.md` | Frozen [public contract and v1.0.0 compatibility policy](docs/contract.md) covering `copier.yml`, `RDC_*` and consumer env vars, analytics JSONL schema, and upgrade/deprecation guarantees. |
 | `docs/supply-chain.md` | [Supply-chain security and OCI attestations guide](docs/supply-chain.md) covering digest pinning, dual-arch `image/tools.lock`, BuildKit SLSA/SBOM attestations, and `scripts/verify-image-attestation`. |
 | `docs/runbooks/image-release-recovery.md` | [Image release recovery runbook](docs/runbooks/image-release-recovery.md) for diagnosing bad releases, rolling back pins/channels, and restoring consumer projects. |
+| `docs/runbooks/review-workflow.md` | [Maintainer PR review workflow runbook](docs/runbooks/review-workflow.md) for reviewing **In Review** pull requests on Project #5, verifying findings, and filing issues. |
 | `docs/reference.md` | Generated [repository reference](docs/reference.md) covering Copier options, pinned images, `image/tools.lock`, PR checks, and self-test stages (`scripts/generate-docs.py`). |
 | `tests/run.sh` | The kit's containerized self-test harness. See below. |
 
