@@ -14,11 +14,30 @@ before the merge job and job summary run.
 Run `python3 scripts/check-release-health.py` (add `--no-docker` to inspect
 GHCR manifests over HTTPS without Docker, `--require-platforms linux/amd64,linux/arm64`
 to enforce multi-arch coverage, `--check-github` when `gh` is authenticated, or
-`--offline` without registry access) to verify that `template/.kit-image-digest`
-and `template/.devcontainer/compose.yaml.jinja` agree, the pinned multi-arch OCI
-manifest resolves on GHCR, and the matching `publish.yml` run for
-`image-v<version>` and release tags (`v<kit_version>`, `image-v<version>`) are
-healthy.
+`--offline` without registry access). The check fails (non-zero exit) only on
+pinned-release issues: `template/.kit-image-digest` and
+`template/.devcontainer/compose.yaml.jinja` agreement, live GHCR OCI manifest
+and required platform resolution, a successful `publish.yml` run for the pinned
+`image-v<version>` tag, and existence of the pinned release tags
+(`v<kit_version>`, `image-v<version>`).
+
+With `--check-github`, the script also inspects the newest `publish.yml` run for
+an `image-v*` tag. If that run targets a SemVer-newer unpinned `image-v*` tag
+and completed without succeeding (`failure`, `timed_out`, `cancelled`,
+`startup_failure`, and so on), it records a non-failing warning in JSON, stderr,
+and `GITHUB_STEP_SUMMARY` (`Unpinned publish runs`) while keeping exit code `0`
+when the pinned release is healthy. When `--output <path>` is passed, the
+`github` object in the JSON report exposes:
+
+- `github.pinned_publish_run`: selected `publish.yml` run for the pinned
+  `image-v<version>` tag (determines pass/fail `github.errors`).
+- `github.latest_unpinned_publish_run`: newest `publish.yml` run for a
+  SemVer-newer unpinned `image-v*` tag, or `null` when none exists.
+- `github.warnings`: non-failing warnings (such as a failed newer unpinned
+  `publish.yml` run or GitHub HTTP 403 rate-limiting; sets `github.status` to
+  `"degraded"` while keeping `github.ok` as `true` and exit code `0`).
+- `github.errors`: pinned-release failures (sets `github.status` to `"failed"`,
+  `github.ok` to `false`, and exit code `1`).
 
 To verify attached BuildKit SLSA provenance and SPDX SBOM OCI attestations
 without Docker, run `scripts/verify-image-attestation --verify --require-sbom`
@@ -26,7 +45,8 @@ without Docker, run `scripts/verify-image-attestation --verify --require-sbom`
 
 The weekly [scheduled health monitor](../../.github/workflows/health-monitor.yml)
 (`workflow_dispatch` also supported) runs both kit checks and image/release
-observability, opening or updating a deduplicated GitHub Issue on failure and
+observability with `--require-platforms linux/amd64,linux/arm64 --check-github`,
+opening or updating a deduplicated GitHub Issue on pinned-release failure and
 automatically closing it once checks recover.
 
 ## Determine what shipped

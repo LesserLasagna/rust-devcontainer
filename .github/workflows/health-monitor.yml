@@ -96,7 +96,7 @@ jobs:
             failed_step="tests/test-lsp-adapter.sh"
           else
             printf '=== scripts/check-release-health.py ===\n' | tee -a "${log_file}"
-            if ! python3 scripts/check-release-health.py --check-github --output .reports/release-health.json 2>&1 | tee -a "${log_file}"; then
+            if ! python3 scripts/check-release-health.py --require-platforms linux/amd64,linux/arm64 --check-github --output .reports/release-health.json 2>&1 | tee -a "${log_file}"; then
               failed_step="scripts/check-release-health.py"
             fi
           fi
