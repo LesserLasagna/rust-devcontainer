@@ -2,8 +2,8 @@
 
 This directory defines the [Open Factory Spec](https://github.com/warpdotdev/open-factory-spec)
 (`schemaVersion: "0.1"`) manifest for `LesserLasagna/rust-devcontainer`, which
-builds the digest-pinned Rust toolchain OCI image (`image/`) and ships the
-Copier devcontainer kit (`template/`, `copier.yml`).
+builds the digest-pinned multi-arch Rust toolchain OCI image (`image/`) and
+ships the Copier devcontainer kit (`template/`, `copier.yml`).
 
 ## Layout
 
@@ -30,37 +30,53 @@ Validate the manifest and all cross-file/label references offline with:
 python3 scripts/check-factory-spec.py
 ```
 
-`scripts/run-pr-checks.sh` runs this check alongside ShellCheck, `AGENTS.md`
-and file-size checks, `docs/reference.md` freshness, debt-marker, duplicate,
-test-convention, and feature-flag (`scripts/check-feature-flags.py`) checks,
-checker negative regressions (`tests/test-checkers.sh`), image
-dependency/quality checks, label taxonomy tests, and wiki build tests. Locally, `just check-kit` adds
-`tests/lint-workflows.sh` and `tests/render.sh`, while `just check` also runs
-`tests/lint-dockerfiles.sh` (and `just check-image` covers `image/` checks and
-`tests/test-lsp-adapter.sh`). On pull requests, `.github/workflows/pr-checks.yml`
-runs `scripts/run-pr-checks.sh` plus separate jobs for workflow lint,
-Dockerfile lint, Copier variant rendering (`tests/render.sh`), and Go LSP
-adapter unit tests (`tests/test-lsp-adapter.sh`). Changes to `image/`,
-`template/`, or sandbox services additionally run the relevant
-`./tests/run.sh <stage|all>` self-test stage(s). When a pull request enters
-**In Review** during `handoff`, if **Claude Opus** and `/lean-review` are
-available, Claude Opus runs `/lean-review` and posts review comments directly
-on the GitHub PR; `scripts/check-pr-comments --pr <number>` deterministically
-blocks merge until all active review threads are resolved and no
+`scripts/run-pr-checks.sh` runs this check in parallel alongside chunked
+ShellCheck, `AGENTS.md` and file-size checks, `docs/reference.md` freshness,
+debt-marker, duplicate, test-convention, feature-flag
+(`scripts/check-feature-flags.py`), and image dependency/quality checks,
+deterministic wiki build tests (`scripts/test-build-wiki`), and all offline
+`tests/test-*.sh` suites (contract, supply-chain, observability, analytics,
+feature flags, progressive rollout, factory hooks, labels, project sync,
+workspace DX, release scripts, PR comments, and checker negative regressions).
+Locally, `just check-kit` delegates directly to `scripts/run-pr-checks.sh` and
+adds `tests/lint-workflows.sh` and `tests/render.sh`, while `just check` runs
+`just check-kit` plus `tests/lint-dockerfiles.sh` (and `just check-image`
+covers `image/` checks and `tests/test-lsp-adapter.sh`). On pull requests,
+`.github/workflows/pr-checks.yml` runs `scripts/run-pr-checks.sh` plus separate
+jobs for workflow lint, Dockerfile lint, Copier variant rendering
+(`tests/render.sh`), and Go LSP adapter unit tests
+(`tests/test-lsp-adapter.sh`). Changes to `image/`, `template/`, or sandbox
+services additionally run the relevant `./tests/run.sh <stage|all>` self-test
+stage(s). When a pull request enters **In Review** during `handoff`, if
+**Claude Opus** and `/lean-review` are available, Claude Opus runs
+`/lean-review` and posts review comments directly on the GitHub PR; before
+merge, the reviewer/handoff CLI gate `scripts/check-pr-comments --pr <number>`
+(invoked by maintainers or handoff agents rather than as a GitHub Actions
+required check) verifies that 0 unresolved active review threads and 0
 `CHANGES_REQUESTED` reviews remain, while unavailability of Claude Opus or
 `/lean-review` is noted without blocking required checks.
 
 Standing repository guardrails apply to every worker and automation:
 
-- Do not edit `.github/workflows/publish.yml`, create release tags, or trigger
-  image publication during routine feature or maintenance runs.
-- Bump `image/Dockerfile` and `template/rust-toolchain.toml` together, keep
-  base images digest-pinned, and enforce `image/tools.lock` checksums and the
-  seven-day release-age rule.
+- Do not edit protected files (`.github/workflows/publish.yml`,
+  `.factory/readiness-report.json`, `.factory/hooks/protect-critical-files.sh`,
+  `.factory/settings.json`), create release tags, or trigger image publication
+  during routine feature or maintenance runs.
+- Keep **4-way Rust toolchain pin parity** across `image/Dockerfile`
+  (`AS mutants` and `AS dev`), `template/rust-toolchain.toml` (`channel`), and
+  `copier.yml` (default `msrv`) — along with Copier pin parity across
+  `tools/copier/Dockerfile`, `tools/copier/requirements.txt`, and
+  `template/scripts/kit-status` — verified by
+  `python3 scripts/check-image-deps.py`. Keep base images digest-pinned and
+  enforce dual-arch (`_SHA256_AMD64` and `_SHA256_ARM64`) `image/tools.lock`
+  checksums and the seven-day release-age rule.
 - Preserve the offline, read-only `gate` and `rust-lsp` services and their
-  isolated Cargo caches, and keep opt-in observability/analytics
-  (`RDC_TRACE_ID`, `RDC_METRICS_FILE`, `RDC_ERROR_REPORT_FILE`,
-  `RDC_ANALYTICS_FILE`) strictly local with zero network calls.
+  isolated Cargo caches, and keep opt-in observability/analytics strictly local
+  with zero network calls: maintainer CLIs use `RDC_TRACE_ID`,
+  `RDC_LOG_FORMAT`, `RDC_METRICS_FILE`, `RDC_ERROR_REPORT_FILE`, and
+  `RDC_ANALYTICS_FILE`, while the Go `rust-lsp` adapter uses `RDC_TRACE_ID`,
+  `RDC_LSP_METRICS_FILE`, `RDC_LSP_ERROR_REPORT_FILE`, and
+  `RDC_LSP_ANALYTICS_FILE`.
 - Declare feature flags in `config/feature-flags.json`, manage progressive
   rollout channels (`canary`, `beta`, `stable`) in `config/rollout-channels.json`
   via `scripts/promote-channel`, and keep GitHub Project #5 status synchronized

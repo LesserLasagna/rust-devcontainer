@@ -92,23 +92,27 @@ digest pinning, verified binary downloads, and OCI attestations:
 
 ### Verifying Images and Release Health
 
-You can verify pinned OCI image attestations and release health using the
-repository's verification tools (Python 3 only; no Docker daemon required for
-Registry v2 HTTP checks):
+You can verify pinned OCI image attestations and release health from a checkout
+of `rust-devcontainer` using the repository's verification tools (Python 3 only;
+no Docker daemon required for Registry v2 HTTP checks; pass
+`--pins-file /path/to/project/.kit-image-digest` or `--image <ref>` when
+auditing a rendered consumer project):
 
 ```sh
 # Offline dry-run: print resolved image digest and verification commands
 scripts/verify-image-attestation
 
-# Live OCI Registry v2 check for SLSA provenance and SPDX/CycloneDX SBOM
+# Live OCI Registry v2 check for BuildKit SLSA provenance and SPDX/CycloneDX SBOM
 scripts/verify-image-attestation --verify --require-sbom
 
-# Also verify GitHub Artifact Attestations with authenticated gh CLI
-scripts/verify-image-attestation --verify --gh-attestation
-
 # Verify template pin consistency, live GHCR multi-arch manifest, and publish state
-python3 scripts/check-release-health.py --no-docker --check-github
+python3 scripts/check-release-health.py --no-docker --require-platforms linux/amd64,linux/arm64 --check-github
 ```
+
+`--gh-attestation` queries the separate GitHub Artifact Attestations API and is
+only applicable to forks or pipelines that separately publish GitHub Artifact
+Attestations (standard `publish.yml` releases emit BuildKit OCI attestations
+inside the GHCR image index, verified by `--verify --require-sbom`).
 
 In rendered consumer projects, `just preflight` runs `scripts/kit-drift`
 offline (use `KIT_DRIFT=strict` in CI) to confirm `.kit-image-digest`,

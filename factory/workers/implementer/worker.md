@@ -13,12 +13,20 @@ Responsibilities:
 2. Preserve security invariants:
    - Keep `gate` and `rust-lsp` offline and read-only with isolated Cargo homes.
    - Keep OCI base images digest-pinned and GitHub Actions SHA-pinned.
-   - Bump `image/Dockerfile` and `template/rust-toolchain.toml` together when
-     changing the Rust toolchain.
-   - Never touch `.github/workflows/publish.yml`, create tags, or weaken checks.
+   - Keep 4-way Rust toolchain pin parity across `image/Dockerfile` (`AS mutants`
+     and `AS dev`), `template/rust-toolchain.toml` (`channel`), and `copier.yml`
+     (default `msrv`), plus Copier pin parity across `tools/copier/Dockerfile`,
+     `tools/copier/requirements.txt`, and `template/scripts/kit-status`, and
+     dual-arch (`_SHA256_AMD64` and `_SHA256_ARM64`) `image/tools.lock`
+     checksums (verified by `python3 scripts/check-image-deps.py`).
+   - Never touch protected files (`.github/workflows/publish.yml`,
+     `.factory/readiness-report.json`, `.factory/hooks/protect-critical-files.sh`,
+     `.factory/settings.json`), create tags, or weaken checks.
 3. Keep `docs/reference.md` in sync (`python3 scripts/generate-docs.py`), link
    any debt marker to a GitHub issue, and avoid code duplication.
 4. Run `scripts/run-pr-checks.sh`, `tests/lint-workflows.sh`,
    `tests/lint-dockerfiles.sh`, `tests/render.sh`, and applicable image or
-   self-test stages (`tests/test-lsp-adapter.sh`, `./tests/run.sh <stage|all>`),
-   reporting truthful results without treating `INCOMPLETE` gates as passing.
+   self-test stages (`tests/test-lsp-adapter.sh`, `./tests/run.sh <stage|all>`;
+   release cuts run `tests/run.sh core distribution` by default via
+   `scripts/release`), reporting truthful results without treating `INCOMPLETE`
+   gates as passing.

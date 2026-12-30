@@ -17,6 +17,8 @@ expected_pages=(
   Home.md
   Getting-Started.md
   Security-and-Sandbox.md
+  Supply-Chain.md
+  Contract.md
   Maintainer-Guide.md
   Pin-Reference.md
   Release-and-Recovery.md
@@ -27,6 +29,24 @@ for page in "${expected_pages[@]}"; do
     exit 1
   fi
 done
+
+# 1b. Verify new pages, Observability/Rollout section, and nested heading demotion.
+grep -q '^## 1\. Copier Answer Schema' "$out1/Contract.md"
+grep -q '^## 3\. BuildKit Provenance and SBOM Attestations' "$out1/Supply-Chain.md"
+grep -q '^## Observability, feature flags, and rollout channels$' "$out1/Maintainer-Guide.md"
+grep -qxF "## Open Factory Spec (\`factory/\`)" "$out1/Maintainer-Guide.md"
+grep -q '^### Layout$' "$out1/Maintainer-Guide.md"
+if grep -q '^## Layout$' "$out1/Maintainer-Guide.md"; then
+  printf 'test-build-wiki: embedded factory/README.md headings were not demoted\n' >&2
+  exit 1
+fi
+grep -q '^## Image Release Recovery Runbook$' "$out1/Release-and-Recovery.md"
+grep -q '^### Determine what shipped$' "$out1/Release-and-Recovery.md"
+if grep -q '^## Determine what shipped$' "$out1/Release-and-Recovery.md"; then
+  printf 'test-build-wiki: embedded runbook headings were not demoted\n' >&2
+  exit 1
+fi
+grep -q '^# Preserve a distinct kit_version' "$out1/Release-and-Recovery.md"
 
 # 2. Verify all internal [[...|Page]] Wiki links resolve and zero relative links remain.
 python3 - "$out1" <<'PY'
@@ -94,7 +114,9 @@ mkdir -p "$src_copy/docs/runbooks" "$src_copy/factory" "$src_copy/scripts"
 cp "$top/README.md" "$src_copy/README.md"
 cp "$top/AGENTS.md" "$src_copy/AGENTS.md"
 cp "$top/copier.yml" "$src_copy/copier.yml"
+cp "$top/docs/contract.md" "$src_copy/docs/contract.md"
 cp "$top/docs/reference.md" "$src_copy/docs/reference.md"
+cp "$top/docs/supply-chain.md" "$src_copy/docs/supply-chain.md"
 cp "$top/docs/runbooks/image-release-recovery.md" "$src_copy/docs/runbooks/image-release-recovery.md"
 cp "$top/factory/README.md" "$src_copy/factory/README.md"
 cp "$top/scripts/build-wiki" "$src_copy/scripts/build-wiki"
@@ -118,8 +140,12 @@ fi
 
 # Source doc edits propagate to generated wiki pages.
 printf '\nCANARY_RUNBOOK_SYNC_MARKER\n' >> "$src_copy/docs/runbooks/image-release-recovery.md"
+printf '\nCANARY_CONTRACT_SYNC_MARKER\n' >> "$src_copy/docs/contract.md"
+printf '\nCANARY_SUPPLY_CHAIN_SYNC_MARKER\n' >> "$src_copy/docs/supply-chain.md"
 "$src_copy/scripts/build-wiki" "$tmpdir/propagated"
 grep -q 'CANARY_RUNBOOK_SYNC_MARKER' "$tmpdir/propagated/Release-and-Recovery.md"
+grep -q 'CANARY_CONTRACT_SYNC_MARKER' "$tmpdir/propagated/Contract.md"
+grep -q 'CANARY_SUPPLY_CHAIN_SYNC_MARKER' "$tmpdir/propagated/Supply-Chain.md"
 
 # 6. Offline tests for scripts/publish-wiki with a stubbed git binary.
 fake_bin="$tmpdir/fake_bin"
@@ -249,4 +275,4 @@ GH_TOKEN=tok REPO=LesserLasagna/rust-devcontainer EVENT_NAME=push \
 grep -q '^commit .*2222222' "$git_log"
 grep -q '^push origin HEAD$' "$git_log"
 
-printf 'test-build-wiki OK: 7 pages deterministic, links valid, .git preserved, publish-wiki guards verified\n'
+printf 'test-build-wiki OK: 9 pages deterministic, links valid, .git preserved, publish-wiki guards verified\n'
