@@ -124,6 +124,25 @@ def infer_labels(title, paths, catalog_names):
     return sorted(label for label in candidates if label in catalog_names)
 
 
+def compute_stale_labels(current_labels, inferred_labels, previous_title=""):
+    """Return labels to remove before applying newly inferred PR labels.
+
+    Removes labels previously implied by a Conventional Commit title when edited away,
+    and replaces existing 'type: *' labels when the new title infers a 'type: *' label.
+    Preserves hand-applied 'type: *' and 'breaking' labels on non-conventional titles.
+    """
+    inferred = set(inferred_labels)
+    prev_title_labels = infer_title_labels(previous_title) if previous_title else set()
+    has_type = any(label.startswith("type: ") for label in inferred)
+    stale = []
+    for label in current_labels:
+        if label in inferred:
+            continue
+        if label in prev_title_labels or (label.startswith("type: ") and has_type):
+            stale.append(label)
+    return stale
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         description="Infer canonical GitHub PR labels from title and changed paths.",

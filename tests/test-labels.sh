@@ -91,6 +91,9 @@ expect_fail "duplicate type:*" "duplicate 'type: *' labels" \
 expect_fail "triaged missing area:*" "missing required 'area: *' label" \
   scripts/audit-labels --labels-json '["type: bug", "P2"]'
 
+expect_fail "needs-triage with priority still requires area:*" "missing required 'area: *' label" \
+  scripts/audit-labels --labels-json '["type: bug", "needs-triage", "P2"]'
+
 expect_fail "untriaged with unknown label" "unknown label(s) not in catalog" \
   scripts/audit-labels --labels-json '["type: bug", "needs-triage", "nonexistent-label"]'
 
@@ -237,7 +240,7 @@ assert len(release_labels) >= 8, f".github/release.yml: expected category/exclud
 unknown_rel = [name for name in release_labels if name not in catalog]
 assert not unknown_rel, f".github/release.yml: non-canonical labels: {unknown_rel}"
 
-# Verify pr-review.yml stale type:*/breaking removal handles title edits losing Conventional Commit prefix
+# Verify pr-review.yml stale type:*/breaking removal keys off previous Conventional Commit title
 pr_review_text = (root / ".github" / "workflows" / "pr-review.yml").read_text(encoding="utf-8")
 snippet_match = re.search(r"python3 -c '\n(.*?)\n[ ]*'\)", pr_review_text, re.S)
 assert snippet_match, ".github/workflows/pr-review.yml: missing stale-label pruning python snippet"
@@ -245,33 +248,66 @@ snippet = "\n".join(line[10:] if line.startswith(" " * 10) else line for line in
 
 import os, subprocess
 
-def run_pr_review_prune(current, inferred, title_edited):
+def run_pr_review_prune(current, inferred, previous_title=""):
     env = dict(os.environ)
     env["CURRENT_JSON"] = __import__("json").dumps(current)
     env["INFERRED_JSON"] = __import__("json").dumps(inferred)
-    env["TITLE_EDITED"] = "true" if title_edited else "false"
+    env["PREVIOUS_TITLE"] = previous_title
     proc = subprocess.run([sys.executable, "-c", snippet], env=env, capture_output=True, text=True, check=True)
     return [line for line in proc.stdout.splitlines() if line]
 
 # Title edited from feat!: ... to non-conventional title -> drops both type: feature and breaking
-assert run_pr_review_prune(["type: feature", "breaking", "area: ci"], ["area: ci"], True) == [
-    "type%3A%20feature",
-    "breaking",
-]
+assert run_pr_review_prune(
+    ["type: feature", "breaking", "area: ci"],
+    [],
+    "feat!: drop legacy key",
+) == ["type%3A%20feature", "breaking"]
 # Title edited from feat: ... to fix: ... -> drops stale type: feature
-assert run_pr_review_prune(["type: feature", "area: ci"], ["type: bug", "area: ci"], True) == [
-    "type%3A%20feature",
-]
+assert run_pr_review_prune(
+    ["type: feature", "area: ci"],
+    ["type: bug"],
+    "feat: add check",
+) == ["type%3A%20feature"]
+# Non-conventional title edited to another non-conventional title -> preserves hand-applied type:* and breaking
+assert run_pr_review_prune(
+    ["type: bug", "breaking", "area: ci"],
+    [],
+    "Fix crash",
+) == []
+# Non-conventional title edited to conventional title -> replaces hand-applied type:* with inferred type:*
+assert run_pr_review_prune(
+    ["type: bug", "area: ci"],
+    ["type: feature"],
+    "Fix crash",
+) == ["type%3A%20bug"]
 # Non-edit event with new derived type: bug clears pre-existing stale type: feature
-assert run_pr_review_prune(["type: feature", "area: ci"], ["type: bug", "area: ci"], False) == [
-    "type%3A%20feature",
-]
+assert run_pr_review_prune(
+    ["type: feature", "area: ci"],
+    ["type: bug", "area: ci"],
+    "",
+) == ["type%3A%20feature"]
 # Non-edit event without derived type preserves manual type label
-assert run_pr_review_prune(["type: bug", "area: ci"], ["area: ci"], False) == []
+assert run_pr_review_prune(
+    ["type: bug", "area: ci"],
+    ["area: ci"],
+    "",
+) == []
 
 board_skill = (root / ".factory" / "skills" / "canonical-board" / "SKILL.md").read_text(encoding="utf-8")
 for stale in ("status: in-progress", "`refactor`", "`test`", "`perf`"):
     assert stale not in board_skill, f"canonical-board/SKILL.md still references non-canonical {stale}"
+
+# Verify bootstrap-project-board Issue Type options stay aligned with canonical type:* labels
+boot_loader = importlib.machinery.SourceFileLoader(
+    "bootstrap_project_board", str(root / "scripts" / "bootstrap-project-board")
+)
+boot_spec = importlib.util.spec_from_loader(boot_loader.name, boot_loader)
+boot_mod = importlib.util.module_from_spec(boot_spec)
+boot_loader.exec_module(boot_mod)
+catalog_types = {name.split(":", 1)[1].strip() for name in catalog if name.startswith("type: ")}
+assert set(boot_mod.CANONICAL_ISSUE_TYPE_OPTIONS) == catalog_types, (
+    f"bootstrap-project-board Issue Type drift: {boot_mod.CANONICAL_ISSUE_TYPE_OPTIONS} != {sorted(catalog_types)}"
+)
 
 dep_text = (root / ".github" / "dependabot.yml").read_text(encoding="utf-8")
 dep_block = re.search(r"^\s*labels:\n((?:\s+-\s+.+\n)+)", dep_text, re.M)

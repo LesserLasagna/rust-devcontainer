@@ -459,6 +459,23 @@ PY
 expect_fail "check-factory-spec non-pipeline automation missing stopAfter" \
   python3 "$root/scripts/check-factory-spec.py" --root "$spec_work"
 
+# Unconditional automation (triggers with no label key) must also require stopAfter
+cat <<'EOF' > "$spec_work/factory/automations/issue-triage/automation.md"
+---
+name: Unconditional Triage
+description: Triggered on every opened issue without a trigger label.
+triggers:
+  - type: github_issue
+    events:
+      - opened
+blueprint:
+  start: triage
+---
+Unconditional automation missing stopAfter.
+EOF
+expect_fail "check-factory-spec unconditional automation missing stopAfter" \
+  python3 "$root/scripts/check-factory-spec.py" --root "$spec_work"
+
 # 10. pr-review-summary.py: active config/factory/tools/devcontainer/examples paths map to dedicated review buckets
 python3 - "$root/scripts" <<'PY'
 import importlib.util

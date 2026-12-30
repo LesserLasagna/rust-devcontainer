@@ -18,7 +18,7 @@ repo_root=$(git -C "$script_dir" rev-parse --show-toplevel 2>/dev/null || (cd "$
 # Stream stdin directly to python3 instead of passing $payload via argv (avoids
 # Linux MAX_ARG_STRLEN E2BIG failures on >128 KiB payloads and /proc cmdline exposure).
 rc=0
-python3 -c '
+python3 -I -c '
 import json
 import os
 import posixpath
@@ -27,6 +27,8 @@ import sys
 PROTECTED = (
     ".github/workflows/publish.yml",
     ".factory/readiness-report.json",
+    ".factory/hooks/protect-critical-files.sh",
+    ".factory/settings.json",
 )
 
 

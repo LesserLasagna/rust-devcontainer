@@ -419,7 +419,7 @@ def validate_factory(root):
                     f"{rel}: blueprint.advanceRequiresLabel {advance_label!r} "
                     f"does not match board.triggerLabel {trigger_label!r}"
                 )
-        if trigger_label and trigger_labels and trigger_label not in trigger_labels and not stop_after:
+        if trigger_label and trigger_label not in trigger_labels and not stop_after:
             errors.append(
                 f"{rel}: automation triggered without board.triggerLabel {trigger_label!r} "
                 "must declare blueprint.stopAfter to avoid advancing unconditionally into the pipeline"

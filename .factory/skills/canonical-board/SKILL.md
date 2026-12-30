@@ -71,7 +71,7 @@ After `--apply`, open the project in GitHub and configure the `All Issues` (Tabl
 
 `scripts/sync-project-board` derives board fields deterministically from repository state:
 
-- **Status**: `CLOSED` or `stage:done` -> `Done`; linked ready open PR closing the issue or `stage:handoff` -> `In Review`; `stage:spec`, `stage:implement`, `stage:score`, `stage:blocked`, linked draft open PR, or assigned -> `In Progress`; `stage:triage`, `needs-triage`, or missing priority -> `Triage`; otherwise -> `Todo`.
+- **Status**: `CLOSED` -> `Done` (open/reopened issues do not stay `Done` even if `stage:done` remains); linked ready open PR closing the issue or `stage:handoff` -> `In Review`; `stage:spec`, `stage:implement`, `stage:score`, `stage:blocked`, linked draft open PR, or assigned -> `In Progress`; `stage:triage`, `needs-triage`, or missing priority -> `Triage`; otherwise -> `Todo`.
 - **Priority**: canonical labels `P0`–`P3`.
 - **Issue Type**: label `type: <value>` (matched case-insensitively to `Issue Type` options).
 - **Area**: label `area: <value>` (matched case-insensitively to `Area` options).

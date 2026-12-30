@@ -88,16 +88,15 @@ assert set(mod.STAGE_STATUS_MAP.keys()) == catalog_stage_labels, (
     f"STAGE_STATUS_MAP drift vs .github/labels.tsv: {sorted(mod.STAGE_STATUS_MAP)} != {sorted(catalog_stage_labels)}"
 )
 
-expected_stage_statuses = {
+expected_open_stage_statuses = {
     "stage:triage": "Triage",
     "stage:spec": "In Progress",
     "stage:implement": "In Progress",
     "stage:score": "In Progress",
     "stage:blocked": "In Progress",
     "stage:handoff": "In Review",
-    "stage:done": "Done",
 }
-for stage_lbl, expected_status in expected_stage_statuses.items():
+for stage_lbl, expected_status in expected_open_stage_statuses.items():
     issue = {
         "number": 60,
         "state": "OPEN",
@@ -106,6 +105,25 @@ for stage_lbl, expected_status in expected_stage_statuses.items():
     }
     got = mod.extract_fields(issue, set())["Status"]
     assert got == expected_status, f"expected {stage_lbl} -> {expected_status}, got {got}"
+
+closed_stage_done = {
+    "number": 60,
+    "state": "CLOSED",
+    "labels": [{"name": "P2"}, {"name": "stage:done"}],
+    "assignees": [],
+}
+assert mod.extract_fields(closed_stage_done, set())["Status"] == "Done"
+
+# Reopened OPEN issue carrying stale stage:done must not map to Done
+reopened_stage_done = {
+    "number": 62,
+    "state": "OPEN",
+    "labels": [{"name": "P2"}, {"name": "stage:done"}],
+    "assignees": [],
+}
+assert mod.extract_fields(reopened_stage_done, set())["Status"] == "Todo"
+assert mod.extract_fields(reopened_stage_done, {62})["Status"] == "In Review"
+assert mod.extract_fields(reopened_stage_done, set(), {62})["Status"] == "In Progress"
 
 non_canonical_issue = {
     "number": 61,

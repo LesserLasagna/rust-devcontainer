@@ -199,11 +199,6 @@ def collect_pr_issue_links(repo: str) -> tuple[set[int], set[int]]:
     return ready, draft
 
 
-def collect_open_pr_issues(repo: str) -> set[int]:
-    ready, _ = collect_pr_issue_links(repo)
-    return ready
-
-
 def extract_fields(
     issue: dict[str, Any],
     open_pr_issues: set[int],
@@ -228,7 +223,9 @@ def extract_fields(
         elif lbl.lower().startswith("area:") and not area:
             area = lbl.split(":", 1)[1].strip().lower()
 
-    if state == "CLOSED" or "stage:done" in labels_lower:
+    # Only CLOSED issues map to Done; a reopened OPEN issue with stale stage:done
+    # must fall through to open-PR / active-stage / triage / todo derivation.
+    if state == "CLOSED":
         status = "Done"
     elif number in open_pr_issues or "stage:handoff" in labels_lower:
         status = "In Review"

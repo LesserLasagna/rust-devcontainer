@@ -9,14 +9,13 @@ permissions:
   issues: write
   pull-requests: write
 
-concurrency:
-  group: pr-review-${{ github.event.pull_request.number }}
-  cancel-in-progress: false
-
 jobs:
   pr-review:
     name: Automated PR review
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.action != 'edited'
+    concurrency:
+      group: pr-review-summary-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -25,7 +24,6 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Generate PR review summary
-        if: github.event.action != 'edited'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -35,7 +33,6 @@ jobs:
             --head "${HEAD_SHA}" \
             --output "${RUNNER_TEMP}/pr-review.md"
       - name: Post automated PR review
-        if: github.event.action != 'edited'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -44,6 +41,20 @@ jobs:
           gh api -X POST "repos/${REPO}/pulls/${PR_NUMBER}/reviews" \
             -f event=COMMENT \
             -F "body=@${RUNNER_TEMP}/pr-review.md" >/dev/null
+
+  pr-labels:
+    name: Apply canonical PR labels
+    if: github.event.pull_request.head.repo.full_name == github.repository && (github.event.action != 'edited' || github.event.changes.title != null)
+    concurrency:
+      group: pr-review-labels-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - name: Apply canonical PR labels
         shell: bash
         env:
@@ -51,38 +62,41 @@ jobs:
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_ACTION: ${{ github.event.action }}
-          TITLE_CHANGED: ${{ github.event.changes.title != null }}
+          PREVIOUS_TITLE: ${{ github.event.changes.title.from }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          labels_json=$(python3 scripts/pr-labels.py \
-            --title "${PR_TITLE}" \
-            --base "${BASE_SHA}" \
-            --head "${HEAD_SHA}" \
-            --json)
-          title_edited="false"
-          if [ "${PR_ACTION}" = "edited" ] && [ "${TITLE_CHANGED}" = "true" ]; then
-            title_edited="true"
+          if [ "${PR_ACTION}" = "edited" ]; then
+            labels_json=$(python3 scripts/pr-labels.py \
+              --title "${PR_TITLE}" \
+              --json \
+              --files)
+            prev_title="${PREVIOUS_TITLE:-}"
+          else
+            labels_json=$(python3 scripts/pr-labels.py \
+              --title "${PR_TITLE}" \
+              --base "${BASE_SHA}" \
+              --head "${HEAD_SHA}" \
+              --json)
+            prev_title=""
           fi
-          if [ "${title_edited}" = "true" ] || [[ "${labels_json}" == *'"type: '* ]]; then
+          if [ -n "${prev_title}" ] || [[ "${labels_json}" == *'"type: '* ]]; then
             current_json=$(gh api "repos/${REPO}/issues/${PR_NUMBER}/labels?per_page=100" --jq '[.[].name]')
             while IFS= read -r encoded; do
               [ -n "${encoded}" ] || continue
               gh api -X DELETE "repos/${REPO}/issues/${PR_NUMBER}/labels/${encoded}" >/dev/null || true
-            done < <(CURRENT_JSON="${current_json}" INFERRED_JSON="${labels_json}" TITLE_EDITED="${title_edited}" python3 -c '
-          import json, os, urllib.parse
+            done < <(CURRENT_JSON="${current_json}" INFERRED_JSON="${labels_json}" PREVIOUS_TITLE="${prev_title}" python3 -c '
+          import importlib.util, json, os, sys, urllib.parse
+          sys.path.insert(0, "scripts")
+          spec = importlib.util.spec_from_file_location("pr_labels", "scripts/pr-labels.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
           current = json.loads(os.environ["CURRENT_JSON"])
-          inferred = set(json.loads(os.environ["INFERRED_JSON"]))
-          title_edited = os.environ["TITLE_EDITED"] == "true"
-          has_type = any(label.startswith("type: ") for label in inferred)
-          for label in current:
-              if label in inferred:
-                  continue
-              if label.startswith("type: ") and (title_edited or has_type):
-                  print(urllib.parse.quote(label, safe=""))
-              elif label == "breaking" and title_edited:
-                  print(urllib.parse.quote(label, safe=""))
+          inferred = json.loads(os.environ["INFERRED_JSON"])
+          prev_title = os.environ.get("PREVIOUS_TITLE", "")
+          for label in mod.compute_stale_labels(current, inferred, prev_title):
+              print(urllib.parse.quote(label, safe=""))
           ')
           fi
           if [ "${labels_json}" != "[]" ]; then
