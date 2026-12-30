@@ -128,7 +128,7 @@ If a publish fails or a released image is bad, see the
 | `.claude/skills/kit-maintenance/` | Claude Code maintainer skill covering ownership boundaries, pin parity, and minimal verification selection. |
 | `scripts/` (checks & review) | `run-pr-checks.sh` (parallel fast PR validation suite), `bootstrap-maintainer-host` (host tool check/install), `check-pr-comments` (pre-merge PR thread/review gate), `check-image-deps.py`, `check-agents.py`, `build-wiki` / `test-build-wiki`. |
 | `scripts/` (release & board) | `release`, `promote-channel`, `rollback-pin`, `check-release-health.py` (`--no-docker`, `--require-platforms`, `--check-github`), `verify-image-attestation` (OCI provenance/SBOM verifier), `bootstrap-project-board`, and `sync-project-board`. |
-| `CONTRIBUTING.md`, `SECURITY.md` | [Contributor and maintainer guide](CONTRIBUTING.md) and [security policy / vulnerability reporting](SECURITY.md). |
+| `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md` | [Contributor and maintainer guide](CONTRIBUTING.md), [code of conduct](CODE_OF_CONDUCT.md), and [security policy / vulnerability reporting](SECURITY.md). |
 | `docs/contract.md` | Frozen [public contract and v1.0.0 compatibility policy](docs/contract.md) covering `copier.yml`, `RDC_*` and consumer env vars, analytics JSONL schema, and upgrade/deprecation guarantees. |
 | `docs/supply-chain.md` | [Supply-chain security and OCI attestations guide](docs/supply-chain.md) covering digest pinning, dual-arch `image/tools.lock`, BuildKit SLSA/SBOM attestations, and `scripts/verify-image-attestation`. |
 | `docs/runbooks/image-release-recovery.md` | [Image release recovery runbook](docs/runbooks/image-release-recovery.md) for diagnosing bad releases, rolling back pins/channels, and restoring consumer projects. |
@@ -312,6 +312,6 @@ copy of the kit as v0.1.0 with a fake digest, installs it into a copy of
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for repository boundaries, maintainer
-host setup, local checks, commit and PR conventions, and the review flow. For
-supported versions and private vulnerability reporting, see
-[SECURITY.md](SECURITY.md).
+host setup, local checks, commit and PR conventions, and the review flow. All
+participation follows [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). For supported
+versions and private vulnerability reporting, see [SECURITY.md](SECURITY.md).
