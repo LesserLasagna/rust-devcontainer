@@ -26,6 +26,7 @@ var (
 	obsMu               sync.Mutex
 	staleCleanupMu      sync.Mutex
 	cleanedTempDirs     = make(map[string]struct{})
+	createTempFile      = os.CreateTemp
 	cachedTraceID       string
 	lspMessagesTotal    atomic.Int64
 	lspWriteErrorsTotal atomic.Int64
@@ -88,10 +89,10 @@ func targetFileMode(path string) os.FileMode {
 	return 0600
 }
 
-func cleanupStaleTempFiles(dir string, maxAge time.Duration) {
+func cleanupStaleTempFiles(dir string, maxAge time.Duration) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return
+		return err
 	}
 	now := time.Now()
 	for _, entry := range entries {
@@ -107,18 +108,23 @@ func cleanupStaleTempFiles(dir string, maxAge time.Duration) {
 			_ = os.Remove(filepath.Join(dir, name))
 		}
 	}
+	return nil
 }
 
 func cleanupStaleTempFilesOnce(dir string) {
 	cleanDir := filepath.Clean(dir)
 	staleCleanupMu.Lock()
-	if _, done := cleanedTempDirs[cleanDir]; done {
-		staleCleanupMu.Unlock()
+	_, done := cleanedTempDirs[cleanDir]
+	staleCleanupMu.Unlock()
+	if done {
 		return
 	}
+	if err := cleanupStaleTempFiles(cleanDir, staleTempMaxAge); err != nil {
+		return
+	}
+	staleCleanupMu.Lock()
 	cleanedTempDirs[cleanDir] = struct{}{}
 	staleCleanupMu.Unlock()
-	cleanupStaleTempFiles(cleanDir, staleTempMaxAge)
 }
 
 func cleanupConfiguredStaleTempFiles() {
@@ -136,7 +142,7 @@ func writeFileAtomic(path string, data []byte) error {
 	}
 	cleanupStaleTempFilesOnce(dir)
 	mode := targetFileMode(path)
-	tmp, err := os.CreateTemp(dir, atomicTempPrefix+"*")
+	tmp, err := createTempFile(dir, atomicTempPrefix+"*")
 	if err != nil {
 		return fallbackWriteExisting(path, data, err)
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -187,6 +188,69 @@ func pathExists(path string) (bool, error) {
 		return false, nil
 	}
 	return false, err
+}
+
+func prepareModeFile(path string, content []byte, mode os.FileMode) (os.FileInfo, error) {
+	if err := os.WriteFile(path, content, mode); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		return nil, err
+	}
+	return os.Stat(path)
+}
+
+func dirEnforcesReadOnly(dir string) (bool, error) {
+	probe, err := os.CreateTemp(dir, ".rdc-probe-*")
+	if err != nil {
+		return true, nil
+	}
+	name := probe.Name()
+	_ = probe.Close()
+	if rmErr := os.Remove(name); rmErr != nil {
+		return false, rmErr
+	}
+	return false, nil
+}
+
+func stubCreateTempPermissionDenied() func() {
+	orig := createTempFile
+	createTempFile = func(string, string) (*os.File, error) {
+		return nil, os.ErrPermission
+	}
+	return func() { createTempFile = orig }
+}
+
+func setSymlinkModTime(path string, modTime time.Time) error {
+	// Use touch -h so the symlink's own mtime is backdated without following it
+	// and without relying on unsafe/syscall direct imports across architectures.
+	out, err := exec.Command("touch", "-h", "-d", fmt.Sprintf("@%d", modTime.Unix()), path).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("touch -h %s: %w (%s)", path, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func withEnvOverrides(base []string, overrides map[string]string) []string {
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if _, replaced := overrides[k]; replaced {
+			continue
+		}
+		out = append(out, kv)
+	}
+	for k, v := range overrides {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+func writeFileWithModTime(path string, content []byte, modTime time.Time) error {
+	if err := os.WriteFile(path, content, 0600); err != nil {
+		return err
+	}
+	return os.Chtimes(path, modTime, modTime)
 }
 
 func countAnalyticsEvents(path string) (int, int, string, error) {
@@ -549,13 +613,7 @@ func TestObservabilityWriteFileAtomic(t *testing.T) {
 func TestObservabilityWriteFileAtomicPreservesMode(t *testing.T) {
 	dir := t.TempDir()
 	metricsPath := filepath.Join(dir, "lsp.prom")
-	if err := os.WriteFile(metricsPath, []byte("initial\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(metricsPath, 0644); err != nil {
-		t.Fatal(err)
-	}
-	beforeAtomic, err := os.Stat(metricsPath)
+	beforeAtomic, err := prepareModeFile(metricsPath, []byte("initial\n"), 0644)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -615,49 +673,87 @@ func TestObservabilityWriteFileAtomicFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if os.Geteuid() != 0 {
-		roDir := t.TempDir()
-		if err := os.Chmod(roDir, 0500); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.Chmod(roDir, 0700) })
-		if err := writeFileAtomic(filepath.Join(roDir, "missing.prom"), []byte("blocked")); err == nil {
-			t.Fatal("expected writeFileAtomic to fail for new file in read-only dir")
-		}
-		if err := verifyNoTempFiles(roDir); err != nil {
-			t.Fatal(err)
-		}
+	roDir := t.TempDir()
+	if err := os.Chmod(roDir, 0500); err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = os.Chmod(roDir, 0700) })
+	enforced, err := dirEnforcesReadOnly(roDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !enforced {
+		if os.Geteuid() != 0 {
+			t.Fatal("0500 directory unexpectedly permitted file creation for non-root user")
+		}
+		t.Cleanup(stubCreateTempPermissionDenied())
+	}
+	if err := writeFileAtomic(filepath.Join(roDir, "missing.prom"), []byte("blocked")); err == nil {
+		t.Fatal("expected writeFileAtomic to fail for new file in read-only dir")
+	}
+	if err := verifyNoTempFiles(roDir); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type staleTempFixture struct {
+	stalePath  string
+	activePath string
+	keepPath   string
+	tmpDirPath string
+	linkPath   string
+}
+
+func seedStaleTempFixtures(dir string, staleTime, recentTime time.Time) (staleTempFixture, error) {
+	fx := staleTempFixture{
+		stalePath:  filepath.Join(dir, atomicTempPrefix+"stale"),
+		activePath: filepath.Join(dir, atomicTempPrefix+"active"),
+		keepPath:   filepath.Join(dir, "keep.txt"),
+		tmpDirPath: filepath.Join(dir, atomicTempPrefix+"dir"),
+		linkPath:   filepath.Join(dir, atomicTempPrefix+"link"),
+	}
+	if err := writeFileWithModTime(fx.stalePath, []byte("stale"), staleTime); err != nil {
+		return fx, err
+	}
+	if err := writeFileWithModTime(fx.activePath, []byte("active"), recentTime); err != nil {
+		return fx, err
+	}
+	if err := writeFileWithModTime(fx.keepPath, []byte("keep"), staleTime); err != nil {
+		return fx, err
+	}
+	if err := os.Mkdir(fx.tmpDirPath, 0700); err != nil {
+		return fx, err
+	}
+	if err := os.Chtimes(fx.tmpDirPath, staleTime, staleTime); err != nil {
+		return fx, err
+	}
+	if err := os.Symlink(fx.keepPath, fx.linkPath); err != nil {
+		return fx, err
+	}
+	if err := setSymlinkModTime(fx.linkPath, staleTime); err != nil {
+		return fx, fmt.Errorf("setSymlinkModTime: %w", err)
+	}
+	linkInfo, err := os.Lstat(fx.linkPath)
+	if err != nil || time.Since(linkInfo.ModTime()) < staleTempMaxAge {
+		return fx, fmt.Errorf("expected backdated symlink mtime >= %v, got err=%v info=%v", staleTempMaxAge, err, linkInfo)
+	}
+	return fx, nil
 }
 
 func TestObservabilityStaleTempCleanup(t *testing.T) {
 	dir := t.TempDir()
-	oldTime := time.Now().Add(-2 * staleTempMaxAge)
+	// Pin the 10-minute safety floor with literal durations so shrinking
+	// staleTempMaxAge (e.g. to seconds) fails this test.
+	staleTime := time.Now().Add(-11 * time.Minute)
+	recentTime := time.Now().Add(-9 * time.Minute)
 
-	stalePath := filepath.Join(dir, atomicTempPrefix+"stale")
-	activePath := filepath.Join(dir, atomicTempPrefix+"active")
-	keepPath := filepath.Join(dir, "keep.txt")
-	tmpDirPath := filepath.Join(dir, atomicTempPrefix+"dir")
-	linkPath := filepath.Join(dir, atomicTempPrefix+"link")
-
-	for _, p := range []string{stalePath, activePath, keepPath} {
-		if err := os.WriteFile(p, []byte("data"), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.Mkdir(tmpDirPath, 0700); err != nil {
+	fx, err := seedStaleTempFixtures(dir, staleTime, recentTime)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(keepPath, linkPath); err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range []string{stalePath, keepPath, tmpDirPath} {
-		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
-			t.Fatal(err)
-		}
-	}
 
-	if err := writeFileAtomic(filepath.Join(dir, "metrics.prom"), []byte("ok\n")); err != nil {
+	metricsPath := filepath.Join(dir, "metrics.prom")
+	if err := writeFileAtomic(metricsPath, []byte("ok\n")); err != nil {
 		t.Fatalf("writeFileAtomic failed: %v", err)
 	}
 
@@ -665,11 +761,11 @@ func TestObservabilityStaleTempCleanup(t *testing.T) {
 		path string
 		want bool
 	}{
-		{stalePath, false},
-		{activePath, true},
-		{keepPath, true},
-		{tmpDirPath, true},
-		{linkPath, true},
+		{fx.stalePath, false},
+		{fx.activePath, true},
+		{fx.keepPath, true},
+		{fx.tmpDirPath, true},
+		{fx.linkPath, true},
 	}
 	for _, chk := range checks {
 		got, err := pathExists(chk.path)
@@ -677,36 +773,90 @@ func TestObservabilityStaleTempCleanup(t *testing.T) {
 			t.Fatalf("path %s: exists=%v err=%v, want %v", filepath.Base(chk.path), got, err, chk.want)
 		}
 	}
+	if raw, err := os.ReadFile(fx.linkPath); err != nil || string(raw) != "keep" {
+		t.Fatalf("expected symlink target to remain intact through link: err=%v raw=%q", err, string(raw))
+	}
 
-	envDir := t.TempDir()
-	envStale := filepath.Join(envDir, atomicTempPrefix+"orphan")
-	if err := os.WriteFile(envStale, []byte("orphan"), 0600); err != nil {
+	// Verify once-per-dir short-circuit: a second write to the same dir does not rescan.
+	lateStale := filepath.Join(dir, atomicTempPrefix+"late")
+	if err := writeFileWithModTime(lateStale, []byte("late"), staleTime); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chtimes(envStale, oldTime, oldTime); err != nil {
+	if err := writeFileAtomic(metricsPath, []byte("ok2\n")); err != nil {
+		t.Fatalf("second writeFileAtomic failed: %v", err)
+	}
+	if exists, err := pathExists(lateStale); err != nil || !exists {
+		t.Fatalf("expected once-per-dir short-circuit to skip rescan, got exists=%v err=%v", exists, err)
+	}
+}
+
+func TestObservabilityInitStaleTempCleanup(t *testing.T) {
+	staleTime := time.Now().Add(-11 * time.Minute)
+	recentTime := time.Now().Add(-9 * time.Minute)
+
+	metricsDir := t.TempDir()
+	errorDir := t.TempDir()
+	metricsStale := filepath.Join(metricsDir, atomicTempPrefix+"stale")
+	metricsActive := filepath.Join(metricsDir, atomicTempPrefix+"active")
+	errorStale := filepath.Join(errorDir, atomicTempPrefix+"stale")
+
+	if err := writeFileWithModTime(metricsStale, []byte("stale"), staleTime); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("RDC_LSP_METRICS_FILE", filepath.Join(envDir, "lsp.prom"))
-	t.Setenv("RDC_LSP_ERROR_REPORT_FILE", "")
-	cleanupConfiguredStaleTempFiles()
-	if err := verifyNoTempFiles(envDir); err != nil {
+	if err := writeFileWithModTime(metricsActive, []byte("active"), recentTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileWithModTime(errorStale, []byte("stale"), staleTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-exec the test binary matching zero tests so package init() runs with configured env vars.
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = withEnvOverrides(os.Environ(), map[string]string{
+		"RDC_LSP_METRICS_FILE":      filepath.Join(metricsDir, "lsp.prom"),
+		"RDC_LSP_ERROR_REPORT_FILE": filepath.Join(errorDir, "lsp-error.json"),
+	})
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("init cleanup subprocess failed: %v\n%s", err, string(out))
+	}
+
+	initChecks := []struct {
+		path string
+		want bool
+	}{
+		{metricsStale, false},
+		{metricsActive, true},
+		{errorStale, false},
+	}
+	for _, chk := range initChecks {
+		got, err := pathExists(chk.path)
+		if err != nil || got != chk.want {
+			t.Fatalf("post-init %s: exists=%v err=%v, want %v", chk.path, got, err, chk.want)
+		}
+	}
+
+	// A failed ReadDir (e.g. non-existent dir at init()) must not permanently suppress cleanup.
+	delayedDir := filepath.Join(t.TempDir(), "created-later")
+	cleanupStaleTempFilesOnce(delayedDir)
+	if err := os.MkdirAll(delayedDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	delayedStale := filepath.Join(delayedDir, atomicTempPrefix+"delayed")
+	if err := writeFileWithModTime(delayedStale, []byte("stale"), staleTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(filepath.Join(delayedDir, "lsp.prom"), []byte("ok\n")); err != nil {
+		t.Fatalf("writeFileAtomic into delayed dir failed: %v", err)
+	}
+	if err := verifyNoTempFiles(delayedDir); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestObservabilityReadOnlyDirFallback(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root ignores 0500 directory permissions; exercised non-root by tests/test-lsp-adapter.sh")
-	}
 	dir := t.TempDir()
 	metricsPath := filepath.Join(dir, "lsp.prom")
-	if err := os.WriteFile(metricsPath, []byte("stale-before-fallback\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(metricsPath, 0644); err != nil {
-		t.Fatal(err)
-	}
-	beforeInfo, err := os.Stat(metricsPath)
+	beforeInfo, err := prepareModeFile(metricsPath, []byte("stale-before-fallback\n"), 0644)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -716,6 +866,19 @@ func TestObservabilityReadOnlyDirFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+
+	enforced, err := dirEnforcesReadOnly(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !enforced {
+		if os.Geteuid() != 0 {
+			t.Fatal("0500 directory unexpectedly permitted file creation for non-root user")
+		}
+		// Root with CAP_DAC_OVERRIDE (e.g. docker build) ignores 0500 dir mode;
+		// stub CreateTemp with EACCES so the real in-place fallback runs without skipping.
+		t.Cleanup(stubCreateTempPermissionDenied())
+	}
 
 	if err := writePrometheusMetrics(metricsPath); err != nil {
 		t.Fatalf("expected fallback write to pre-created file in read-only dir to succeed: %v", err)
