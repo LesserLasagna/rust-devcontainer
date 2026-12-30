@@ -9,8 +9,8 @@
 #      build and push REPO:VERSION and print its digest. The image holds no
 #      template file.
 #   2. This script writes REPO@DIGEST into template/.kit-image-digest and
-#      template/.devcontainer/compose.yaml.jinja, runs the self-test's core
-#      stage against that exact image, and prints the commit and the
+#      template/.devcontainer/compose.yaml.jinja, runs the self-test's core and
+#      distribution stages against that exact image, and prints the commit and the
 #      template tag `vKVER` (defaulting to `vVERSION`) to put on it.
 #      Pass --kit-version KVER for a template-only release that retains an
 #      earlier image VERSION and digest. Projects follow `vKVER`.
@@ -100,27 +100,104 @@ fi
 ref=$repo@$digest
 
 rdc_breadcrumb write-pins "image=${version} kit=${kit_version}"
-# The two pins, rewritten in place; anything else in either file is kept.
-sed -i -e "s|^version=.*|version=$version|" -e "s|^image=.*|image=$repo|" \
-  -e "s|^digest=.*|digest=$digest|" "$pins"
-if grep -q '^kit_version=' "$pins"; then
-  sed -i "s|^kit_version=.*|kit_version=$kit_version|" "$pins"
-else
-  sed -i "/^version=/a kit_version=$kit_version" "$pins"
-fi
-sed -i "s|^\(  image: \${RDC_IMAGE:-\)[^}]*}|\1$ref}|" "$compose"
-grep -qF "image: \${RDC_IMAGE:-$ref}" "$compose" || {
-  printf 'release: could not write the image line in %s\n' "$compose" >&2
-  exit 1
+# Rewrite both pin files atomically and verify all four keys plus compose.yaml.jinja.
+python3 - "$pins" "$compose" "$version" "$kit_version" "$repo" "$digest" "$ref" <<'PY'
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+
+pins_path, compose_path, version, kit_version, repo, digest, ref = sys.argv[1:8]
+pins_file = Path(pins_path)
+compose_file = Path(compose_path)
+
+
+def atomic_write(path, content):
+    mode = stat.S_IMODE(path.stat().st_mode)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+expected = {
+    "version": version,
+    "kit_version": kit_version,
+    "image": repo,
+    "digest": digest,
 }
+
+raw_pins = pins_file.read_text(encoding="utf-8").splitlines()
+has_kit_version = any(line.startswith("kit_version=") for line in raw_pins)
+seen = set()
+updated_pins = []
+for line in raw_pins:
+    if "=" in line and not line.lstrip().startswith("#"):
+        key = line.split("=", 1)[0]
+        if key in expected:
+            updated_pins.append(f"{key}={expected[key]}")
+            seen.add(key)
+            if key == "version" and not has_kit_version:
+                updated_pins.append(f"kit_version={kit_version}")
+                seen.add("kit_version")
+            continue
+    updated_pins.append(line)
+
+missing_keys = [k for k in expected if k not in seen]
+if missing_keys:
+    print(f"release: missing key(s) in {pins_path}: {', '.join(missing_keys)}", file=sys.stderr)
+    sys.exit(1)
+
+compose_text = compose_file.read_text(encoding="utf-8")
+compose_re = re.compile(r"^(  image: \$\{RDC_IMAGE:-)[^}]*\}", re.MULTILINE)
+updated_compose, count = compose_re.subn(lambda m: f"{m.group(1)}{ref}}}", compose_text, count=1)
+if count != 1:
+    print(f"release: could not locate image line in {compose_path}", file=sys.stderr)
+    sys.exit(1)
+
+atomic_write(pins_file, "\n".join(updated_pins) + "\n")
+atomic_write(compose_file, updated_compose)
+
+# Re-read both files to verify every written value on disk.
+parsed_pins = {}
+for line in pins_file.read_text(encoding="utf-8").splitlines():
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#") or "=" not in stripped:
+        continue
+    k, v = stripped.split("=", 1)
+    parsed_pins[k.strip()] = v.strip()
+
+for k, exp_val in expected.items():
+    if parsed_pins.get(k) != exp_val:
+        print(
+            f"release: verification failed for {pins_path}: {k}={parsed_pins.get(k)!r} != {exp_val!r}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+expected_compose_line = f"  image: ${{RDC_IMAGE:-{ref}}}"
+if expected_compose_line not in compose_file.read_text(encoding="utf-8").splitlines():
+    print(f"release: verification failed for image line in {compose_path}", file=sys.stderr)
+    sys.exit(1)
+PY
 rdc_log INFO release "pinned ${ref} (image ${version}, kit ${kit_version})"
 printf 'release: pinned %s (image %s, kit %s)\n' "$ref" "$version" "$kit_version"
 
 if [ "$test" = 1 ]; then
-  rdc_breadcrumb self-test "core against ${ref}"
-  rdc_log INFO release "running self-test (core) against ${ref}"
-  printf 'release: self-test (core) against %s...\n' "$ref"
-  RDC_IMAGE=$ref "$kit/tests/run.sh" core
+  rdc_breadcrumb self-test "core distribution against ${ref}"
+  rdc_log INFO release "running self-test (core distribution) against ${ref}"
+  printf 'release: self-test (core distribution) against %s...\n' "$ref"
+  RDC_IMAGE=$ref "$kit/tests/run.sh" core distribution
 fi
 
 if rdc_flag_enabled prom_metrics_export; then

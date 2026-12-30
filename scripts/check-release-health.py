@@ -1,6 +1,7 @@
 """Check kit image pin consistency, live GHCR OCI manifest availability, and GitHub publish health."""
 
 import argparse
+import base64
 from datetime import datetime, timezone
 import json
 import os
@@ -11,7 +12,7 @@ import subprocess
 import sys
 import time
 import urllib.error
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlparse
 import urllib.request
 
 from _git_checks import git_stdout, positive_int, repo_root
@@ -193,14 +194,21 @@ def _http_get_json(url, headers=None, timeout=30):
     return json.loads(raw), content_type
 
 
-def _fetch_oci_bearer_token(realm, service=None, scope=None, timeout=30):
+def _validate_https_url(url, label="OCI token realm"):
+    parsed = urlparse(url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError(f"{label} must use https: {url!r}")
+
+
+def _fetch_oci_bearer_token(realm, service=None, scope=None, timeout=30, headers=None):
+    _validate_https_url(realm)
     params = {}
     if service:
         params["service"] = service
     if scope:
         params["scope"] = scope
     token_url = f"{realm}?{urlencode(params)}" if params else realm
-    payload, _ = _http_get_json(token_url, timeout=timeout)
+    payload, _ = _http_get_json(token_url, headers=headers, timeout=timeout)
     if not isinstance(payload, dict):
         raise ValueError("OCI token endpoint returned non-object JSON")
     token = payload.get("token") or payload.get("access_token") or ""
@@ -209,18 +217,37 @@ def _fetch_oci_bearer_token(realm, service=None, scope=None, timeout=30):
     return token
 
 
+def _fetch_ghcr_bearer_token(repo, timeout=30):
+    scope = f"repository:{repo}:pull"
+    gh_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if gh_token:
+        basic = base64.b64encode(f"token:{gh_token}".encode("utf-8")).decode("ascii")
+        try:
+            return _fetch_oci_bearer_token(
+                "https://ghcr.io/token",
+                service="ghcr.io",
+                scope=scope,
+                timeout=timeout,
+                headers={"Authorization": f"Basic {basic}"},
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (401, 403):
+                raise
+    return _fetch_oci_bearer_token(
+        "https://ghcr.io/token",
+        service="ghcr.io",
+        scope=scope,
+        timeout=timeout,
+    )
+
+
 def _fetch_oci_manifest_http(reference, timeout=30):
     registry, repo, digest = parse_image_reference(reference)
     manifest_url = f"https://{registry}/v2/{quote(repo, safe='/')}/manifests/{digest}"
     headers = {"Accept": OCI_ACCEPT_HEADER}
 
     if registry == "ghcr.io":
-        token = _fetch_oci_bearer_token(
-            "https://ghcr.io/token",
-            service="ghcr.io",
-            scope=f"repository:{repo}:pull",
-            timeout=timeout,
-        )
+        token = _fetch_ghcr_bearer_token(repo, timeout=timeout)
         headers["Authorization"] = f"Bearer {token}"
         return _http_get_json(manifest_url, headers=headers, timeout=timeout)
 
@@ -378,14 +405,22 @@ def detect_repo(root, explicit):
     return match.group(1) if match else ""
 
 
+RATE_LIMIT_MARKERS = (
+    "rate limit",
+    "secondary rate limit",
+    "abuse detection",
+)
+
+
 class GitHubAPIError(RuntimeError):
     """Error raised when a GitHub API lookup fails."""
 
-    def __init__(self, endpoint, detail, status_code=None):
+    def __init__(self, endpoint, detail, status_code=None, headers=None):
         super().__init__(f"gh api {endpoint} failed: {detail}")
         self.endpoint = endpoint
         self.detail = detail
         self.status_code = status_code
+        self.headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
 
 
 def _extract_http_status(stdout, stderr):
@@ -416,7 +451,8 @@ def gh_api_json(endpoint):
             timeout=30,
         )
         if proc.returncode != 0:
-            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            parts = [part for part in (proc.stderr.strip(), proc.stdout.strip()) if part]
+            detail = " | ".join(parts) if parts else f"exit {proc.returncode}"
             status_code = _extract_http_status(proc.stdout, proc.stderr)
             raise GitHubAPIError(endpoint, detail, status_code=status_code)
         return json.loads(proc.stdout)
@@ -436,14 +472,37 @@ def gh_api_json(endpoint):
         except OSError:
             body = ""
         detail = f"HTTP {exc.code} {exc.reason}" + (f": {body}" if body else "")
-        raise GitHubAPIError(endpoint, detail, status_code=exc.code) from exc
+        resp_headers = dict(exc.headers.items()) if exc.headers else None
+        raise GitHubAPIError(endpoint, detail, status_code=exc.code, headers=resp_headers) from exc
+
+
+def _headers_indicate_rate_limit(headers):
+    if not headers:
+        return False
+    lowered = {str(k).lower(): str(v).strip() for k, v in headers.items()}
+    return lowered.get("x-ratelimit-remaining") == "0" or "retry-after" in lowered
+
+
+def _text_indicates_rate_limit(text):
+    lower = (text or "").lower()
+    return any(marker in lower for marker in RATE_LIMIT_MARKERS)
 
 
 def _is_github_rate_limit(exc):
     if isinstance(exc, GitHubAPIError):
-        return exc.status_code == 403
+        if exc.status_code == 429:
+            return True
+        if exc.status_code != 403:
+            return False
+        return _headers_indicate_rate_limit(exc.headers) or _text_indicates_rate_limit(exc.detail)
     if isinstance(exc, urllib.error.HTTPError):
-        return exc.code == 403
+        if exc.code == 429:
+            return True
+        if exc.code != 403:
+            return False
+        if _headers_indicate_rate_limit(exc.headers):
+            return True
+        return _text_indicates_rate_limit(str(exc.reason))
     return False
 
 
@@ -473,28 +532,62 @@ def check_github_release(repo, image_version, kit_version=None):
         return {"ok": False, "status": "failed", "errors": ["could not determine GitHub repository"]}
 
     effective_kit = kit_version or image_version
+    expected_image_tag = f"image-v{image_version}" if image_version else ""
     errors = []
     warnings = []
     publish_info = {}
     try:
-        runs_data = gh_api_json(f"repos/{repo}/actions/workflows/publish.yml/runs?per_page=1")
-        runs = runs_data.get("workflow_runs") or []
-        if not runs:
-            errors.append("no publish.yml workflow runs found")
+        if expected_image_tag:
+            runs_endpoint = (
+                f"repos/{repo}/actions/workflows/publish.yml/runs"
+                f"?branch={quote(expected_image_tag, safe='')}&per_page=10"
+            )
         else:
-            latest = runs[0]
+            runs_endpoint = f"repos/{repo}/actions/workflows/publish.yml/runs?per_page=10"
+        runs_data = gh_api_json(runs_endpoint)
+        runs = runs_data.get("workflow_runs") or []
+        if expected_image_tag:
+            matching_runs = [
+                run for run in runs if isinstance(run, dict) and run.get("head_branch") == expected_image_tag
+            ]
+        else:
+            matching_runs = [run for run in runs if isinstance(run, dict)]
+
+        if not matching_runs:
+            if expected_image_tag:
+                errors.append(f"no publish.yml workflow runs found for tag {expected_image_tag!r}")
+            else:
+                errors.append("no publish.yml workflow runs found")
+        else:
+            successful_run = next(
+                (
+                    run
+                    for run in matching_runs
+                    if run.get("status") == "completed" and run.get("conclusion") == "success"
+                ),
+                None,
+            )
+            selected = successful_run or matching_runs[0]
             publish_info = {
-                "id": latest.get("id"),
-                "status": latest.get("status"),
-                "conclusion": latest.get("conclusion"),
-                "head_branch": latest.get("head_branch"),
-                "created_at": latest.get("created_at"),
-                "html_url": latest.get("html_url"),
+                "id": selected.get("id"),
+                "status": selected.get("status"),
+                "conclusion": selected.get("conclusion"),
+                "head_branch": selected.get("head_branch"),
+                "created_at": selected.get("created_at"),
+                "html_url": selected.get("html_url"),
             }
-            if latest.get("status") == "completed" and latest.get("conclusion") != "success":
-                errors.append(
-                    f"latest publish.yml run #{latest.get('id')} concluded with {latest.get('conclusion')!r}"
-                )
+            if successful_run is None:
+                target = expected_image_tag or "release"
+                if selected.get("status") != "completed":
+                    errors.append(
+                        f"publish.yml run #{selected.get('id')} for {target!r} "
+                        f"is {selected.get('status')!r}, not completed successfully"
+                    )
+                else:
+                    errors.append(
+                        f"publish.yml run #{selected.get('id')} for {target!r} "
+                        f"concluded with {selected.get('conclusion')!r}"
+                    )
     except (
         OSError,
         RuntimeError,

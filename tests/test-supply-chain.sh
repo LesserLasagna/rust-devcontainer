@@ -225,4 +225,117 @@ assert oci["has_provenance"] is False, oci
 assert oci["has_sbom"] is False, oci
 PY
 
+# 5. Regression tests: layer_fetch_errors fails --verify without --require-sbom,
+#    unverified attestation manifests fail, non-HTTPS bearer realms are rejected,
+#    and gh attestation 404 attaches explanatory BuildKit note.
+python3 - "$tool" "$tmp/index-with-att.json" "$att_digest" "$img_digest" <<'PY'
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import subprocess
+import sys
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+tool_path, index_path, att_digest, img_digest = sys.argv[1:5]
+loader = importlib.machinery.SourceFileLoader("verify_image_attestation", tool_path)
+spec = importlib.util.spec_from_loader(loader.name, loader)
+via = importlib.util.module_from_spec(spec)
+loader.exec_module(via)
+
+index_doc = json.loads(Path(index_path).read_text(encoding="utf-8"))
+ref = f"ghcr.io/example/demo@{img_digest}"
+
+
+class FakeResp:
+    def __init__(self, payload, content_type="application/vnd.oci.image.index.v1+json"):
+        self._data = json.dumps(payload).encode("utf-8")
+        self.headers = {"Content-Type": content_type}
+
+    def read(self):
+        return self._data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+# 5a. layer_fetch_errors causes --verify to fail even without --require-sbom
+def fake_urlopen_layer_err(req, timeout=30):
+    if req.full_url.startswith("https://ghcr.io/token?"):
+        return FakeResp({"token": "tok-1"}, content_type="application/json")
+    if req.full_url.endswith(f"/manifests/{img_digest}"):
+        return FakeResp(index_doc)
+    if req.full_url.endswith(f"/manifests/{att_digest}"):
+        raise urllib.error.HTTPError(req.full_url, 500, "Internal Server Error", {}, io.BytesIO(b""))
+    raise AssertionError(f"unexpected URL: {req.full_url}")
+
+
+buf = io.StringIO()
+with mock.patch.object(via.urllib.request, "urlopen", side_effect=fake_urlopen_layer_err), contextlib.redirect_stdout(buf):
+    rc = via.main(["--verify", "--image", ref, "--json"])
+
+assert rc == 1, f"expected exit 1 on layer_fetch_errors, got {rc}"
+report = json.loads(buf.getvalue())
+assert report["ok"] is False, report
+assert report["oci"]["has_attestation_manifest"] is True, report
+assert report["oci"].get("layer_fetch_errors"), report
+
+# 5b. Attestation manifest with no verified provenance/SBOM layers fails --verify
+def fake_urlopen_empty_att(req, timeout=30):
+    if req.full_url.startswith("https://ghcr.io/token?"):
+        return FakeResp({"token": "tok-2"}, content_type="application/json")
+    if req.full_url.endswith(f"/manifests/{img_digest}"):
+        return FakeResp(index_doc)
+    if req.full_url.endswith(f"/manifests/{att_digest}"):
+        return FakeResp({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json", "layers": []})
+    raise AssertionError(f"unexpected URL: {req.full_url}")
+
+
+buf_empty = io.StringIO()
+with mock.patch.object(via.urllib.request, "urlopen", side_effect=fake_urlopen_empty_att), contextlib.redirect_stdout(buf_empty):
+    rc_empty = via.main(["--verify", "--image", ref, "--json"])
+
+assert rc_empty == 1, f"expected exit 1 when no provenance/SBOM predicate verified, got {rc_empty}"
+report_empty = json.loads(buf_empty.getvalue())
+assert report_empty["ok"] is False, report_empty
+
+# 5c. Non-HTTPS WWW-Authenticate realm URLs are rejected before calling urlopen
+for bad_realm in ("http://evil.example/token", "file:///etc/passwd", "ftp://evil.example/token"):
+    called_urls = []
+
+    def fake_urlopen_bad_realm(req, timeout=30, realm=bad_realm, seen=called_urls):
+        seen.append(req.full_url)
+        if req.full_url.startswith("https://registry.example/v2/"):
+            headers = {"WWW-Authenticate": f'Bearer realm="{realm}",service="registry.example"'}
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", headers, io.BytesIO(b""))
+        raise AssertionError(f"token realm should have been rejected before urlopen: {req.full_url}")
+
+    with mock.patch.object(via.urllib.request, "urlopen", side_effect=fake_urlopen_bad_realm):
+        try:
+            via.fetch_oci_manifest("registry.example", "example/demo", img_digest)
+        except ValueError as exc:
+            assert "https" in str(exc).lower(), str(exc)
+        else:
+            raise AssertionError(f"expected ValueError for non-HTTPS realm {bad_realm!r}")
+    assert len(called_urls) == 1, called_urls
+
+# 5d. gh attestation verify 404 attaches BuildKit vs GitHub Artifact Attestations note
+fake_proc = subprocess.CompletedProcess(
+    args=["gh"], returncode=1, stdout="", stderr="HTTP 404: no attestations found for subject"
+)
+with mock.patch.object(via.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(
+    via.subprocess, "run", return_value=fake_proc
+):
+    gh_res = via.run_gh_attestation_verify(via.split_image_ref(ref))
+
+assert gh_res["ok"] is False, gh_res
+assert "BuildKit" in gh_res.get("note", ""), gh_res
+PY
+
 printf 'PASS: supply-chain attestation verification CLI and OCI parser verified\n'

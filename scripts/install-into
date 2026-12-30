@@ -74,6 +74,14 @@ PY
       sed -n '2,18p' "$0"
       exit 0
       ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      printf 'install-into: unknown option: %s\n' "$1" >&2
+      exit 2
+      ;;
     *) break ;;
   esac
 done
@@ -81,8 +89,8 @@ done
   printf 'usage: scripts/install-into [--name NAME] [--vcs-ref REF] [--channel CHANNEL] [-d KEY=VALUE]... TARGET_DIR\n' >&2
   exit 2
 }
-mkdir -p "$1"
-target=$(cd "$1" && pwd)
+mkdir -p -- "$1"
+target=$(cd -- "$1" && pwd)
 case "$target/" in
   "$kit"/*)
     printf 'install-into: refusing to install the kit inside itself\n' >&2
@@ -113,7 +121,19 @@ docker run --rm -u "$(id -u):$(id -g)" --network none \
   -v "$kit:$kit:ro" -v "$target:$target" -w "$target" "$image" \
   copy --defaults --skip '**' --data "project_name=$name" "${args[@]}" "$kit" "$target" 2>&1 \
   | tee "$log" || status=$?
-[ "$status" -eq 0 ] || exit "$status"
+if [ "$status" -ne 0 ]; then
+  if rdc_flag_enabled contextual_error_reports; then
+    rdc_capture_error install-into "$status" "copier copy failed (exit ${status}) for target=${target}"
+  else
+    rdc_log ERROR install-into "copier copy failed (exit ${status}) for target=${target}"
+  fi
+  if rdc_flag_enabled prom_metrics_export; then
+    rdc_metric_emit rdc_install_into_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Wall-clock duration of scripts/install-into in seconds"
+    rdc_metric_emit rdc_install_into_status gauge "$status" "Exit status of scripts/install-into (0=ok, 3=conflicts, other=error)"
+  fi
+  rdc_track_event install-into kit_install_failed "project=${name}" "status=${status}"
+  exit "$status"
+fi
 mapfile -t conflicts < <(sed 's/\x1b\[[0-9;]*m//g' "$log" | awk '$1 == "conflict" { print $2 }')
 if [ "${#conflicts[@]}" -gt 0 ]; then
   rdc_log WARN install-into "${#conflicts[@]} existing file(s) differ and were left as they are"
@@ -124,6 +144,7 @@ if [ "${#conflicts[@]}" -gt 0 ]; then
     rdc_metric_emit rdc_install_into_duration_seconds gauge "$(( $(date +%s) - start_ts ))" "Wall-clock duration of scripts/install-into in seconds"
     rdc_metric_emit rdc_install_into_status gauge 3 "Exit status of scripts/install-into (0=ok, 3=conflicts)"
   fi
+  rdc_track_event install-into kit_installed_with_conflicts "project=${name}" "conflicts=${#conflicts[@]}" status=3
   exit 3
 fi
 if rdc_flag_enabled prom_metrics_export; then

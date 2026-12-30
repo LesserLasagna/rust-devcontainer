@@ -54,7 +54,24 @@ rdc_retry_with_breaker() {
   local base_delay=${RDC_RETRY_BASE_DELAY:-1}
   local max_delay=${RDC_RETRY_MAX_DELAY:-8}
   local threshold=${RDC_BREAKER_THRESHOLD:-3}
-  local failures attempt=1 rc=0 delay
+  local failures attempt=1 rc=1 delay
+
+  if ! [[ "$max_attempts" =~ ^[1-9][0-9]*$ ]]; then
+    _rdc_retry_log ERROR "$component" "invalid RDC_RETRY_MAX=${max_attempts} (must be an integer >= 1)"
+    return 2
+  fi
+  if ! [[ "$base_delay" =~ ^[0-9]+$ ]]; then
+    _rdc_retry_log ERROR "$component" "invalid RDC_RETRY_BASE_DELAY=${base_delay} (must be an integer >= 0)"
+    return 2
+  fi
+  if ! [[ "$max_delay" =~ ^[0-9]+$ ]]; then
+    _rdc_retry_log ERROR "$component" "invalid RDC_RETRY_MAX_DELAY=${max_delay} (must be an integer >= 0)"
+    return 2
+  fi
+  if ! [[ "$threshold" =~ ^[1-9][0-9]*$ ]]; then
+    _rdc_retry_log ERROR "$component" "invalid RDC_BREAKER_THRESHOLD=${threshold} (must be an integer >= 1)"
+    return 2
+  fi
 
   failures=$(_rdc_breaker_read)
   if [ "$failures" -ge "$threshold" ]; then

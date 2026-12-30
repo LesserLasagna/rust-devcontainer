@@ -355,7 +355,27 @@ def _http_json_get(url, headers=None, timeout=30):
     return json.loads(body), ctype
 
 
+def _validate_https_realm(realm):
+    parsed = urlparse(realm)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError(f"registry token realm must use https: {realm!r}")
+    return parsed
+
+
+def evaluate_oci_verification(oci, require_sbom=False):
+    if not oci.get("has_attestation_manifest"):
+        return False
+    if oci.get("layer_fetch_errors"):
+        return False
+    if not (oci.get("has_provenance") or oci.get("has_sbom")):
+        return False
+    if require_sbom and not oci.get("has_sbom"):
+        return False
+    return True
+
+
 def _obtain_registry_token(realm, service, scope, timeout=30):
+    parsed_realm = _validate_https_realm(realm)
     query = {}
     if service:
         query["service"] = service
@@ -364,7 +384,6 @@ def _obtain_registry_token(realm, service, scope, timeout=30):
     token_url = f"{realm}?{urlencode(query)}" if query else realm
 
     headers = {}
-    parsed_realm = urlparse(realm)
     gh_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
     if gh_token and parsed_realm.scheme == "https" and parsed_realm.hostname == "ghcr.io":
         basic = base64.b64encode(f"token:{gh_token}".encode("utf-8")).decode("ascii")
@@ -487,14 +506,25 @@ def run_gh_attestation_verify(target, timeout=60):
             "command": " ".join(cmd),
             "error": str(exc),
         }
-    return {
+    stdout = proc.stdout.strip()
+    stderr = proc.stderr.strip()
+    result = {
         "executed": True,
         "ok": proc.returncode == 0,
         "returncode": proc.returncode,
         "command": " ".join(cmd),
-        "stdout": proc.stdout.strip(),
-        "stderr": proc.stderr.strip(),
+        "stdout": stdout,
+        "stderr": stderr,
     }
+    if proc.returncode != 0:
+        combined = f"{stderr}\n{stdout}".lower()
+        if any(marker in combined for marker in ("no attestations found", "404", "not found")):
+            result["note"] = (
+                "BuildKit publishes OCI attestation manifests inside the registry image index "
+                "(verified by --verify); gh attestation verify queries GitHub Artifact "
+                "Attestations separately."
+            )
+    return result
 
 
 def format_text_report(report):
@@ -541,6 +571,10 @@ def format_text_report(report):
         if oci["sbom"]:
             fmts = sorted({s["format"] or s["predicate_type"] for s in oci["sbom"]})
             lines.append(f"    Formats:             {', '.join(fmts)}")
+        if oci.get("layer_fetch_errors"):
+            lines.append("  Layer fetch errors:")
+            for err in oci["layer_fetch_errors"]:
+                lines.append(f"    - {err}")
 
     if report.get("error"):
         lines.append("")
@@ -556,6 +590,8 @@ def format_text_report(report):
             lines.append(f"  Error:   {gh_res['error']}")
         elif gh_res.get("stderr") and not gh_res.get("ok"):
             lines.append(f"  Stderr:  {gh_res['stderr']}")
+        if gh_res.get("note"):
+            lines.append(f"  Note:    {gh_res['note']}")
 
     lines.append("")
     lines.append(f"Result: {'OK' if report['ok'] else 'FAILED'}")
@@ -656,7 +692,7 @@ def main(argv=None):
             dig, path = pair.split("=", 1)
             att_map[dig] = json.loads(Path(path).read_text(encoding="utf-8"))
         oci = analyze_oci_index(index_doc, attestation_manifests=att_map)
-        ok = oci["has_attestation_manifest"] and (not args.require_sbom or oci["has_sbom"])
+        ok = evaluate_oci_verification(oci, require_sbom=args.require_sbom)
         report = {
             "mode": "inspect-local",
             "ok": ok,
@@ -698,7 +734,7 @@ def main(argv=None):
             print(format_text_report(report), file=sys.stderr)
         return 1
 
-    ok = oci["has_attestation_manifest"] and (not args.require_sbom or oci["has_sbom"])
+    ok = evaluate_oci_verification(oci, require_sbom=args.require_sbom)
     if args.gh_attestation:
         gh_res = run_gh_attestation_verify(target)
         report["gh_attestation"] = gh_res

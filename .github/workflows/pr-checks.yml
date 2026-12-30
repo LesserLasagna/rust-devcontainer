@@ -3,6 +3,10 @@ name: PR checks
 on:
   pull_request:
 
+concurrency:
+  group: pr-checks-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -27,8 +31,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/copier-deps-cache
+          key: copier-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/copier/Dockerfile') }}
       - name: Render and check a disposable project
         shell: bash
+        env:
+          COPIER_DEPS_CACHE_DIR: ${{ runner.temp }}/copier-deps-cache
         run: python3 scripts/track-build-perf.py --name copier-render --budget-seconds 180 -- tests/render.sh
 
   workflow-lint:
@@ -61,5 +71,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/go-mod-cache
+            ${{ runner.temp }}/go-build-cache
+          key: lsp-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('image/Dockerfile', 'image/patches/**') }}
+          restore-keys: |
+            lsp-go-${{ runner.os }}-${{ runner.arch }}-
       - name: Run patched Go LSP adapter unit tests
-        run: RDC_REPORT_DIR=.reports python3 scripts/track-build-perf.py --name image-unit-tests --budget-seconds 300 -- tests/test-lsp-adapter.sh
+        shell: bash
+        env:
+          GOMODCACHE: ${{ runner.temp }}/go-mod-cache
+          GOCACHE: ${{ runner.temp }}/go-build-cache
+        run: |
+          mkdir -p "$GOMODCACHE" "$GOCACHE"
+          RDC_REPORT_DIR=.reports python3 scripts/track-build-perf.py --name image-unit-tests --budget-seconds 300 -- tests/test-lsp-adapter.sh

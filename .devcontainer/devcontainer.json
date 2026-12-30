@@ -2,7 +2,10 @@
   "name": "rust-devcontainer-maintainer",
   "build": {
     "dockerfile": "Dockerfile",
-    "context": "."
+    "context": ".",
+    "args": {
+      "DOCKER_GID": "${localEnv:DOCKER_GID:999}"
+    }
   },
   "workspaceFolder": "/workspace",
   "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind",
@@ -12,6 +15,7 @@
   "mounts": [
     "source=/var/run/docker.sock,target=/var/run/docker.sock,type=bind"
   ],
+  "onCreateCommand": "sudo /usr/local/sbin/sync-docker-gid",
   "postCreateCommand": "python3 scripts/check-agents.py",
   "customizations": {
     "vscode": {

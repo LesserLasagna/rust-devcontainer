@@ -10,57 +10,9 @@ set -euo pipefail
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 
-python3 scripts/check-agents.py
+# Inspect staged Git index entries first so unstaged working-tree edits cannot mask them.
 python3 scripts/check-large-files.py --staged
 python3 scripts/check-debt-markers.py --staged
-python3 scripts/check-duplicates.py
-python3 scripts/check-test-conventions.py
-python3 scripts/check-image-deps.py
-python3 scripts/check-image-quality.py
-python3 scripts/check-feature-flags.py
-python3 scripts/check-factory-spec.py
-scripts/test-build-wiki
 
-staged=()
-while IFS= read -r -d '' file; do
-  staged+=("$file")
-done < <(git diff --cached --name-only -z --diff-filter=ACMR)
-
-if (( ${#staged[@]} == 0 )); then
-  exit 0
-fi
-
-scripts=()
-for file in "${staged[@]}"; do
-  stage_entry=""
-  IFS= read -r -d '' stage_entry < <(git ls-files -z --stage -- "$file") || true
-  mode=${stage_entry%% *}
-  if [[ "$mode" != 100644 && "$mode" != 100755 ]]; then
-    continue
-  fi
-  if [[ "$file" == *.sh ]]; then
-    scripts+=("$file")
-    continue
-  fi
-  first=""
-  IFS= read -r first < <(git cat-file -p ":0:$file") || true
-  case "$first" in
-    '#!/usr/bin/env bash'|'#!/bin/bash'|'#!/usr/bin/env sh'|'#!/bin/sh'|'#!/usr/bin/env bash '*|'#!/bin/bash '*|'#!/usr/bin/env sh '*|'#!/bin/sh '*)
-      scripts+=("$file")
-      ;;
-  esac
-done
-
-if (( ${#scripts[@]} == 0 )); then
-  exit 0
-fi
-
-if ! command -v shellcheck >/dev/null 2>&1; then
-  printf 'pre-commit: shellcheck not found on host; skipping staged shell script lint (%d file(s))\n' "${#scripts[@]}" >&2
-  exit 0
-fi
-
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/rdc-pre-commit.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
-git checkout-index --all --prefix="$tmp/"
-(cd "$tmp" && shellcheck -x -- "${scripts[@]}")
+# Run the full tracked PR validation suite so local pre-commit checks stay aligned with CI.
+scripts/run-pr-checks.sh

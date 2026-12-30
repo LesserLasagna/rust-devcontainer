@@ -29,6 +29,21 @@ rdc_json_escape() {
   s=${s//$'\t'/\\t}
   s=${s//$'\r'/\\r}
   s=${s//$'\n'/\\n}
+  if [[ "$s" == *[[:cntrl:]]* ]]; then
+    local LC_ALL=C
+    local out="" i len=${#s} ch code
+    for ((i = 0; i < len; i++)); do
+      ch=${s:i:1}
+      if [[ "$ch" == [[:cntrl:]] ]]; then
+        printf -v code '%d' "'$ch"
+        if [ "$code" -lt 32 ]; then
+          printf -v ch '\\u%04x' "$code"
+        fi
+      fi
+      out+=$ch
+    done
+    s=$out
+  fi
   printf '%s' "$s"
 }
 

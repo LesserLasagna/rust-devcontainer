@@ -6,11 +6,16 @@ compute:
   sizing: standard
 
 environment:
-  # Matches .devcontainer/Dockerfile; Rust toolchain and Copier run inside containers
-  # via Docker Engine and the Compose plugin rather than host installations.
+  # Base image matches .devcontainer/Dockerfile. Setup installs the maintainer
+  # CLI tools (Docker CLI, Compose plugin, Python 3, ShellCheck, just) on top of
+  # bare debian:bookworm-slim before running verification commands.
   containerImage: debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 setup:
+  - if ! (command -v python3 >/dev/null 2>&1 && command -v git >/dev/null 2>&1 && command -v shellcheck >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 && command -v curl >/dev/null 2>&1); then apt-get update && apt-get install -y --no-install-recommends bash ca-certificates curl gh git gnupg jq python3 ripgrep shellcheck && rm -rf /var/lib/apt/lists/*; fi
+  - if ! (command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1); then set -eu; install -m 0755 -d /etc/apt/keyrings; curl -fsSL --proto '=https' --tlsv1.2 https://download.docker.com/linux/debian/gpg -o /tmp/docker.asc; test "$(gpg --show-keys --with-colons /tmp/docker.asc | awk -F':' '$1 == "fpr" {print $10; exit}')" = 9DC858229FC7DD38854AE2D88D81803C0EBFCD88; gpg --dearmor --output /etc/apt/keyrings/docker.gpg /tmp/docker.asc; chmod a+r /etc/apt/keyrings/docker.gpg; rm -f /tmp/docker.asc; printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian bookworm stable\n' "$(dpkg --print-architecture)" > /etc/apt/sources.list.d/docker.list; apt-get update; apt-get install -y --no-install-recommends docker-ce-cli docker-compose-plugin; rm -rf /var/lib/apt/lists/*; fi
+  - if ! command -v just >/dev/null 2>&1; then set -eu; tmp=$(mktemp -d); curl -fsSL --proto '=https' --tlsv1.2 https://github.com/casey/just/releases/download/1.60.0/just-1.60.0-x86_64-unknown-linux-musl.tar.gz -o "$tmp/just.tar.gz"; printf 'c8f0c3c43a4ad4061857a491dce23427f2828f24cff2ebb6dd8d8024ba79a131  %s\n' "$tmp/just.tar.gz" | sha256sum --check --strict -; tar -xzf "$tmp/just.tar.gz" -C "$tmp" just; install -m 0755 "$tmp/just" /usr/local/bin/just; rm -rf "$tmp"; fi
   - docker version
   - docker compose version
+  - just --version
   - python3 scripts/check-agents.py

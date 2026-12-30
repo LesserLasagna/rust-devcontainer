@@ -1,0 +1,504 @@
+#!/usr/bin/env bash
+# Regression tests for #116 (check-release-health.py, manage-alert-issue.py),
+# #118 (install-into, release, scripts/lib/retry.sh, scripts/lib/log.sh), and P1-1.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/rdc-release-tests.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+# 1. #116: check-release-health.py (tag scoping, in-progress fail, 403 rate-limit vs auth,
+#    GHCR Basic auth + anonymous fallback, HTTPS realm validation)
+python3 - "$root/scripts" <<'PY'
+import base64
+import importlib.util
+import io
+import json
+import os
+import sys
+import urllib.error
+from unittest import mock
+
+scripts_dir = sys.argv[1]
+sys.path.insert(0, scripts_dir)
+spec = importlib.util.spec_from_file_location(
+    "check_release_health", f"{scripts_dir}/check-release-health.py"
+)
+crh = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(crh)
+
+
+class FakeResp:
+    def __init__(self, payload, content_type="application/json"):
+        self._body = json.dumps(payload).encode("utf-8")
+        self.headers = {"Content-Type": content_type}
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+# 1a. Unrelated failed tag is ignored when pinned tag has a completed/success run
+seen_endpoints = []
+
+
+def fake_gh_scoped(endpoint):
+    seen_endpoints.append(endpoint)
+    if "workflows/publish.yml/runs" in endpoint:
+        return {
+            "workflow_runs": [
+                {"id": 99, "status": "completed", "conclusion": "failure", "head_branch": "image-v9.9.9"},
+                {"id": 42, "status": "completed", "conclusion": "success", "head_branch": "image-v1.0.0"},
+            ]
+        }
+    if endpoint.endswith("/v1.0.0"):
+        return {"ref": "refs/tags/v1.0.0"}
+    return {"ref": "refs/tags/image-v1.0.0"}
+
+
+with mock.patch.object(crh, "gh_api_json", side_effect=fake_gh_scoped):
+    res = crh.check_github_release("owner/repo", "1.0.0", "1.0.0")
+
+assert res["ok"] is True and res["status"] == "ok", res
+assert res["latest_publish_run"]["id"] == 42, res
+assert any("branch=image-v1.0.0" in ep for ep in seen_endpoints), seen_endpoints
+
+# 1b. No matching run for pinned tag fails
+def fake_gh_wrong_tag(endpoint):
+    if "workflows/publish.yml/runs" in endpoint:
+        return {
+            "workflow_runs": [
+                {"id": 100, "status": "completed", "conclusion": "success", "head_branch": "image-v0.9.0"}
+            ]
+        }
+    return {"ref": f"refs/tags/{endpoint.rsplit('/', 1)[-1]}"}
+
+
+with mock.patch.object(crh, "gh_api_json", side_effect=fake_gh_wrong_tag):
+    res_wrong = crh.check_github_release("owner/repo", "1.0.0", "1.0.0")
+
+assert res_wrong["ok"] is False and res_wrong["status"] == "failed", res_wrong
+assert any("image-v1.0.0" in err for err in res_wrong["errors"]), res_wrong
+
+# 1c. In-progress or queued publish.yml run for pinned tag fails
+for pending_status in ("in_progress", "queued"):
+    def fake_gh_pending(endpoint, st=pending_status):
+        if "workflows/publish.yml/runs" in endpoint:
+            return {
+                "workflow_runs": [
+                    {"id": 77, "status": st, "conclusion": None, "head_branch": "image-v1.0.0"}
+                ]
+            }
+        return {"ref": f"refs/tags/{endpoint.rsplit('/', 1)[-1]}"}
+
+    with mock.patch.object(crh, "gh_api_json", side_effect=fake_gh_pending):
+        res_pending = crh.check_github_release("owner/repo", "1.0.0", "1.0.0")
+
+    assert res_pending["ok"] is False and res_pending["status"] == "failed", res_pending
+    assert any(pending_status in err for err in res_pending["errors"]), res_pending
+
+# 1d. HTTP 403 permission error fails instead of degrading; rate-limit header degrades
+def fake_gh_403_perm(endpoint):
+    raise crh.GitHubAPIError(
+        endpoint,
+        "HTTP 403 Forbidden: Resource not accessible by integration",
+        status_code=403,
+        headers={"X-RateLimit-Remaining": "4999"},
+    )
+
+
+with mock.patch.object(crh, "gh_api_json", side_effect=fake_gh_403_perm):
+    res_perm = crh.check_github_release("owner/repo", "1.0.0", "1.0.0")
+
+assert res_perm["ok"] is False and res_perm["status"] == "failed", res_perm
+assert not res_perm.get("warnings"), res_perm
+assert len(res_perm["errors"]) == 3, res_perm
+
+
+def fake_gh_403_hdr_rl(endpoint):
+    raise crh.GitHubAPIError(
+        endpoint,
+        "HTTP 403 Forbidden",
+        status_code=403,
+        headers={"X-RateLimit-Remaining": "0"},
+    )
+
+
+with mock.patch.object(crh, "gh_api_json", side_effect=fake_gh_403_hdr_rl):
+    res_hdr_rl = crh.check_github_release("owner/repo", "1.0.0", "1.0.0")
+
+assert res_hdr_rl["ok"] is True and res_hdr_rl["status"] == "degraded", res_hdr_rl
+assert len(res_hdr_rl.get("warnings") or []) == 3, res_hdr_rl
+
+http_perm = urllib.error.HTTPError(
+    "https://api.github.com/x", 403, "Forbidden", {"X-RateLimit-Remaining": "100"}, io.BytesIO(b"")
+)
+http_rl = urllib.error.HTTPError(
+    "https://api.github.com/x", 403, "Forbidden", {"X-RateLimit-Remaining": "0"}, io.BytesIO(b"")
+)
+assert crh._is_github_rate_limit(http_perm) is False
+assert crh._is_github_rate_limit(http_rl) is True
+
+# 1e. GHCR Basic auth uses GH_TOKEN and falls back anonymously on 401/403
+digest = "sha256:" + "a" * 64
+ref = f"ghcr.io/owner/repo@{digest}"
+auth_headers_seen = []
+
+
+def fake_urlopen_ghcr_fallback(req, timeout=30):
+    if req.full_url.startswith("https://ghcr.io/token?"):
+        auth = req.get_header("Authorization")
+        auth_headers_seen.append(auth)
+        if auth:
+            raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b""))
+        return FakeResp({"token": "anon-tok"})
+    assert req.get_header("Authorization") == "Bearer anon-tok"
+    return FakeResp(
+        {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": []},
+        content_type="application/vnd.oci.image.index.v1+json",
+    )
+
+
+expected_basic = "Basic " + base64.b64encode(b"token:gh-secret-test").decode("ascii")
+with mock.patch.dict(os.environ, {"GH_TOKEN": "gh-secret-test"}, clear=False), mock.patch.object(
+    crh.urllib.request, "urlopen", side_effect=fake_urlopen_ghcr_fallback
+):
+    data, _ = crh._fetch_oci_manifest_http(ref)
+
+assert isinstance(data, dict)
+assert auth_headers_seen == [expected_basic, None], auth_headers_seen
+
+# 1f. Non-HTTPS WWW-Authenticate realm is rejected before urlopen
+for bad_realm in ("http://evil.example/token", "file:///etc/passwd"):
+    calls = []
+
+    def fake_urlopen_non_https(req, timeout=30, realm=bad_realm, seen=calls):
+        seen.append(req.full_url)
+        if req.full_url.startswith("https://registry.example/v2/"):
+            headers = {"WWW-Authenticate": f'Bearer realm="{realm}",service="registry.example"'}
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", headers, io.BytesIO(b""))
+        raise AssertionError(f"non-HTTPS realm was fetched: {req.full_url}")
+
+    with mock.patch.object(crh.urllib.request, "urlopen", side_effect=fake_urlopen_non_https):
+        try:
+            crh._fetch_oci_manifest_http(f"registry.example/owner/repo@{digest}")
+        except ValueError as exc:
+            assert "https" in str(exc).lower(), str(exc)
+        else:
+            raise AssertionError(f"expected ValueError for realm {bad_realm!r}")
+    assert len(calls) == 1, calls
+PY
+
+# 2. #116: manage-alert-issue.py (open-issue pagination without label filter, dynamic code fences)
+python3 - "$root/scripts" <<'PY'
+import importlib.util
+import sys
+from unittest import mock
+
+scripts_dir = sys.argv[1]
+sys.path.insert(0, scripts_dir)
+spec = importlib.util.spec_from_file_location(
+    "manage_alert_issue", f"{scripts_dir}/manage-alert-issue.py"
+)
+mai = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mai)
+
+# 2a. Pagination finds relabeled open alert on page 2 and never filters by labels=
+marker = mai.marker_for("release-health-check")
+requested_endpoints = []
+
+
+def fake_gh_api(method, endpoint, payload=None):
+    assert method == "GET", method
+    assert "labels=" not in endpoint, f"must not filter by labels: {endpoint}"
+    requested_endpoints.append(endpoint)
+    if endpoint.endswith("&page=1"):
+        # 99 regular issues + 1 PR carrying marker (PR must be ignored)
+        items = [{"number": i, "state": "open", "body": f"issue {i}"} for i in range(1, 100)]
+        items.append({"number": 100, "state": "open", "body": marker, "pull_request": {"url": "x"}})
+        return items
+    if endpoint.endswith("&page=2"):
+        return [
+            {"number": 101, "state": "open", "labels": [], "body": f"{marker}\nrelabeled alert"},
+        ]
+    raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+
+with mock.patch.object(mai, "gh_api", side_effect=fake_gh_api):
+    found = mai.find_open_issue_via_api("owner/repo", marker, per_page=100)
+
+assert found is not None and found["number"] == 101, found
+assert len(requested_endpoints) == 2, requested_endpoints
+
+# 2b. Dynamic Markdown code fences escape embedded triple/quadruple backticks
+args = mai.parse_args(
+    [
+        "--status", "failed",
+        "--component", "release",
+        "--fingerprint", "release-health-check",
+        "--summary", "manifest failed",
+        "--dry-run",
+    ]
+)
+
+assert mai.markdown_code_fence("plain text") == "```"
+assert mai.markdown_code_fence("inline `code` only") == "```"
+assert mai.markdown_code_fence("contains ``` fence") == "````"
+assert mai.markdown_code_fence("contains ```` quad fence") == "`````"
+
+tricky_details = "header\n```sh\necho hi\n```\nfooter"
+body = mai.build_failure_body(args, "manifest failed", tricky_details, marker, "2026-12-30T00:00:00Z")
+repeat = mai.build_repeat_comment(args, "manifest failed", tricky_details, "2026-12-30T00:00:00Z")
+assert "\n````text\n" in body and body.endswith("\n````\n"), body
+assert "\n````text\n" in repeat and repeat.endswith("\n````\n"), repeat
+PY
+
+# 3. #118: scripts/lib/retry.sh validates integer config and rejects RDC_RETRY_MAX=0
+bash -s -- "$root" "$tmp" <<'BASH'
+set -euo pipefail
+root=$1
+tmp=$2
+# shellcheck source=/dev/null
+. "$root/scripts/lib/log.sh"
+# shellcheck source=/dev/null
+. "$root/scripts/lib/retry.sh"
+
+export RDC_BREAKER_STATE_FILE="$tmp/breaker.state"
+printf '0\n' > "$RDC_BREAKER_STATE_FILE"
+marker="$tmp/ran"
+
+set +e
+RDC_RETRY_MAX=0 rdc_retry_with_breaker test touch "$marker" 2>/dev/null
+rc_zero=$?
+RDC_RETRY_MAX=-1 rdc_retry_with_breaker test true 2>/dev/null
+rc_neg=$?
+RDC_RETRY_MAX=abc rdc_retry_with_breaker test true 2>/dev/null
+rc_nan=$?
+RDC_RETRY_BASE_DELAY=-1 rdc_retry_with_breaker test true 2>/dev/null
+rc_delay=$?
+RDC_BREAKER_THRESHOLD=0 rdc_retry_with_breaker test true 2>/dev/null
+rc_thresh=$?
+set -e
+
+test "$rc_zero" -eq 2 || { echo "FAIL: RDC_RETRY_MAX=0 returned $rc_zero (expected 2)" >&2; exit 1; }
+test "$rc_neg" -eq 2 || { echo "FAIL: RDC_RETRY_MAX=-1 returned $rc_neg (expected 2)" >&2; exit 1; }
+test "$rc_nan" -eq 2 || { echo "FAIL: RDC_RETRY_MAX=abc returned $rc_nan (expected 2)" >&2; exit 1; }
+test "$rc_delay" -eq 2 || { echo "FAIL: RDC_RETRY_BASE_DELAY=-1 returned $rc_delay (expected 2)" >&2; exit 1; }
+test "$rc_thresh" -eq 2 || { echo "FAIL: RDC_BREAKER_THRESHOLD=0 returned $rc_thresh (expected 2)" >&2; exit 1; }
+test ! -e "$marker" || { echo "FAIL: command ran when RDC_RETRY_MAX=0" >&2; exit 1; }
+test "$(cat "$RDC_BREAKER_STATE_FILE")" = "0" || { echo "FAIL: breaker state mutated on invalid config" >&2; exit 1; }
+
+# Valid retry still retries and succeeds on attempt 2
+counter="$tmp/attempts"
+printf '0\n' > "$counter"
+flaky() {
+  local n
+  n=$(cat "$counter")
+  n=$((n + 1))
+  printf '%d\n' "$n" > "$counter"
+  [ "$n" -ge 2 ]
+}
+RDC_RETRY_MAX=2 RDC_RETRY_BASE_DELAY=0 RDC_RETRY_MAX_DELAY=0 rdc_retry_with_breaker test flaky 2>/dev/null
+test "$(cat "$counter")" = "2" || { echo "FAIL: expected 2 attempts" >&2; exit 1; }
+BASH
+
+# 4. #118: scripts/lib/log.sh escapes control bytes 0x00-0x1f in JSON logs & error reports
+json_log="$tmp/log.json"
+err_report="$tmp/error-report.json"
+bash -s -- "$root" "$json_log" "$err_report" <<'BASH'
+set -euo pipefail
+root=$1
+json_log=$2
+err_report=$3
+# shellcheck source=/dev/null
+. "$root/scripts/lib/log.sh"
+
+export RDC_LOG_FORMAT=json
+export RDC_ERROR_REPORT_FILE="$err_report"
+msg=$'caf\xc3\xa9 \x1b[31mERROR\x1b[0m \x01\x08\x0c\x1f "quoted" \\slash\tline1\nline2'
+rdc_log ERROR test-log "$msg" 2>"$json_log"
+rdc_capture_error test-log 42 "$msg" 2>/dev/null
+BASH
+
+python3 - "$json_log" "$err_report" <<'PY'
+import json, sys
+from pathlib import Path
+
+log_raw = Path(sys.argv[1]).read_text(encoding="utf-8")
+err_raw = Path(sys.argv[2]).read_text(encoding="utf-8")
+log_obj = json.loads(log_raw)
+err_obj = json.loads(err_raw)
+
+assert "\x1b[31mERROR\x1b[0m" in log_obj["msg"], log_obj
+assert "café" in log_obj["msg"], log_obj
+assert "\x01\x08\x0c\x1f" in log_obj["msg"], log_obj
+assert "\\u001b" in log_raw, log_raw
+assert err_obj["exit_code"] == 42 and "\x1b[31mERROR\x1b[0m" in err_obj["msg"], err_obj
+PY
+
+# 5. #118: scripts/install-into rejects unknown flags, supports --, and emits error/conflict telemetry
+mkdir -p "$tmp/install-work" "$tmp/fakebin"
+set +e
+(cd "$tmp/install-work" && "$root/scripts/install-into" --unknown 2>"$tmp/unknown.err")
+rc_unknown=$?
+(cd "$tmp/install-work" && "$root/scripts/install-into" -z target 2>"$tmp/short.err")
+rc_short=$?
+set -e
+test "$rc_unknown" -eq 2 || { echo "FAIL: --unknown exited $rc_unknown (expected 2)" >&2; exit 1; }
+test "$rc_short" -eq 2 || { echo "FAIL: -z exited $rc_short (expected 2)" >&2; exit 1; }
+test ! -d "$tmp/install-work/--unknown" || { echo "FAIL: --unknown directory was created" >&2; exit 1; }
+grep -q 'unknown option: --unknown' "$tmp/unknown.err"
+
+cat >"$tmp/fakebin/docker" <<'STUB'
+#!/usr/bin/env bash
+case "${1:-}" in
+  image) exit 0 ;;
+  run)
+    case "${FAKE_DOCKER_MODE:-ok}" in
+      fail)
+        printf 'simulated copier failure\n' >&2
+        exit 7
+        ;;
+      conflict)
+        printf '  \x1b[33mconflict\x1b[0m  justfile\n'
+        exit 0
+        ;;
+      ok)
+        exit 0
+        ;;
+    esac
+    ;;
+esac
+exit 0
+STUB
+chmod 0755 "$tmp/fakebin/docker"
+
+# 5a. -- allows target directory starting with '-'
+PATH="$tmp/fakebin:$PATH" FAKE_DOCKER_MODE=ok \
+  "$root/scripts/install-into" -- "$tmp/install-work/-dash-target" >/dev/null 2>&1
+test -d "$tmp/install-work/-dash-target" || { echo "FAIL: -- target dir not created" >&2; exit 1; }
+
+# 5b. Non-zero docker run writes error report, failure metrics, and failure analytics
+fail_err="$tmp/install-fail-err.json"
+fail_metrics="$tmp/install-fail.prom"
+fail_analytics="$tmp/install-fail.jsonl"
+set +e
+PATH="$tmp/fakebin:$PATH" FAKE_DOCKER_MODE=fail \
+  RDC_ERROR_REPORT_FILE="$fail_err" \
+  RDC_METRICS_FILE="$fail_metrics" \
+  RDC_ANALYTICS_FILE="$fail_analytics" \
+  "$root/scripts/install-into" "$tmp/install-work/fail-proj" >/dev/null 2>&1
+rc_fail=$?
+set -e
+test "$rc_fail" -eq 7 || { echo "FAIL: expected exit 7 from failed copier run, got $rc_fail" >&2; exit 1; }
+python3 - "$fail_err" "$fail_metrics" "$fail_analytics" <<'PY'
+import json, sys
+from pathlib import Path
+
+err = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert err["component"] == "install-into" and err["exit_code"] == 7, err
+metrics = Path(sys.argv[2]).read_text(encoding="utf-8")
+assert "rdc_install_into_status 7" in metrics, metrics
+assert "rdc_install_into_duration_seconds " in metrics, metrics
+events = [json.loads(line) for line in Path(sys.argv[3]).read_text(encoding="utf-8").splitlines() if line]
+assert any(e["event"] == "kit_install_failed" for e in events), events
+PY
+
+# 5c. Conflicts exit 3 and emit analytics event
+conf_metrics="$tmp/install-conf.prom"
+conf_analytics="$tmp/install-conf.jsonl"
+set +e
+PATH="$tmp/fakebin:$PATH" FAKE_DOCKER_MODE=conflict \
+  RDC_METRICS_FILE="$conf_metrics" \
+  RDC_ANALYTICS_FILE="$conf_analytics" \
+  "$root/scripts/install-into" "$tmp/install-work/conf-proj" >/dev/null 2>&1
+rc_conf=$?
+set -e
+test "$rc_conf" -eq 3 || { echo "FAIL: expected exit 3 on conflicts, got $rc_conf" >&2; exit 1; }
+python3 - "$conf_metrics" "$conf_analytics" <<'PY'
+import json, sys
+from pathlib import Path
+
+metrics = Path(sys.argv[1]).read_text(encoding="utf-8")
+assert "rdc_install_into_status 3" in metrics, metrics
+events = [json.loads(line) for line in Path(sys.argv[2]).read_text(encoding="utf-8").splitlines() if line]
+assert any(e["event"] == "kit_installed_with_conflicts" for e in events), events
+PY
+
+# 6. #118 & P1-1: scripts/release atomic pin updates, special chars (&, |), verification, and core+distribution self-test
+rel_kit="$tmp/release-kit"
+mkdir -p "$rel_kit/scripts/lib" "$rel_kit/template/.devcontainer" "$rel_kit/config" "$rel_kit/tests"
+cp "$root/scripts/release" "$rel_kit/scripts/release"
+cp "$root/scripts/lib/"*.sh "$rel_kit/scripts/lib/"
+cp "$root/config/feature-flags.json" "$rel_kit/config/feature-flags.json"
+cp "$root/template/.kit-image-digest" "$rel_kit/template/.kit-image-digest"
+cp "$root/template/.devcontainer/compose.yaml.jinja" "$rel_kit/template/.devcontainer/compose.yaml.jinja"
+
+# 6a. Special characters (& and |) in repo name + template-only kit_version
+special_repo='ghcr.io/a&b|c/rust-devcontainer'
+new_digest="sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+"$rel_kit/scripts/release" 2.0.0 "$new_digest" --kit-version 2.1.0 --image "$special_repo" --no-test >/dev/null 2>&1
+
+python3 - "$rel_kit/template/.kit-image-digest" "$rel_kit/template/.devcontainer/compose.yaml.jinja" "$special_repo" "$new_digest" <<'PY'
+import sys
+from pathlib import Path
+
+pins = {}
+for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+    s = line.strip()
+    if s and not s.startswith("#") and "=" in s:
+        k, v = s.split("=", 1)
+        pins[k] = v
+
+repo, digest = sys.argv[3], sys.argv[4]
+assert pins["version"] == "2.0.0", pins
+assert pins["kit_version"] == "2.1.0", pins
+assert pins["image"] == repo, pins
+assert pins["digest"] == digest, pins
+
+compose = Path(sys.argv[2]).read_text(encoding="utf-8")
+expected_line = f"  image: ${{RDC_IMAGE:-{repo}@{digest}}}"
+assert expected_line in compose.splitlines(), compose
+PY
+
+# 6b. Missing kit_version= line is inserted cleanly after version=
+grep -v '^kit_version=' "$rel_kit/template/.kit-image-digest" > "$tmp/pins-no-kv"
+mv "$tmp/pins-no-kv" "$rel_kit/template/.kit-image-digest"
+"$rel_kit/scripts/release" 2.2.0 "$new_digest" --kit-version 2.2.1 --image "ghcr.io/owner/repo" --no-test >/dev/null 2>&1
+grep -q '^kit_version=2.2.1$' "$rel_kit/template/.kit-image-digest"
+
+# 6c. Default self-test (without --no-test) invokes tests/run.sh core distribution
+cat >"$rel_kit/tests/run.sh" <<'STUB'
+#!/usr/bin/env bash
+printf '%s|%s\n' "${RDC_IMAGE:-}" "$*" > "$(dirname "$0")/recorded-selftest.txt"
+STUB
+chmod 0755 "$rel_kit/tests/run.sh"
+"$rel_kit/scripts/release" 2.3.0 "$new_digest" --image "ghcr.io/owner/repo" >/dev/null 2>&1
+expected_call="ghcr.io/owner/repo@${new_digest}|core distribution"
+actual_call=$(cat "$rel_kit/tests/recorded-selftest.txt")
+test "$actual_call" = "$expected_call" || {
+  echo "FAIL: expected release self-test '$expected_call', got '$actual_call'" >&2
+  exit 1
+}
+
+# 6d. Corrupted .kit-image-digest missing digest= fails loudly
+grep -v '^digest=' "$rel_kit/template/.kit-image-digest" > "$tmp/pins-bad"
+mv "$tmp/pins-bad" "$rel_kit/template/.kit-image-digest"
+if "$rel_kit/scripts/release" 2.4.0 "$new_digest" --image "ghcr.io/owner/repo" --no-test >/dev/null 2>&1; then
+  echo "FAIL: release should fail when template/.kit-image-digest is missing digest=" >&2
+  exit 1
+fi
+
+# 7. CI-4: scripts/run-pr-checks.sh rejects invalid PR_CHECKS_JOBS
+set +e
+PR_CHECKS_JOBS=0 "$root/scripts/run-pr-checks.sh" >/dev/null 2>&1
+rc_jobs=$?
+set -e
+test "$rc_jobs" -eq 2 || { echo "FAIL: PR_CHECKS_JOBS=0 returned $rc_jobs (expected 2)" >&2; exit 1; }
+
+printf 'PASS: release health, alert issue, install-into, release, retry, and JSON log regression tests verified\n'
