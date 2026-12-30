@@ -73,8 +73,11 @@ blueprint:
       worker: foreman
       inputs: Approved feature branch and passing scorer evaluations.
       outputs: >-
-        Ready pull request targeting main with passing PR checks, Automated PR
-        review, CodeQL, verified ./tests/run.sh coverage when applicable,
+        Ready pull request targeting main (item in In Review on Project #5)
+        with passing PR checks, Automated PR review, Claude Opus /lean-review
+        PR review comments (when available), passing scripts/check-pr-comments
+        gate (0 unresolved active review threads and 0 CHANGES_REQUESTED
+        reviews), CodeQL, verified ./tests/run.sh coverage when applicable,
         clean squash merge, closed issue, synced GitHub Project #5 status
         (scripts/sync-project-board), and passing scripts/audit-labels.
       prompt: "file: stages/handoff.md"
@@ -84,11 +87,19 @@ blueprint:
           prompt: >-
             Confirm all PR checks (ShellCheck and maintainer guide, Copier render
             smoke, GitHub workflow lint, Dockerfile lint, Image LSP unit tests),
-            Automated PR review, and CodeQL pass on the final PR head, and verify
+            Automated PR review, and CodeQL pass on the final PR head; verify
+            that when Claude Opus and /lean-review are available for the In
+            Review PR, Claude Opus ran /lean-review and posted review comments
+            directly on the GitHub PR (or confirm unavailability was noted
+            without blocking), with Factory PR Auto-fix routing any new review
+            comments back to the PR-owning agent; require
+            scripts/check-pr-comments --pr <number> to exit 0 (0 unresolved
+            active review threads and 0 CHANGES_REQUESTED reviews); and verify
             scripts/audit-labels passes on the linked issue.
           outputs: >-
-            'approved' only after all required checks and reviews pass on the
-            final head with zero INCOMPLETE gates.
+            'approved' only after all required checks, reviews, and
+            scripts/check-pr-comments --pr <number> pass on the final head
+            with zero INCOMPLETE gates.
 
 board:
   triggerLabel: feature-pipeline
