@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type captureBuffer struct{ bytes.Buffer }
@@ -36,33 +37,156 @@ func parsePromCounter(text, name string) (int64, bool) {
 	return 0, false
 }
 
-func monitorSnapshots(metricsPath, errorPath string, done <-chan struct{}) error {
+type snapshotCounts struct {
+	metrics int
+	errors  int
+}
+
+type monitorResult struct {
+	counts snapshotCounts
+	err    error
+}
+
+func findTempFiles(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var leftover []string
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), atomicTempPrefix) {
+			leftover = append(leftover, entry.Name())
+		}
+	}
+	return leftover, nil
+}
+
+func verifyNoTempFiles(dir string) error {
+	leftover, err := findTempFiles(dir)
+	if err != nil {
+		return fmt.Errorf("read dir %s: %w", dir, err)
+	}
+	if len(leftover) != 0 {
+		return fmt.Errorf("leftover temp files in %s: %v", dir, leftover)
+	}
+	return nil
+}
+
+func readMetricsSnapshot(path string, seen bool, prevMsgs, prevErrs *int64) (bool, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if !seen && errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read metrics snapshot: %w", err)
+	}
+	msgs, okM := parsePromCounter(string(raw), "rdc_lsp_messages_total")
+	errs, okE := parsePromCounter(string(raw), "rdc_lsp_write_errors_total")
+	if !okM || !okE {
+		return false, fmt.Errorf("torn metrics snapshot: %q", string(raw))
+	}
+	if msgs < *prevMsgs || errs < *prevErrs || errs > msgs {
+		return false, fmt.Errorf("regressed metrics snapshot: prev=(%d,%d) cur=(%d,%d)", *prevMsgs, *prevErrs, msgs, errs)
+	}
+	*prevMsgs, *prevErrs = msgs, errs
+	return true, nil
+}
+
+func readErrorSnapshot(path string, seen bool) (bool, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if !seen && errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read error report snapshot: %w", err)
+	}
+	var rep lspErrorReport
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		return false, fmt.Errorf("torn error report JSON: %w (%q)", err, string(raw))
+	}
+	return true, nil
+}
+
+func pollSnapshots(metricsPath, errorPath string, counts *snapshotCounts, prevMsgs, prevErrs *int64) error {
+	ok, err := readMetricsSnapshot(metricsPath, counts.metrics > 0, prevMsgs, prevErrs)
+	if err != nil {
+		return err
+	}
+	if ok {
+		counts.metrics++
+	}
+	ok, err = readErrorSnapshot(errorPath, counts.errors > 0)
+	if err != nil {
+		return err
+	}
+	if ok {
+		counts.errors++
+	}
+	return nil
+}
+
+func monitorSnapshots(metricsPath, errorPath string, started, bothObserved chan<- struct{}, done <-chan struct{}) (snapshotCounts, error) {
+	var counts snapshotCounts
 	var prevMsgs, prevErrs int64
+	if started != nil {
+		close(started)
+	}
 	for {
+		if err := pollSnapshots(metricsPath, errorPath, &counts, &prevMsgs, &prevErrs); err != nil {
+			return counts, err
+		}
+		if bothObserved != nil && counts.metrics > 0 && counts.errors > 0 {
+			close(bothObserved)
+			bothObserved = nil
+		}
 		select {
 		case <-done:
-			return nil
+			if counts.metrics == 0 || counts.errors == 0 {
+				return counts, fmt.Errorf("incomplete snapshot monitoring: metrics_reads=%d error_reads=%d (want >=1 each)", counts.metrics, counts.errors)
+			}
+			return counts, nil
 		default:
+			runtime.Gosched()
 		}
-		if raw, err := os.ReadFile(metricsPath); err == nil {
-			msgs, okM := parsePromCounter(string(raw), "rdc_lsp_messages_total")
-			errs, okE := parsePromCounter(string(raw), "rdc_lsp_write_errors_total")
-			if !okM || !okE {
-				return fmt.Errorf("torn metrics snapshot: %q", string(raw))
-			}
-			if msgs < prevMsgs || errs < prevErrs || errs > msgs {
-				return fmt.Errorf("regressed metrics snapshot: prev=(%d,%d) cur=(%d,%d)", prevMsgs, prevErrs, msgs, errs)
-			}
-			prevMsgs, prevErrs = msgs, errs
-		}
-		if raw, err := os.ReadFile(errorPath); err == nil {
-			var rep lspErrorReport
-			if err := json.Unmarshal(raw, &rep); err != nil {
-				return fmt.Errorf("torn error report JSON: %w (%q)", err, string(raw))
-			}
-		}
-		runtime.Gosched()
 	}
+}
+
+func verifyFinalMetrics(metricsPath string, wantMsgs, wantErrs int64) error {
+	metricsRaw, err := os.ReadFile(metricsPath)
+	if err != nil {
+		return fmt.Errorf("failed to read final metrics: %w", err)
+	}
+	gotMsgs, okM := parsePromCounter(string(metricsRaw), "rdc_lsp_messages_total")
+	gotErrs, okE := parsePromCounter(string(metricsRaw), "rdc_lsp_write_errors_total")
+	if !okM || !okE || gotMsgs != wantMsgs || gotErrs != wantErrs {
+		return fmt.Errorf("final metrics mismatch: got (%d,%d), want (%d,%d)", gotMsgs, gotErrs, wantMsgs, wantErrs)
+	}
+	return nil
+}
+
+func verifyFinalAnalytics(analyticsPath string, wantHalf int) error {
+	okCount, errCount, traceID, err := countAnalyticsEvents(analyticsPath)
+	if err != nil {
+		return fmt.Errorf("analytics verification failed: %w", err)
+	}
+	if len(traceID) != 32 {
+		return fmt.Errorf("expected 32-hex auto trace ID, got %q", traceID)
+	}
+	if okCount != wantHalf || errCount != wantHalf {
+		return fmt.Errorf("unexpected event counts: ok=%d err=%d want=%d", okCount, errCount, wantHalf)
+	}
+	return nil
+}
+
+func pathExists(path string) (bool, error) {
+	_, err := os.Lstat(path)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
 }
 
 func countAnalyticsEvents(path string) (int, int, string, error) {
@@ -303,58 +427,288 @@ func TestObservabilityConcurrentWrites(t *testing.T) {
 	baseErrs := lspWriteErrorsTotal.Load()
 
 	const numWorkers = 8
-	const perWorker = 8
+	const perWave = 4
+	started := make(chan struct{})
+	bothObserved := make(chan struct{})
 	done := make(chan struct{})
-	monitorErrCh := make(chan error, 1)
+	monitorCh := make(chan monitorResult, 1)
 	go func() {
-		monitorErrCh <- monitorSnapshots(metricsPath, errorPath, done)
+		counts, err := monitorSnapshots(metricsPath, errorPath, started, bothObserved, done)
+		monitorCh <- monitorResult{counts: counts, err: err}
 	}()
+	<-started
 
-	if err := runConcurrentWriteWorkers(numWorkers, perWorker); err != nil {
+	if err := runConcurrentWriteWorkers(numWorkers, perWave); err != nil {
+		t.Error(err)
+	}
+	select {
+	case <-bothObserved:
+	case mon := <-monitorCh:
+		t.Fatalf("monitor exited early: counts=%+v err=%v", mon.counts, mon.err)
+	case <-time.After(2 * time.Second):
+		t.Error("timed out waiting for monitor to read both metrics and error-report snapshots")
+	}
+	if err := runConcurrentWriteWorkers(numWorkers, perWave); err != nil {
 		t.Error(err)
 	}
 	close(done)
-	if err := <-monitorErrCh; err != nil {
+	mon := <-monitorCh
+	if mon.err != nil {
+		t.Fatal(mon.err)
+	}
+	if mon.counts.metrics == 0 || mon.counts.errors == 0 {
+		t.Fatalf("expected >=1 snapshot read per file, got metrics=%d errors=%d", mon.counts.metrics, mon.counts.errors)
+	}
+
+	wantMsgs := baseMsgs + numWorkers*(perWave*2)
+	wantErrs := baseErrs + numWorkers*perWave
+	if err := verifyFinalMetrics(metricsPath, wantMsgs, wantErrs); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyFinalAnalytics(analyticsPath, numWorkers*perWave); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyNoTempFiles(dir); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestObservabilityMonitorRequiresSnapshots(t *testing.T) {
+	dir := t.TempDir()
+	metricsPath := filepath.Join(dir, "lsp.prom")
+	errorPath := filepath.Join(dir, "lsp-error.json")
+	missingMetrics := filepath.Join(dir, "missing.prom")
+	missingError := filepath.Join(dir, "missing-error.json")
+
+	metricsData := "# TYPE rdc_lsp_messages_total counter\nrdc_lsp_messages_total 1\n# TYPE rdc_lsp_write_errors_total counter\nrdc_lsp_write_errors_total 0\n"
+	if err := os.WriteFile(metricsPath, []byte(metricsData), 0600); err != nil {
+		t.Fatal(err)
+	}
+	errorData := "{\"ts\":\"2026-01-01T00:00:00Z\",\"trace_id\":\"abc\",\"component\":\"rust-lsp\",\"method\":\"hover\",\"error\":\"eof\"}\n"
+	if err := os.WriteFile(errorPath, []byte(errorData), 0600); err != nil {
 		t.Fatal(err)
 	}
 
-	metricsRaw, err := os.ReadFile(metricsPath)
-	if err != nil {
-		t.Fatalf("failed to read final metrics: %v", err)
+	closedDone := make(chan struct{})
+	close(closedDone)
+
+	cases := []struct {
+		name        string
+		metricsPath string
+		errorPath   string
+		wantMetrics int
+		wantErrors  int
+		wantErr     bool
+	}{
+		{"neither exists", missingMetrics, missingError, 0, 0, true},
+		{"only metrics exists", metricsPath, missingError, 1, 0, true},
+		{"only error exists", missingMetrics, errorPath, 0, 1, true},
+		{"both exist", metricsPath, errorPath, 1, 1, false},
 	}
-	gotMsgs, okM := parsePromCounter(string(metricsRaw), "rdc_lsp_messages_total")
-	gotErrs, okE := parsePromCounter(string(metricsRaw), "rdc_lsp_write_errors_total")
-	wantMsgs := baseMsgs + numWorkers*perWorker
-	wantErrs := baseErrs + numWorkers*(perWorker/2)
-	if !okM || !okE || gotMsgs != wantMsgs || gotErrs != wantErrs {
-		t.Fatalf("final metrics mismatch: got (%d,%d), want (%d,%d)", gotMsgs, gotErrs, wantMsgs, wantErrs)
+	for _, tc := range cases {
+		counts, err := monitorSnapshots(tc.metricsPath, tc.errorPath, nil, nil, closedDone)
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("%s: got err=%v, wantErr=%v", tc.name, err, tc.wantErr)
+		}
+		if counts.metrics != tc.wantMetrics || counts.errors != tc.wantErrors {
+			t.Fatalf("%s: got counts=%+v, want (%d,%d)", tc.name, counts, tc.wantMetrics, tc.wantErrors)
+		}
+	}
+}
+
+func TestObservabilityWriteFileAtomic(t *testing.T) {
+	dir := t.TempDir()
+	newPath := filepath.Join(dir, "new.prom")
+	if err := writeFileAtomic(newPath, []byte("first\n")); err != nil {
+		t.Fatalf("writeFileAtomic new file failed: %v", err)
+	}
+	info, err := os.Stat(newPath)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected new file mode 0600, got err=%v info=%v", err, info)
+	}
+	if raw, err := os.ReadFile(newPath); err != nil || string(raw) != "first\n" {
+		t.Fatalf("unexpected new file content: err=%v raw=%q", err, string(raw))
+	}
+	if err := verifyNoTempFiles(dir); err != nil {
+		t.Fatal(err)
 	}
 
-	okCount, errCount, traceID, err := countAnalyticsEvents(analyticsPath)
+	nestedPath := filepath.Join(dir, "nested", "metrics.prom")
+	if err := writeFileAtomic(nestedPath, []byte("nested\n")); err != nil {
+		t.Fatalf("writeFileAtomic nested file failed: %v", err)
+	}
+	nestedInfo, err := os.Stat(nestedPath)
+	if err != nil || nestedInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected nested new file mode 0600, got err=%v info=%v", err, nestedInfo)
+	}
+	if err := verifyNoTempFiles(filepath.Dir(nestedPath)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestObservabilityWriteFileAtomicPreservesMode(t *testing.T) {
+	dir := t.TempDir()
+	metricsPath := filepath.Join(dir, "lsp.prom")
+	if err := os.WriteFile(metricsPath, []byte("initial\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(metricsPath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	beforeAtomic, err := os.Stat(metricsPath)
 	if err != nil {
-		t.Fatalf("analytics verification failed: %v", err)
+		t.Fatal(err)
 	}
-	if len(traceID) != 32 {
-		t.Fatalf("expected 32-hex auto trace ID, got %q", traceID)
+
+	if err := writeFileAtomic(metricsPath, []byte("atomic\n")); err != nil {
+		t.Fatalf("atomic overwrite failed: %v", err)
 	}
-	expectedHalf := numWorkers * (perWorker / 2)
-	if okCount != expectedHalf || errCount != expectedHalf {
-		t.Fatalf("unexpected event counts: ok=%d err=%d want=%d", okCount, errCount, expectedHalf)
+	afterAtomic, err := os.Stat(metricsPath)
+	if err != nil || afterAtomic.Mode().Perm() != 0644 {
+		t.Fatalf("expected preserved mode 0644 after atomic write, got err=%v info=%v", err, afterAtomic)
+	}
+	if os.SameFile(beforeAtomic, afterAtomic) {
+		t.Fatal("expected atomic rename to replace file inode")
+	}
+	if err := verifyNoTempFiles(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	primaryErr := errors.New("simulated rename error")
+	if err := fallbackWriteExisting(metricsPath, []byte("in-place\n"), primaryErr); err != nil {
+		t.Fatalf("fallbackWriteExisting on regular file failed: %v", err)
+	}
+	afterFallback, err := os.Stat(metricsPath)
+	if err != nil || !os.SameFile(afterAtomic, afterFallback) {
+		t.Fatalf("expected fallbackWriteExisting to overwrite in place, got err=%v", err)
+	}
+	if err := fallbackWriteExisting(filepath.Join(dir, "missing.prom"), []byte("x"), primaryErr); !errors.Is(err, primaryErr) {
+		t.Fatalf("expected primaryErr for missing target, got %v", err)
+	}
+}
+
+func TestObservabilityWriteFileAtomicFailures(t *testing.T) {
+	dir := t.TempDir()
+
+	// Existing directory target succeeds through CreateTemp/Write/Chmod/Close
+	// and fails at Rename, exercising deferred .rdc-tmp-* cleanup even as root.
+	targetDir := filepath.Join(dir, "existing-dir")
+	if err := os.Mkdir(targetDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(targetDir, []byte("blocked")); err == nil {
+		t.Fatal("expected writeFileAtomic to fail when target is a directory")
+	}
+	if err := verifyNoTempFiles(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Regular file as parent directory fails at MkdirAll.
+	blocker := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(filepath.Join(blocker, "child.prom"), []byte("blocked")); err == nil {
+		t.Fatal("expected writeFileAtomic to fail when parent path is a regular file")
+	}
+	if err := verifyNoTempFiles(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	if os.Geteuid() != 0 {
+		roDir := t.TempDir()
+		if err := os.Chmod(roDir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0700) })
+		if err := writeFileAtomic(filepath.Join(roDir, "missing.prom"), []byte("blocked")); err == nil {
+			t.Fatal("expected writeFileAtomic to fail for new file in read-only dir")
+		}
+		if err := verifyNoTempFiles(roDir); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestObservabilityStaleTempCleanup(t *testing.T) {
+	dir := t.TempDir()
+	oldTime := time.Now().Add(-2 * staleTempMaxAge)
+
+	stalePath := filepath.Join(dir, atomicTempPrefix+"stale")
+	activePath := filepath.Join(dir, atomicTempPrefix+"active")
+	keepPath := filepath.Join(dir, "keep.txt")
+	tmpDirPath := filepath.Join(dir, atomicTempPrefix+"dir")
+	linkPath := filepath.Join(dir, atomicTempPrefix+"link")
+
+	for _, p := range []string{stalePath, activePath, keepPath} {
+		if err := os.WriteFile(p, []byte("data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(tmpDirPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(keepPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{stalePath, keepPath, tmpDirPath} {
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := writeFileAtomic(filepath.Join(dir, "metrics.prom"), []byte("ok\n")); err != nil {
+		t.Fatalf("writeFileAtomic failed: %v", err)
+	}
+
+	checks := []struct {
+		path string
+		want bool
+	}{
+		{stalePath, false},
+		{activePath, true},
+		{keepPath, true},
+		{tmpDirPath, true},
+		{linkPath, true},
+	}
+	for _, chk := range checks {
+		got, err := pathExists(chk.path)
+		if err != nil || got != chk.want {
+			t.Fatalf("path %s: exists=%v err=%v, want %v", filepath.Base(chk.path), got, err, chk.want)
+		}
+	}
+
+	envDir := t.TempDir()
+	envStale := filepath.Join(envDir, atomicTempPrefix+"orphan")
+	if err := os.WriteFile(envStale, []byte("orphan"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(envStale, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RDC_LSP_METRICS_FILE", filepath.Join(envDir, "lsp.prom"))
+	t.Setenv("RDC_LSP_ERROR_REPORT_FILE", "")
+	cleanupConfiguredStaleTempFiles()
+	if err := verifyNoTempFiles(envDir); err != nil {
+		t.Fatal(err)
 	}
 }
 
 func TestObservabilityReadOnlyDirFallback(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores 0500 directory permissions; exercised non-root by tests/test-lsp-adapter.sh")
+	}
 	dir := t.TempDir()
 	metricsPath := filepath.Join(dir, "lsp.prom")
-	if err := os.WriteFile(metricsPath, nil, 0644); err != nil {
+	if err := os.WriteFile(metricsPath, []byte("stale-before-fallback\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	// Verify atomic rename preserves pre-created file mode (e.g. 0644 for collectors).
-	if err := writePrometheusMetrics(metricsPath); err != nil {
-		t.Fatalf("atomic write failed: %v", err)
+	if err := os.Chmod(metricsPath, 0644); err != nil {
+		t.Fatal(err)
 	}
-	if info, err := os.Stat(metricsPath); err != nil || info.Mode().Perm() != 0644 {
-		t.Fatalf("expected preserved mode 0644 after atomic write, got err=%v info=%v", err, info)
+	beforeInfo, err := os.Stat(metricsPath)
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	// Verify read-only parent directory falls back to in-place write on existing file.
@@ -366,8 +720,21 @@ func TestObservabilityReadOnlyDirFallback(t *testing.T) {
 	if err := writePrometheusMetrics(metricsPath); err != nil {
 		t.Fatalf("expected fallback write to pre-created file in read-only dir to succeed: %v", err)
 	}
+	afterInfo, err := os.Stat(metricsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(beforeInfo, afterInfo) {
+		t.Fatal("expected in-place fallback write to preserve file inode instead of renaming")
+	}
+	if afterInfo.Mode().Perm() != 0644 {
+		t.Fatalf("expected preserved mode 0644 after fallback write, got %o", afterInfo.Mode().Perm())
+	}
 	raw, err := os.ReadFile(metricsPath)
-	if err != nil || !strings.Contains(string(raw), "rdc_lsp_messages_total") {
+	if err != nil || !strings.HasPrefix(string(raw), "# HELP rdc_lsp_messages_total") {
 		t.Fatalf("unexpected fallback metrics content: err=%v raw=%q", err, string(raw))
+	}
+	if err := verifyNoTempFiles(dir); err != nil {
+		t.Fatal(err)
 	}
 }

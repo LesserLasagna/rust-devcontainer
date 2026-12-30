@@ -8,18 +8,32 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
+const (
+	atomicTempPrefix = ".rdc-tmp-"
+	// Active atomic writes finish in milliseconds; a 10m floor avoids unlinking
+	// in-flight temp files from concurrent containers sharing lsp-target.
+	staleTempMaxAge = 10 * time.Minute
+)
+
 var (
 	traceMu             sync.Mutex
 	obsMu               sync.Mutex
+	staleCleanupMu      sync.Mutex
+	cleanedTempDirs     = make(map[string]struct{})
 	cachedTraceID       string
 	lspMessagesTotal    atomic.Int64
 	lspWriteErrorsTotal atomic.Int64
 )
+
+func init() {
+	cleanupConfiguredStaleTempFiles()
+}
 
 type lspErrorReport struct {
 	Timestamp   string   `json:"ts"`
@@ -74,13 +88,55 @@ func targetFileMode(path string) os.FileMode {
 	return 0600
 }
 
+func cleanupStaleTempFiles(dir string, maxAge time.Duration) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, atomicTempPrefix) || !entry.Type().IsRegular() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if now.Sub(info.ModTime()) >= maxAge {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
+}
+
+func cleanupStaleTempFilesOnce(dir string) {
+	cleanDir := filepath.Clean(dir)
+	staleCleanupMu.Lock()
+	if _, done := cleanedTempDirs[cleanDir]; done {
+		staleCleanupMu.Unlock()
+		return
+	}
+	cleanedTempDirs[cleanDir] = struct{}{}
+	staleCleanupMu.Unlock()
+	cleanupStaleTempFiles(cleanDir, staleTempMaxAge)
+}
+
+func cleanupConfiguredStaleTempFiles() {
+	for _, key := range []string{"RDC_LSP_METRICS_FILE", "RDC_LSP_ERROR_REPORT_FILE"} {
+		if p := os.Getenv(key); p != "" {
+			cleanupStaleTempFilesOnce(filepath.Dir(p))
+		}
+	}
+}
+
 func writeFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0750); err != nil {
 		return err
 	}
+	cleanupStaleTempFilesOnce(dir)
 	mode := targetFileMode(path)
-	tmp, err := os.CreateTemp(dir, ".rdc-tmp-*")
+	tmp, err := os.CreateTemp(dir, atomicTempPrefix+"*")
 	if err != nil {
 		return fallbackWriteExisting(path, data, err)
 	}
