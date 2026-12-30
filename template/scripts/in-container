@@ -232,6 +232,14 @@ write_stamp() {
   return 1
 }
 
+volume_created_at() {
+  # Build the Go template delimiter without literal double braces so Copier
+  # render checks do not mistake it for unrendered Jinja syntax.
+  local fmt
+  printf -v fmt '%s%s.CreatedAt%s%s' '{' '{' '}' '}'
+  docker volume inspect --format "$fmt" "$1" 2>/dev/null || true
+}
+
 image=$("${compose[@]}" config --images dev | head -n1)
 if ! docker image inspect "$image" >/dev/null 2>&1; then
   printf 'in-container: pulling %s (first run; a private image needs docker login ghcr.io)...\n' "$image" >&2
@@ -259,7 +267,7 @@ if [ "$fetch" = 1 ]; then
           ;;
         volume)
           stamp_file=$(volume_stamp_file "$mount_target" || true)
-          vol_created=$(docker volume inspect --format '{{.CreatedAt}}' "$mount_target" 2>/dev/null || true)
+          vol_created=$(volume_created_at "$mount_target")
           if [ "$force_fetch" = 0 ] && [ -n "$vol_created" ] && [ -n "$stamp_file" ] && [ -f "$stamp_file" ] \
             && [ "$(cat "$stamp_file" 2>/dev/null || true)" = "volume $mount_target $vol_created $lock_sha" ]; then
             need_fetch=0
@@ -277,7 +285,7 @@ if [ "$fetch" = 1 ]; then
             write_stamp "$stamp_file" "bind $lock_sha" || true
             ;;
           volume)
-            vol_created=$(docker volume inspect --format '{{.CreatedAt}}' "$mount_target" 2>/dev/null || true)
+            vol_created=$(volume_created_at "$mount_target")
             if [ -n "$vol_created" ]; then
               write_stamp "$stamp_file" "volume $mount_target $vol_created $lock_sha" || true
             fi

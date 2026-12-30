@@ -874,6 +874,21 @@ assert "default 75" in rendered_nolsp
 assert "RDC_LSP_TARGET_VOLUME" not in rendered_nolsp
 assert "Code intelligence (LSP)" not in rendered_nolsp
 assert "{{" not in rendered_nolsp and "{%" not in rendered_nolsp
+
+# Guard against literal Jinja-like delimiters in non-.jinja template files
+# (matching tests/render.sh and tests/run.sh leftover-Jinja scanners).
+jinja_re = re.compile(r"\{\{|\{%")
+jinja_skip = {"justfile", ".github/workflows/gate.yml"}
+stray = []
+for path in sorted((root / "template").rglob("*")):
+    if path.is_symlink() or not path.is_file() or path.name.endswith(".jinja"):
+        continue
+    rel = path.relative_to(root / "template").as_posix()
+    if rel in jinja_skip:
+        continue
+    if jinja_re.search(path.read_text(encoding="utf-8", errors="replace")):
+        stray.append(rel)
+assert not stray, f"literal Jinja-like markers found in non-.jinja template files: {stray}"
 PY
 
 printf 'PASS: multi-crate workspace DX, caching, firewall hardening, and template invariants verified\n'
