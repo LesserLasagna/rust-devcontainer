@@ -333,12 +333,17 @@ fi
 # 6c. Uninitialized Wiki writes step summary and exits 0 on push, fails on workflow_dispatch.
 : > "$git_log"
 : > "$summary_file"
-miss_out=$(GH_TOKEN=tok REPO=LesserLasagna/rust-devcontainer EVENT_NAME=push \
+miss_err="$tmpdir/miss.err"
+if ! miss_out=$(GH_TOKEN=tok REPO=LesserLasagna/rust-devcontainer EVENT_NAME=push \
   SOURCE_REF=refs/heads/main SOURCE_SHA=2222222222222222222222222222222222222222 \
   GIT_MAIN_SHA=2222222222222222222222222222222222222222 \
   GIT_CLONE_MODE=missing GIT_BIN="$fake_bin/git" GIT_LOG="$git_log" \
   GITHUB_STEP_SUMMARY="$summary_file" \
-  "$top/scripts/publish-wiki")
+  "$top/scripts/publish-wiki" 2>"$miss_err"); then
+  cat "$miss_err" >&2
+  exit 1
+fi
+grep -q 'Repository not found' "$miss_err"
 [[ $miss_out == *'::notice::GitHub Wiki repository'* ]]
 grep -q 'wiki/_new' "$summary_file"
 

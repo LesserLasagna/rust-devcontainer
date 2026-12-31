@@ -124,7 +124,7 @@ capture_error_context() {
 download_archive() {
   local url=$1 dest=$2
   curl -fsSL --proto '=https' --tlsv1.2 \
-    --retry 3 --retry-delay 2 --retry-max-time 60 \
+    --retry 5 --retry-all-errors --retry-max-time 120 \
     --connect-timeout 10 --max-time 120 \
     -o "$dest" "$url"
 }

@@ -214,6 +214,7 @@ fi
 
 submit_job "scripts/test-build-wiki" "$root/scripts/test-build-wiki"
 submit_job "python3 scripts/check-agents.py" python3 scripts/check-agents.py
+submit_job "python3 scripts/check-shell-patterns.py" python3 scripts/check-shell-patterns.py
 submit_job "python3 scripts/generate-docs.py --check" python3 scripts/generate-docs.py --check
 submit_job "python3 scripts/check-duplicates.py" python3 scripts/check-duplicates.py
 submit_job "python3 scripts/check-test-conventions.py" python3 scripts/check-test-conventions.py

@@ -272,7 +272,7 @@ test "$unknown_rc" -eq 1 || {
   echo "FAIL: unknown package should exit 1, got $unknown_rc" >&2
   exit 1
 }
-printf '%s\n' "$unknown_out" | grep -q 'unknown workspace package nonexistent' || {
+grep -q 'unknown workspace package nonexistent' <<<"$unknown_out" || {
   echo "FAIL: missing unknown package error: $unknown_out" >&2
   exit 1
 }
@@ -281,7 +281,7 @@ printf '%s\n' "$unknown_out" | grep -q 'unknown workspace package nonexistent' |
 : >"$log_file"
 rm -f "$meta_count_file"
 out_core=$(RDC_CARGO_BUILD_JOBS=2 "$ws/scripts/check" -p ws-core)
-printf '%s\n' "$out_core" | grep -q 'check (packages: ws-core): passed' || {
+grep -q 'check (packages: ws-core): passed' <<<"$out_core" || {
   echo "FAIL: expected scoped summary for ws-core: $out_core" >&2
   exit 1
 }
@@ -308,7 +308,7 @@ test "$(cat "$meta_count_file")" -eq 1 || {
 # 3e. Package-scoped check on bin-only crate ws-cli: skips doc tests
 : >"$log_file"
 out_cli=$("$ws/scripts/check" -p ws-cli)
-printf '%s\n' "$out_cli" | grep -q 'check (packages: ws-cli): passed' || {
+grep -q 'check (packages: ws-cli): passed' <<<"$out_cli" || {
   echo "FAIL: expected scoped summary for ws-cli: $out_cli" >&2
   exit 1
 }
@@ -364,11 +364,11 @@ grep -q 'INC=1 DEBUG= ARGS=clippy --workspace' "$log_file" || {
 
 # 3g. preflight.sh reports multi-crate workspace members and validates -p PKG
 pf_ok=$(PREFLIGHT_NO_FETCH=1 "$ws/scripts/preflight.sh" -p ws-core)
-printf '%s\n' "$pf_ok" | grep -q 'multi-crate workspace (2 members): ws-core ws-cli' || {
+grep -q 'multi-crate workspace (2 members): ws-core ws-cli' <<<"$pf_ok" || {
   echo "FAIL: preflight did not report multi-crate workspace members: $pf_ok" >&2
   exit 1
 }
-printf '%s\n' "$pf_ok" | grep -q 'workspace package: ws-core' || {
+grep -q 'workspace package: ws-core' <<<"$pf_ok" || {
   echo "FAIL: preflight did not confirm workspace package ws-core: $pf_ok" >&2
   exit 1
 }
@@ -381,7 +381,7 @@ test "$pf_bad_rc" -eq 1 || {
   echo "FAIL: preflight with unknown package should exit 1, got $pf_bad_rc" >&2
   exit 1
 }
-printf '%s\n' "$pf_bad" | grep -q "workspace package 'missing-crate' not found" || {
+grep -q "workspace package 'missing-crate' not found" <<<"$pf_bad" || {
   echo "FAIL: preflight did not report missing package: $pf_bad" >&2
   exit 1
 }
@@ -402,15 +402,15 @@ mkdir -p "$lock_target"
       echo "FAIL: gate lock timeout (GATE_LOCK_WAIT=$wait_val) should exit 3 (INCOMPLETE), got $locked_rc ($locked_out)" >&2
       exit 1
     }
-    printf '%s\n' "$locked_out" | grep -q 'gate: waiting for another gate run' || {
+    grep -q 'gate: waiting for another gate run' <<<"$locked_out" || {
       echo "FAIL: gate lock timeout output missing waiting notice: $locked_out" >&2
       exit 1
     }
-    printf '%s\n' "$locked_out" | grep -q "gate: INCOMPLETE, timed out after ${wait_val}s waiting for" || {
+    grep -q "gate: INCOMPLETE, timed out after ${wait_val}s waiting for" <<<"$locked_out" || {
       echo "FAIL: gate lock timeout output missing INCOMPLETE timeout message for ${wait_val}s: $locked_out" >&2
       exit 1
     }
-    printf '%s\n' "$locked_out" | grep -q 'GATE_LOCK_WAIT' || {
+    grep -q 'GATE_LOCK_WAIT' <<<"$locked_out" || {
       echo "FAIL: gate lock timeout output should mention GATE_LOCK_WAIT: $locked_out" >&2
       exit 1
     }
@@ -463,11 +463,11 @@ test "$wait_ok_rc" -eq 0 || {
   echo "FAIL: gate did not exit 0 after lock release (exit $wait_ok_rc): $wait_ok_out" >&2
   exit 1
 }
-printf '%s\n' "$wait_ok_out" | grep -q 'gate: waiting for another gate run' || {
+grep -q 'gate: waiting for another gate run' <<<"$wait_ok_out" || {
   echo "FAIL: gate did not print waiting notice when lock was briefly held: $wait_ok_out" >&2
   exit 1
 }
-printf '%s\n' "$wait_ok_out" | grep -q 'check: passed' || {
+grep -q 'check: passed' <<<"$wait_ok_out" || {
   echo "FAIL: gate did not pass after lock release: $wait_ok_out" >&2
   exit 1
 }
@@ -558,7 +558,7 @@ EOF
 chmod +x "$tmp/bin/rustup"
 pf_multi=$(PREFLIGHT_NO_FETCH=1 "$ws/scripts/preflight.sh")
 for comp in rustfmt clippy llvm-tools; do
-  printf '%s\n' "$pf_multi" | grep -q "ok       component $comp" || {
+  grep -q "ok       component $comp" <<<"$pf_multi" || {
     echo "FAIL: preflight did not verify multiline component $comp: $pf_multi" >&2
     exit 1
   }
@@ -581,7 +581,7 @@ test "$pf_miss_rc" -eq 1 || {
   echo "FAIL: preflight should fail for missing multiline component, got $pf_miss_rc" >&2
   exit 1
 }
-printf '%s\n' "$pf_miss" | grep -q 'MISSING  component rust-analyzer' || {
+grep -q 'MISSING  component rust-analyzer' <<<"$pf_miss" || {
   echo "FAIL: preflight did not report missing multiline component: $pf_miss" >&2
   exit 1
 }
@@ -601,11 +601,11 @@ test "$pf_empty_rc" -eq 1 || {
   echo "FAIL: preflight should fail on empty components = [], got $pf_empty_rc" >&2
   exit 1
 }
-printf '%s\n' "$pf_empty" | grep -q 'components in rust-toolchain.toml is empty' || {
+grep -q 'components in rust-toolchain.toml is empty' <<<"$pf_empty" || {
   echo "FAIL: preflight did not report empty components list clearly: $pf_empty" >&2
   exit 1
 }
-if printf '%s\n' "$pf_empty" | grep -q 'could not parse'; then
+if grep -q 'could not parse' <<<"$pf_empty"; then
   echo "FAIL: components = [] should not report 'could not parse': $pf_empty" >&2
   exit 1
 fi
@@ -624,7 +624,7 @@ test "$pf_malformed_rc" -eq 1 || {
   echo "FAIL: preflight should fail on malformed components, got $pf_malformed_rc" >&2
   exit 1
 }
-printf '%s\n' "$pf_malformed" | grep -q 'could not parse' || {
+grep -q 'could not parse' <<<"$pf_malformed" || {
   echo "FAIL: malformed components should report 'could not parse': $pf_malformed" >&2
   exit 1
 }
@@ -936,7 +936,8 @@ fi
 # 5. Verify #111 init-firewall.sh static & dynamic invariants and compose.firewall.yaml
 fw_src="$root/template/.devcontainer/{% if with_firewall %}firewall{% endif %}/init-firewall.sh"
 fw_compose="$root/template/.devcontainer/{% if with_firewall %}compose.firewall.yaml{% endif %}"
-if grep -v '^[[:space:]]*#' "$fw_src" | grep -q 'OUTPUT ACCEPT'; then
+fw_uncommented=$(grep -v '^[[:space:]]*#' "$fw_src" || true)
+if grep -q 'OUTPUT ACCEPT' <<<"$fw_uncommented"; then
   echo "FAIL: init-firewall.sh must not set OUTPUT ACCEPT" >&2
   exit 1
 fi
@@ -1061,7 +1062,7 @@ grep -qxF 'getent:*' "$fw_events" || {
   echo "FAIL: pathname globbing expanded * in RDC_FIREWALL_ALLOW: $(cat "$fw_events")" >&2
   exit 1
 }
-if printf '%s\n' "$glob_out" | grep -q 'glob-expanded-file'; then
+if grep -q 'glob-expanded-file' <<<"$glob_out"; then
   echo "FAIL: glob expanded filename leaked into firewall output: $glob_out" >&2
   exit 1
 fi
@@ -1073,7 +1074,7 @@ ip6_err=$(PATH="$fw_dir/bin:$PATH" FAKE_IP6_FAIL=1 RDC_FIREWALL_ALLOW='index.cra
 ip6_rc=$?
 set -e
 test "$ip6_rc" -eq 1 || { echo "FAIL: expected exit 1 when ip6tables fails with IPv6 enabled" >&2; exit 1; }
-printf '%s\n' "$ip6_err" | grep -q 'ip6tables unavailable while IPv6 is enabled' || {
+grep -q 'ip6tables unavailable while IPv6 is enabled' <<<"$ip6_err" || {
   echo "FAIL: missing IPv6 refusal message: $ip6_err" >&2
   exit 1
 }

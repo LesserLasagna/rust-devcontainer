@@ -575,4 +575,148 @@ assert surfaces["examples/"] == ["examples/claude-stop-hook/README.md"]
 assert surfaces["factory/"] == ["factory/automations/issue-triage/automation.md"]
 PY
 
-printf 'PASS: negative regression suite verified all validator failure modes, install-into --help parity, docker-less release-health fallback, factory YAML parsing, PR review buckets, and maintainer host bootstrap\n'
+# 11. check-agents.py: validates all tracked Markdown docs (relative links, heading anchors, script paths)
+md_work="$tmp/md-work"
+rm -rf "$md_work"
+cp -a "$base" "$md_work"
+cat <<'EOF' >>"$md_work/docs/supply-chain.md"
+
+See [missing guide](does-not-exist.md).
+EOF
+expect_fail "check-agents broken relative link in non-AGENTS doc" \
+  python3 "$root/scripts/check-agents.py" --root "$md_work"
+
+rm -rf "$md_work"
+cp -a "$base" "$md_work"
+cat <<'EOF' >>"$md_work/docs/runbooks/review-workflow.md"
+
+See [bad anchor](../../README.md#definitely-missing-heading-anchor).
+EOF
+expect_fail "check-agents broken heading anchor in nested doc" \
+  python3 "$root/scripts/check-agents.py" --root "$md_work"
+
+rm -rf "$md_work"
+cp -a "$base" "$md_work"
+cat <<'EOF' >>"$md_work/docs/contract.md"
+
+Run `scripts/nonexistent-helper` or `python3 scripts/missing-tool.py`.
+EOF
+expect_fail "check-agents missing script reference in non-AGENTS doc" \
+  python3 "$root/scripts/check-agents.py" --root "$md_work"
+
+# 12. check-shell-patterns.py: catches pipe-to-quiet-grep under pipefail and ignores safe forms
+shell_work="$tmp/shell-patterns-work"
+rm -rf "$shell_work"
+mkdir -p "$shell_work/scripts"
+
+# Positive fixture: safe patterns under pipefail + pipe-to-grep-q without pipefail
+cat <<'EOF' >"$shell_work/scripts/safe.sh"
+#!/usr/bin/env bash
+set -euo pipefail
+out="hello world"
+# printf '%s\n' "$out" | grep -q hello
+grep -q hello <<<"$out"
+false || grep -q hello <<<"$out"
+printf '%s\n' "$out" | grep -e -q
+printf '%s\n' "$out" | grep -- -q
+cat <<'DOC'
+printf '%s\n' "$out" | grep -q hello
+DOC
+msg="literal | grep -q string"
+printf '%s\n' "$msg" >/dev/null
+EOF
+
+cat <<'EOF' >"$shell_work/scripts/no-pipefail.sh"
+#!/usr/bin/env sh
+set -eu
+printf 'ok\n' | grep -q ok
+EOF
+python3 "$root/scripts/check-shell-patterns.py" --root "$shell_work" >/dev/null
+
+# Negative cases under pipefail
+cat <<'EOF' >"$shell_work/scripts/bad-short.sh"
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'hello\n' | grep -qxF hello
+EOF
+expect_fail "check-shell-patterns single-line pipe to grep -qxF" \
+  python3 "$root/scripts/check-shell-patterns.py" --root "$shell_work"
+rm -f "$shell_work/scripts/bad-short.sh"
+
+cat <<'EOF' >"$shell_work/scripts/bad-multiline.sh"
+#!/usr/bin/env bash
+set -o pipefail
+printf 'hello\n' |
+  grep --silent hello
+EOF
+expect_fail "check-shell-patterns multiline pipe to grep --silent" \
+  python3 "$root/scripts/check-shell-patterns.py" --root "$shell_work"
+rm -f "$shell_work/scripts/bad-multiline.sh"
+
+cat <<'EOF' >"$shell_work/scripts/bad-pipe-stderr.sh"
+#!/usr/bin/env bash
+set -eo pipefail
+printf 'hello\n' |& grep --quiet hello
+EOF
+expect_fail "check-shell-patterns |& pipe to grep --quiet" \
+  python3 "$root/scripts/check-shell-patterns.py" --root "$shell_work"
+rm -f "$shell_work/scripts/bad-pipe-stderr.sh"
+
+cat <<'EOF' >"$shell_work/scripts/bad-cmdsub.sh"
+#!/usr/bin/env bash
+set -euo pipefail
+x="$(printf 'hello\n' | grep -q hello)"
+EOF
+expect_fail "check-shell-patterns command substitution inside double quotes" \
+  python3 "$root/scripts/check-shell-patterns.py" --root "$shell_work"
+rm -f "$shell_work/scripts/bad-cmdsub.sh"
+
+# Verify current repository working tree passes both checkers
+python3 "$root/scripts/check-shell-patterns.py" --root "$root" >/dev/null
+python3 "$root/scripts/check-agents.py" --root "$root" >/dev/null
+
+# 13. image/install-tools.sh download_archive retry policy + Copier cache key/stamp invariants
+python3 - "$root" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+
+install_tools = (root / "image/install-tools.sh").read_text(encoding="utf-8")
+m = re.search(r"download_archive\(\)\s*\{.*?\n\}", install_tools, re.DOTALL)
+assert m, "could not locate download_archive() in image/install-tools.sh"
+fn_body = m.group(0)
+for flag in (
+    "--retry 5",
+    "--retry-all-errors",
+    "--retry-max-time 120",
+    "--connect-timeout 10",
+    "--max-time 120",
+):
+    assert flag in fn_body, f"download_archive() missing {flag!r}: {fn_body}"
+assert "--retry-delay" not in fn_body, f"download_archive() should use exponential backoff, not --retry-delay: {fn_body}"
+
+pr_checks = (root / ".github/workflows/pr-checks.yml").read_text(encoding="utf-8")
+assert "hashFiles('tools/copier/Dockerfile', 'tools/copier/requirements.txt')" in pr_checks, (
+    "pr-checks.yml Copier cache key must hash both Dockerfile and requirements.txt"
+)
+
+render_sh = (root / "tests/render.sh").read_text(encoding="utf-8")
+assert 'cache_stamp="$image|$version|$req_sha"' in render_sh, (
+    "tests/render.sh cache_stamp must include requirements.txt SHA-256"
+)
+assert "--require-hashes" in render_sh, (
+    "tests/render.sh must install Copier deps using --require-hashes -r /requirements.txt"
+)
+PY
+
+# Verify tests/render.sh fails clearly when tools/copier/requirements.txt is missing
+render_work="$tmp/render-work"
+rm -rf "$render_work"
+cp -a "$base" "$render_work"
+cp "$root/tests/render.sh" "$render_work/tests/render.sh"
+rm -f "$render_work/tools/copier/requirements.txt"
+expect_fail "tests/render.sh missing tools/copier/requirements.txt" "$render_work/tests/render.sh"
+
+printf 'PASS: negative regression suite verified all validator failure modes, shell-pattern checks, all-doc link/anchor checks, retry/cache invariants, install-into --help parity, docker-less release-health fallback, factory YAML parsing, PR review buckets, and maintainer host bootstrap\n'
