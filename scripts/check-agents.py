@@ -19,7 +19,7 @@ from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 
-FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
+FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.*?)\s*$")
 INLINE_CODE_RE = re.compile(r"`([^`]+)`")
 LINK_TEXT_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
@@ -35,18 +35,15 @@ PLACEHOLDER_PATTERNS = (
     re.compile(r"\.\.\.|…"),
 )
 
-VALID_RUN_STAGES = frozenset({
-    "all",
-    "core",
-    "lint",
-    "distribution",
-    "lsp",
-    "firewall",
-})
+
+def _strip_dot_slash(token: str) -> str:
+    while token.startswith("./"):
+        token = token.removeprefix("./")
+    return token
 
 
 def markdown_lines(path: Path) -> list[tuple[int, str]]:
-    """Yield (1-based line number, text) outside fenced code blocks."""
+    """Return (1-based line number, text) entries outside fenced code blocks."""
     lines: list[tuple[int, str]] = []
     fence_char: str | None = None
     fence_len = 0
@@ -64,7 +61,7 @@ def markdown_lines(path: Path) -> list[tuple[int, str]]:
                 continue
             lines.append((lineno, line))
         else:
-            close_re = re.compile(rf"^\s{{0,3}}{re.escape(fence_char)}{{{fence_len},}}\s*$")
+            close_re = re.compile(rf"^\s*{re.escape(fence_char)}{{{fence_len},}}\s*$")
             if close_re.match(line):
                 fence_char = None
                 fence_len = 0
@@ -83,18 +80,20 @@ def _slugify_heading(raw_heading: str) -> str:
 
 
 def anchors(path: Path) -> set[str]:
-    counts: dict[str, int] = {}
     found: set[str] = set()
     for _, line in markdown_lines(path):
         match = HEADING_RE.match(line)
         if not match:
             continue
-        slug = _slugify_heading(match.group(1))
-        if not slug:
+        base = _slugify_heading(match.group(1))
+        if not base:
             continue
-        seen = counts.get(slug, 0)
-        counts[slug] = seen + 1
-        found.add(slug if seen == 0 else f"{slug}-{seen}")
+        slug = base
+        suffix = 0
+        while slug in found:
+            suffix += 1
+            slug = f"{base}-{suffix}"
+        found.add(slug)
     return found
 
 
@@ -107,12 +106,13 @@ def is_placeholder(value: str) -> bool:
 
 
 def local_path(token: str, root: Path = ROOT) -> Path | None:
-    cleaned = token.lstrip("./")
+    cleaned = _strip_dot_slash(token).lstrip("/")
     if not cleaned:
         return None
-    candidate = (root / cleaned).resolve()
+    resolved_root = root.resolve()
+    candidate = (resolved_root / cleaned).resolve()
     try:
-        candidate.relative_to(root.resolve())
+        candidate.relative_to(resolved_root)
     except ValueError:
         return None
     return candidate
@@ -131,16 +131,12 @@ def _extract_markdown_links(line: str) -> list[str]:
             while i + ticks < n and line[i + ticks] == "`":
                 ticks += 1
             end = line.find("`" * ticks, i + ticks)
-            if end == -1:
-                i += ticks
-            else:
-                i = end + ticks
+            i = (i + ticks) if end == -1 else (end + ticks)
             continue
         if ch == "\\" and i + 1 < n:
             i += 2
             continue
         if ch == "[":
-            # Scan link text (allowing inline code and one level of nested brackets)
             j = i + 1
             bracket_depth = 1
             while j < n and bracket_depth > 0:
@@ -185,7 +181,6 @@ def _extract_markdown_links(line: str) -> list[str]:
                 if paren_depth == 0:
                     raw_dest = line[dest_start : k - 1].strip()
                     if raw_dest:
-                        # Strip optional title: `path.md "title"` or `path.md 'title'`
                         dest = raw_dest.split()[0]
                         targets.append(dest)
                     i = k
@@ -225,7 +220,7 @@ def check_link(
         return f"link target escapes repository root: {link}"
     if not target.exists():
         return f"missing link target: {link}"
-    if url.fragment and target.suffix == ".md":
+    if url.fragment and target.suffix.lower() == ".md":
         if anchor_cache is None:
             known = anchors(target)
         else:
@@ -240,7 +235,7 @@ def check_link(
 
 
 def executable(path: Path) -> bool:
-    return path.is_file() and bool(path.stat().st_mode & 0o111)
+    return path.is_file() and os.access(path, os.X_OK)
 
 
 def rendered_template_paths(root: Path) -> set[str]:
@@ -264,11 +259,87 @@ def rendered_template_paths(root: Path) -> set[str]:
     return found
 
 
+def run_sh_stages(root: Path, stage_cache: dict[Path, set[str] | None] | None = None) -> set[str] | None:
+    """Parse valid self-test stages from tests/run.sh's `case \"$stage\" in` dispatch."""
+    resolved = root.resolve()
+    if stage_cache is not None and resolved in stage_cache:
+        return stage_cache[resolved]
+
+    script = resolved / "tests/run.sh"
+    stages: set[str] | None = None
+    if script.is_file():
+        dispatch = re.search(
+            r'^\s*case "\$stage" in\n(.*?)^\s*esac\b',
+            script.read_text(encoding="utf-8"),
+            re.M | re.S,
+        )
+        if dispatch:
+            arms = re.findall(r"^\s*([\w|\- ]+)\)", dispatch[1], re.M)
+            stages = {stage.strip() for arm in arms for stage in arm.split("|") if stage.strip()}
+
+    if stage_cache is not None:
+        stage_cache[resolved] = stages
+    return stages
+
+
 def _strip_env_prefix(tokens: list[str]) -> list[str]:
     idx = 0
     while idx < len(tokens) and ENV_ASSIGN_RE.match(tokens[idx]):
         idx += 1
     return tokens[idx:]
+
+
+def _looks_like_checked_command(command: str, *, strict_root: bool) -> bool:
+    stripped = command.strip()
+    if not stripped:
+        return False
+    # Strip simple leading VAR=val prefixes before checking command shape.
+    parts = stripped.split()
+    idx = 0
+    while idx < len(parts) and ENV_ASSIGN_RE.match(parts[idx]):
+        idx += 1
+    if idx >= len(parts):
+        return False
+    head = parts[idx]
+    cleaned_head = _strip_dot_slash(head)
+    if head in {"python3", "python", "bash", "sh"}:
+        return True
+    if cleaned_head.startswith(("scripts/", "tests/")):
+        return True
+    if strict_root and (
+        head == "shellcheck"
+        or (head == "docker" and idx + 1 < len(parts) and parts[idx + 1] == "build")
+        or head.startswith("./")
+    ):
+        return True
+    return False
+
+
+def _validate_run_sh_args(
+    args: list[str],
+    root: Path,
+    *,
+    strict_root: bool,
+    stage_cache: dict[Path, set[str] | None] | None,
+) -> list[str]:
+    stages = run_sh_stages(root, stage_cache)
+    if stages is None:
+        return ["could not read the stage dispatch in tests/run.sh"]
+    errors: list[str] = []
+    for arg in args:
+        if arg.startswith("-") or is_placeholder(arg):
+            continue
+        if strict_root:
+            if arg not in stages:
+                errors.append(f"unknown tests/run.sh stage in AGENTS.md: {arg}")
+        else:
+            for stage in arg.split("|"):
+                if is_placeholder(stage):
+                    continue
+                if stage not in stages:
+                    errors.append(f"unknown tests/run.sh stage: {arg}")
+                    break
+    return errors
 
 
 def check_command(
@@ -277,13 +348,16 @@ def check_command(
     *,
     strict_root: bool = True,
     template_paths: set[str] | None = None,
+    stage_cache: dict[Path, set[str] | None] | None = None,
 ) -> list[str]:
     errors: list[str] = []
-    if is_placeholder(command):
+    if not _looks_like_checked_command(command, strict_root=strict_root):
         return errors
     try:
         raw_tokens = shlex.split(command)
-    except ValueError:
+    except ValueError as exc:
+        if strict_root:
+            return [f"malformed command syntax in {command!r}: {exc}"]
         return errors
     tokens = _strip_env_prefix(raw_tokens)
     if not tokens:
@@ -293,29 +367,40 @@ def check_command(
     tmpl = set() if template_paths is None else template_paths
 
     if strict_root and cmd == "shellcheck":
-        for tok in tokens[1:]:
-            if tok.startswith("-"):
+        args = tokens[1:]
+        if len(args) < 2 or args[0] != "-x":
+            errors.append("expected shellcheck -x SCRIPT [SCRIPT ...]")
+            return errors
+        for tok in args[1:]:
+            if is_placeholder(tok):
                 continue
             target = local_path(tok, root)
-            if target is None or not target.is_file():
+            if target is None or not target.exists():
                 errors.append(f"shellcheck target does not exist: {tok}")
+            elif not executable(target):
+                errors.append(f"shellcheck target is not executable: {tok}")
         return errors
 
     if strict_root and cmd == "docker" and len(tokens) >= 2 and tokens[1] == "build":
-        context = tokens[-1]
-        target = local_path(context, root)
-        if target is None or not (target / "Dockerfile").is_file():
-            errors.append(f"docker build context has no Dockerfile: {context}")
+        args = tokens[2:]
+        if len(args) != 1 and not (len(args) == 3 and args[0] in ("-t", "--tag")):
+            errors.append("expected docker build [-t TAG] CONTEXT")
+            return errors
+        context = args[-1]
+        if not is_placeholder(context):
+            target = local_path(context, root)
+            if target is None or not (target / "Dockerfile").is_file():
+                errors.append(f"docker build context has no Dockerfile: {context}")
         return errors
 
     if cmd in {"python3", "python"}:
         for tok in tokens[1:]:
+            if tok in ("-c", "-m"):
+                break
             if tok.startswith("-"):
                 continue
-            if tok.endswith(".py"):
-                if is_placeholder(tok):
-                    break
-                cleaned = tok.lstrip("./")
+            if tok.endswith(".py") and not is_placeholder(tok):
+                cleaned = _strip_dot_slash(tok)
                 if not strict_root and not cleaned.startswith(("scripts/", "tests/")):
                     break
                 target = local_path(tok, root)
@@ -327,16 +412,16 @@ def check_command(
     if cmd in {"bash", "sh"} and len(tokens) >= 2:
         script_tok = next((t for t in tokens[1:] if not t.startswith("-")), "")
         if script_tok and not is_placeholder(script_tok):
-            cleaned = script_tok.lstrip("./")
+            cleaned = _strip_dot_slash(script_tok)
             if cleaned.startswith(("scripts/", "tests/")):
                 target = local_path(script_tok, root)
                 if (target is None or not target.is_file()) and cleaned not in tmpl:
                     errors.append(f"referenced script does not exist: {script_tok}")
         return errors
 
-    cleaned_cmd = cmd.lstrip("./")
+    cleaned_cmd = _strip_dot_slash(cmd)
     if cmd.startswith("./") or cleaned_cmd.startswith(("scripts/", "tests/")):
-        if cleaned_cmd.endswith("/"):
+        if cleaned_cmd.endswith("/") or is_placeholder(cmd):
             return errors
         if not strict_root and not cleaned_cmd.startswith(("scripts/", "tests/")):
             return errors
@@ -346,21 +431,27 @@ def check_command(
                 errors.append(f"referenced command does not exist: {cmd}")
             elif not executable(target):
                 errors.append(f"referenced command is not executable: {cmd}")
-            elif cleaned_cmd == "tests/run.sh":
-                for arg in tokens[1:]:
-                    if arg not in VALID_RUN_STAGES:
-                        errors.append(f"unknown tests/run.sh stage in AGENTS.md: {arg}")
+            elif target == (root.resolve() / "tests/run.sh"):
+                errors.extend(
+                    _validate_run_sh_args(
+                        tokens[1:],
+                        root,
+                        strict_root=True,
+                        stage_cache=stage_cache,
+                    )
+                )
         else:
             if (target is None or not target.exists()) and cleaned_cmd not in tmpl:
                 errors.append(f"referenced path does not exist: {cmd}")
-            elif cleaned_cmd == "tests/run.sh":
-                for arg in tokens[1:]:
-                    if arg.startswith("-"):
-                        continue
-                    for stage in arg.split("|"):
-                        if stage not in VALID_RUN_STAGES:
-                            errors.append(f"unknown tests/run.sh stage: {arg}")
-                            break
+            elif target == (root.resolve() / "tests/run.sh"):
+                errors.extend(
+                    _validate_run_sh_args(
+                        tokens[1:],
+                        root,
+                        strict_root=False,
+                        stage_cache=stage_cache,
+                    )
+                )
 
     return errors
 
@@ -418,6 +509,7 @@ def main(argv: list[str] | None = None) -> int:
 
     tmpl_paths = rendered_template_paths(root)
     anchor_cache: dict[Path, set[str]] = {}
+    stage_cache: dict[Path, set[str] | None] = {}
     errors: list[str] = []
 
     for md_path in md_files:
@@ -434,6 +526,7 @@ def main(argv: list[str] | None = None) -> int:
                     root,
                     strict_root=strict,
                     template_paths=tmpl_paths,
+                    stage_cache=stage_cache,
                 ):
                     errors.append(f"{rel}:{lineno}: {err}")
 

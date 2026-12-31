@@ -40,7 +40,7 @@ TEMPLATE_EXACT = frozenset({"copier.yml"})
 CI_PREFIXES = (".github/", "scripts/", "tests/", ".githooks/", "config/", ".devcontainer/")
 CI_EXACT = frozenset({"justfile"})
 DOCS_PREFIXES = ("docs/", ".claude/", "examples/")
-DOCS_EXACT = frozenset({"README.md", "AGENTS.md", "CONTRIBUTING.md", "CODE_OF_CONDUCT.md", "SECURITY.md"})
+DOCS_EXACT = frozenset({"README.md", "AGENTS.md", "CODING_STANDARDS.md", "CONTRIBUTING.md", "CODE_OF_CONDUCT.md", "SECURITY.md"})
 FACTORY_PREFIXES = ("factory/", ".factory/")
 
 

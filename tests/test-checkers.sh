@@ -575,6 +575,22 @@ assert surfaces["examples/"] == ["examples/claude-stop-hook/README.md"]
 assert surfaces["factory/"] == ["factory/automations/issue-triage/automation.md"]
 PY
 
+expect_fail_match() {
+  local desc="$1"
+  local pattern="$2"
+  shift 2
+  local err_file="$tmp/expect-fail.err"
+  if "$@" >/dev/null 2>"$err_file"; then
+    printf 'FAIL: expected failure for %s\n' "$desc" >&2
+    exit 1
+  fi
+  if ! grep -qE -- "$pattern" "$err_file"; then
+    printf 'FAIL: %s failed with unexpected stderr (wanted /%s/):\n' "$desc" "$pattern" >&2
+    cat "$err_file" >&2
+    exit 1
+  fi
+}
+
 # 11. check-agents.py: validates all tracked Markdown docs (relative links, heading anchors, script paths)
 md_work="$tmp/md-work"
 rm -rf "$md_work"
@@ -583,7 +599,8 @@ cat <<'EOF' >>"$md_work/docs/supply-chain.md"
 
 See [missing guide](does-not-exist.md).
 EOF
-expect_fail "check-agents broken relative link in non-AGENTS doc" \
+expect_fail_match "check-agents broken relative link in non-AGENTS doc" \
+  'docs/supply-chain\.md:.*missing link target: does-not-exist\.md' \
   python3 "$root/scripts/check-agents.py" --root "$md_work"
 
 rm -rf "$md_work"
@@ -592,7 +609,8 @@ cat <<'EOF' >>"$md_work/docs/runbooks/review-workflow.md"
 
 See [bad anchor](../../README.md#definitely-missing-heading-anchor).
 EOF
-expect_fail "check-agents broken heading anchor in nested doc" \
+expect_fail_match "check-agents broken heading anchor in nested doc" \
+  'docs/runbooks/review-workflow\.md:.*missing heading anchor #definitely-missing-heading-anchor in README\.md' \
   python3 "$root/scripts/check-agents.py" --root "$md_work"
 
 rm -rf "$md_work"
@@ -601,8 +619,38 @@ cat <<'EOF' >>"$md_work/docs/contract.md"
 
 Run `scripts/nonexistent-helper` or `python3 scripts/missing-tool.py`.
 EOF
-expect_fail "check-agents missing script reference in non-AGENTS doc" \
+expect_fail_match "check-agents missing script reference in non-AGENTS doc" \
+  'docs/contract\.md:.*referenced path does not exist: scripts/nonexistent-helper' \
   python3 "$root/scripts/check-agents.py" --root "$md_work"
+
+rm -rf "$md_work"
+cp -a "$base" "$md_work"
+cat <<'EOF' >>"$md_work/AGENTS.md"
+
+- Missing script with placeholder arg: `scripts/missing-helper --pr <number>`
+EOF
+expect_fail_match "check-agents missing script even when argument contains placeholder" \
+  'AGENTS\.md:.*referenced command does not exist: scripts/missing-helper' \
+  python3 "$root/scripts/check-agents.py" --root "$md_work"
+
+rm -rf "$md_work"
+cp -a "$base" "$md_work"
+cat <<'EOF' >>"$md_work/AGENTS.md"
+
+- Bad shellcheck invocation: `shellcheck scripts/release`
+EOF
+expect_fail_match "check-agents shellcheck requires -x" \
+  'AGENTS\.md:.*expected shellcheck -x' \
+  python3 "$root/scripts/check-agents.py" --root "$md_work"
+
+# Hidden dot-directory paths (e.g. .factory/...) must not be mangled by prefix stripping
+rm -rf "$md_work"
+cp -a "$base" "$md_work"
+cat <<'EOF' >>"$md_work/docs/contract.md"
+
+See [guardrail hook](../.factory/hooks/protect-critical-files.sh).
+EOF
+python3 "$root/scripts/check-agents.py" --root "$md_work" >/dev/null
 
 # 12. check-shell-patterns.py: catches pipe-to-quiet-grep under pipefail and ignores safe forms
 shell_work="$tmp/shell-patterns-work"
@@ -639,7 +687,8 @@ cat <<'EOF' >"$shell_work/scripts/bad-short.sh"
 set -euo pipefail
 printf 'hello\n' | grep -qxF hello
 EOF
-expect_fail "check-shell-patterns single-line pipe to grep -qxF" \
+expect_fail_match "check-shell-patterns single-line pipe to grep -qxF" \
+  'scripts/bad-short\.sh:3:' \
   python3 "$root/scripts/check-shell-patterns.py" --root "$shell_work"
 rm -f "$shell_work/scripts/bad-short.sh"
 
@@ -649,7 +698,8 @@ set -o pipefail
 printf 'hello\n' |
   grep --silent hello
 EOF
-expect_fail "check-shell-patterns multiline pipe to grep --silent" \
+expect_fail_match "check-shell-patterns multiline pipe to grep --silent" \
+  'scripts/bad-multiline\.sh:4:' \
   python3 "$root/scripts/check-shell-patterns.py" --root "$shell_work"
 rm -f "$shell_work/scripts/bad-multiline.sh"
 
@@ -658,7 +708,8 @@ cat <<'EOF' >"$shell_work/scripts/bad-pipe-stderr.sh"
 set -eo pipefail
 printf 'hello\n' |& grep --quiet hello
 EOF
-expect_fail "check-shell-patterns |& pipe to grep --quiet" \
+expect_fail_match "check-shell-patterns |& pipe to grep --quiet" \
+  'scripts/bad-pipe-stderr\.sh:3:' \
   python3 "$root/scripts/check-shell-patterns.py" --root "$shell_work"
 rm -f "$shell_work/scripts/bad-pipe-stderr.sh"
 
@@ -667,9 +718,50 @@ cat <<'EOF' >"$shell_work/scripts/bad-cmdsub.sh"
 set -euo pipefail
 x="$(printf 'hello\n' | grep -q hello)"
 EOF
-expect_fail "check-shell-patterns command substitution inside double quotes" \
+expect_fail_match "check-shell-patterns command substitution inside double quotes" \
+  'scripts/bad-cmdsub\.sh:3:' \
   python3 "$root/scripts/check-shell-patterns.py" --root "$shell_work"
 rm -f "$shell_work/scripts/bad-cmdsub.sh"
+
+# Tokenizer edge cases: heredoc inside $(...) (as in scripts/install-into) must NOT hide later violations
+cat <<'EOF' >"$shell_work/scripts/bad-after-cmdsub-heredoc.sh"
+#!/usr/bin/env bash
+set -euo pipefail
+resolved_ref=$(python3 - <<'PY'
+print("v1.0.0 | grep -q ignored")
+PY
+)
+printf '%s\n' "$resolved_ref" | grep -q v1
+EOF
+expect_fail_match "check-shell-patterns violation after heredoc inside command substitution" \
+  'scripts/bad-after-cmdsub-heredoc\.sh:7:' \
+  python3 "$root/scripts/check-shell-patterns.py" --root "$shell_work"
+rm -f "$shell_work/scripts/bad-after-cmdsub-heredoc.sh"
+
+# Tokenizer edge case: arithmetic bit-shift << inside (( ... )) must NOT be treated as a heredoc
+cat <<'EOF' >"$shell_work/scripts/bad-after-arith-shift.sh"
+#!/usr/bin/env bash
+set -euo pipefail
+(( mask = 1 << 4 ))
+if (( (1 << 2) == 4 )); then
+  printf 'ok\n' | grep -q ok
+fi
+EOF
+expect_fail_match "check-shell-patterns violation after (( 1 << 4 )) bit-shift" \
+  'scripts/bad-after-arith-shift\.sh:5:' \
+  python3 "$root/scripts/check-shell-patterns.py" --root "$shell_work"
+rm -f "$shell_work/scripts/bad-after-arith-shift.sh"
+
+# Option parsing edge case: --color takes an optional =WHEN argument, never consumes the next token
+cat <<'EOF' >"$shell_work/scripts/bad-color-flag.sh"
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'hello\n' | grep --color -q hello
+EOF
+expect_fail_match "check-shell-patterns grep --color -q" \
+  'scripts/bad-color-flag\.sh:3:' \
+  python3 "$root/scripts/check-shell-patterns.py" --root "$shell_work"
+rm -f "$shell_work/scripts/bad-color-flag.sh"
 
 # Verify current repository working tree passes both checkers
 python3 "$root/scripts/check-shell-patterns.py" --root "$root" >/dev/null
@@ -711,12 +803,14 @@ assert "--require-hashes" in render_sh, (
 )
 PY
 
-# Verify tests/render.sh fails clearly when tools/copier/requirements.txt is missing
+# Verify tests/render.sh fails with the explicit requirements.txt guard before invoking Docker
 render_work="$tmp/render-work"
 rm -rf "$render_work"
 cp -a "$base" "$render_work"
 cp "$root/tests/render.sh" "$render_work/tests/render.sh"
 rm -f "$render_work/tools/copier/requirements.txt"
-expect_fail "tests/render.sh missing tools/copier/requirements.txt" "$render_work/tests/render.sh"
+expect_fail_match "tests/render.sh missing tools/copier/requirements.txt" \
+  'missing hash-pinned requirements file' \
+  "$render_work/tests/render.sh"
 
 printf 'PASS: negative regression suite verified all validator failure modes, shell-pattern checks, all-doc link/anchor checks, retry/cache invariants, install-into --help parity, docker-less release-health fallback, factory YAML parsing, PR review buckets, and maintainer host bootstrap\n'

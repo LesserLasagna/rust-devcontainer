@@ -39,8 +39,6 @@ GREP_LONG_ARG_OPTS = frozenset({
     "--exclude-from",
     "--exclude-dir",
     "--binary-files",
-    "--color",
-    "--colour",
 })
 
 
@@ -189,28 +187,37 @@ def tokenize_shell(text: str) -> list[tuple[int, str, str]]:
         word_chars.append(nxt)
         i += 2
 
-    def consume_dollar_paren() -> None:
+    def consume_arith(prefix: str) -> None:
         nonlocal i, line, word_line
+        if not word_chars:
+            word_line = line
+        word_chars.append(prefix)
+        i += len(prefix)
+        # Track balanced single parens inside (( ... )) / $(( ... )) so
+        # nested grouping like (( (1 << 4) + 1 )) never misparses << as heredoc.
+        depth = 2
+        while i < n and depth > 0:
+            c = text[i]
+            if c == "\\" and i + 1 < n:
+                if text[i + 1] == "\n":
+                    line += 1
+                word_chars.append(c)
+                word_chars.append(text[i + 1])
+                i += 2
+                continue
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            elif c == "\n":
+                line += 1
+            word_chars.append(c)
+            i += 1
+
+    def consume_dollar_paren() -> None:
+        nonlocal i
         if i + 2 < n and text[i + 2] == "(":
-            if not word_chars:
-                word_line = line
-            word_chars.append("$((")
-            i += 3
-            depth = 1
-            while i < n and depth > 0:
-                if text[i : i + 2] == "((":
-                    depth += 1
-                    word_chars.append("((")
-                    i += 2
-                elif text[i : i + 2] == "))":
-                    depth -= 1
-                    word_chars.append("))")
-                    i += 2
-                else:
-                    if text[i] == "\n":
-                        line += 1
-                    word_chars.append(text[i])
-                    i += 1
+            consume_arith("$((")
             return
         flush_word()
         tokens.append((line, "SEP", "$("))
@@ -253,13 +260,14 @@ def tokenize_shell(text: str) -> list[tuple[int, str, str]]:
             i += 1
             continue
 
-        # Newline
+        # Newline — POSIX consumes pending heredocs at the next unquoted newline,
+        # including inside $(...) command substitutions.
         if ch == "\n":
             flush_word()
             tokens.append((line, "SEP", "\n"))
             i += 1
             line += 1
-            if not mode_stack and pending_heredocs:
+            if pending_heredocs:
                 consume_heredocs()
             continue
 
@@ -373,6 +381,10 @@ def tokenize_shell(text: str) -> list[tuple[int, str, str]]:
             continue
 
         if ch == "(":
+            if not word_chars and i + 1 < n and text[i + 1] == "(":
+                consume_arith("((")
+                flush_word()
+                continue
             flush_word()
             tokens.append((line, "GROUP_OPEN", "("))
             if mode_stack:

@@ -408,6 +408,11 @@ assert_pr_labels "CODE_OF_CONDUCT.md -> area: docs" \
   --title 'docs(community): add CODE_OF_CONDUCT.md' \
   --files CODE_OF_CONDUCT.md
 
+assert_pr_labels "CODING_STANDARDS.md -> area: docs" \
+  '["area: docs", "type: docs"]' \
+  --title 'docs: update coding standards' \
+  --files CODING_STANDARDS.md
+
 assert_pr_labels "unknown prefix fallback" \
   '[]' \
   --title 'WIP experimental change' \
