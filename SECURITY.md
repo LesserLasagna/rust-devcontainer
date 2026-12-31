@@ -4,17 +4,18 @@
 
 Starting at `v1.0.0`, `rust-devcontainer` follows Semantic Versioning 2.0.0 as
 defined in [docs/contract.md](docs/contract.md). Security updates are delivered
-only for the active `1.0.x` release line.
+only for the active `1.1.x` release line.
 
 | Version | Supported | Notes |
 | --- | --- | --- |
-| `1.0.x` | Yes | Active security patches for template (`v1.0.x`) and OCI image (`image-v1.0.x`) releases |
+| `1.1.x` | Yes | Active security patches for template (`v1.1.x`) and OCI image (`image-v1.1.x`) releases |
+| `1.0.x` | No | Unsupported (superseded by `1.1.x`) |
 | `< 1.0.0` | No | Pre-1.0 releases; upgrade to `v1.0.0` or later via `copier update` |
 
 Kit template tags (`vX.Y.Z`) and OCI image tags (`image-vX.Y.Z`) are decoupled.
 Depending on the affected layer, a security fix may ship as a template-only
-patch (`v1.0.x`), a rebuilt digest-pinned OCI image (`image-v1.0.x` with a
-matching `v1.0.x` kit tag), or both.
+patch (`v1.1.x`), a rebuilt digest-pinned OCI image (`image-v1.1.x` with a
+matching `v1.1.x` kit tag), or both.
 
 ## Reporting a Vulnerability
 
