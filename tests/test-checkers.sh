@@ -643,6 +643,17 @@ expect_fail_match "check-agents shellcheck requires -x" \
   'AGENTS\.md:.*expected shellcheck -x' \
   python3 "$root/scripts/check-agents.py" --root "$md_work"
 
+# Strict AGENTS.md mode rejects unknown flags/globs passed to tests/run.sh
+rm -rf "$md_work"
+cp -a "$base" "$md_work"
+cat <<'EOF' >>"$md_work/AGENTS.md"
+
+- Invalid stage flag: `tests/run.sh -v`
+EOF
+expect_fail_match "check-agents rejects unknown flag on tests/run.sh in AGENTS.md" \
+  'AGENTS\.md:.*unknown tests/run\.sh stage in AGENTS\.md: -v' \
+  python3 "$root/scripts/check-agents.py" --root "$md_work"
+
 # Hidden dot-directory paths (e.g. .factory/...) must not be mangled by prefix stripping
 rm -rf "$md_work"
 cp -a "$base" "$md_work"
@@ -763,9 +774,48 @@ expect_fail_match "check-shell-patterns grep --color -q" \
   python3 "$root/scripts/check-shell-patterns.py" --root "$shell_work"
 rm -f "$shell_work/scripts/bad-color-flag.sh"
 
-# Verify current repository working tree passes both checkers
-python3 "$root/scripts/check-shell-patterns.py" --root "$root" >/dev/null
-python3 "$root/scripts/check-agents.py" --root "$root" >/dev/null
+# Tokenizer edge cases: $'...' ANSI-C escaped quotes and case arm ) inside $(...)
+cat <<'EOF' >"$shell_work/scripts/bad-ansic-and-case.sh"
+#!/usr/bin/env bash
+set -euo pipefail
+quoted=$'it\'s fine'
+val="$(case "$quoted" in
+  a) printf 'a\n' ;;
+  *) printf 'b\n' | grep -q b ;;
+esac)"
+EOF
+expect_fail_match "check-shell-patterns ANSI-C quote and case arm inside command substitution" \
+  'scripts/bad-ansic-and-case\.sh:6:' \
+  python3 "$root/scripts/check-shell-patterns.py" --root "$shell_work"
+rm -f "$shell_work/scripts/bad-ansic-and-case.sh"
+
+# Extensionless script discovered via shebang (#!/usr/bin/bash)
+cat <<'EOF' >"$shell_work/scripts/extensionless-bad"
+#!/usr/bin/bash
+set -euo pipefail
+printf 'hi\n' | grep -q hi
+EOF
+expect_fail_match "check-shell-patterns extensionless shebang script" \
+  'scripts/extensionless-bad:3:' \
+  python3 "$root/scripts/check-shell-patterns.py" --root "$shell_work"
+rm -f "$shell_work/scripts/extensionless-bad"
+
+# Fail closed on non-UTF-8 shell script
+python3 - "$shell_work/scripts/bad-utf8.sh" <<'PY'
+import sys
+from pathlib import Path
+Path(sys.argv[1]).write_bytes(b"#!/usr/bin/env bash\n# \xff\xfe\nset -euo pipefail\n")
+PY
+expect_fail_match "check-shell-patterns fails closed on non-UTF-8 script" \
+  'scripts/bad-utf8\.sh:1:.*not valid UTF-8' \
+  python3 "$root/scripts/check-shell-patterns.py" --root "$shell_work"
+rm -f "$shell_work/scripts/bad-utf8.sh"
+
+# Verify current repository working tree passes both checkers with non-zero scan counts
+shell_ok=$(python3 "$root/scripts/check-shell-patterns.py" --root "$root")
+grep -qE 'shell-patterns check OK: [1-9][0-9]* shell script' <<<"$shell_ok"
+agents_ok=$(python3 "$root/scripts/check-agents.py" --root "$root")
+grep -qE 'Markdown link and command references OK \([1-9][0-9]* file' <<<"$agents_ok"
 
 # 13. image/install-tools.sh download_archive retry policy + Copier cache key/stamp invariants
 python3 - "$root" <<'PY'

@@ -97,10 +97,10 @@ def anchors(path: Path) -> set[str]:
     return found
 
 
-def is_placeholder(value: str) -> bool:
+def is_placeholder(value: str, *, allow_globs: bool = True) -> bool:
     if any(pattern.search(value) for pattern in PLACEHOLDER_PATTERNS):
         return True
-    if any(ch in value for ch in "*?[]"):
+    if allow_globs and any(ch in value for ch in "*?[]"):
         return True
     return False
 
@@ -197,7 +197,7 @@ def check_link(
     source: Path | None = None,
     anchor_cache: dict[Path, set[str]] | None = None,
 ) -> str | None:
-    if not link or is_placeholder(link):
+    if not link or is_placeholder(link, allow_globs=False):
         return None
     url = urlsplit(link)
     if url.scheme or url.netloc:
@@ -327,12 +327,14 @@ def _validate_run_sh_args(
         return ["could not read the stage dispatch in tests/run.sh"]
     errors: list[str] = []
     for arg in args:
-        if arg.startswith("-") or is_placeholder(arg):
-            continue
         if strict_root:
+            if is_placeholder(arg, allow_globs=False):
+                continue
             if arg not in stages:
                 errors.append(f"unknown tests/run.sh stage in AGENTS.md: {arg}")
         else:
+            if arg.startswith("-") or is_placeholder(arg):
+                continue
             for stage in arg.split("|"):
                 if is_placeholder(stage):
                     continue
@@ -351,12 +353,10 @@ def check_command(
     stage_cache: dict[Path, set[str] | None] | None = None,
 ) -> list[str]:
     errors: list[str] = []
-    if not _looks_like_checked_command(command, strict_root=strict_root):
-        return errors
     try:
         raw_tokens = shlex.split(command)
     except ValueError as exc:
-        if strict_root:
+        if strict_root and _looks_like_checked_command(command, strict_root=True):
             return [f"malformed command syntax in {command!r}: {exc}"]
         return errors
     tokens = _strip_env_prefix(raw_tokens)
@@ -515,7 +515,12 @@ def main(argv: list[str] | None = None) -> int:
     for md_path in md_files:
         rel = md_path.relative_to(root).as_posix()
         strict = md_path == agents
-        for lineno, line in markdown_lines(md_path):
+        try:
+            doc_lines = markdown_lines(md_path)
+        except UnicodeDecodeError as exc:
+            errors.append(f"{rel}:1: file is not valid UTF-8 ({exc})")
+            continue
+        for lineno, line in doc_lines:
             for link in _extract_markdown_links(line):
                 err = check_link(link, root, source=md_path, anchor_cache=anchor_cache)
                 if err:

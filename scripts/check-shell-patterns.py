@@ -19,7 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-SHEBANG_RE = re.compile(r"^#!\s*/(?:usr/bin/env\s+(?:-S\s+)?|bin/)(?:ba)?sh(?:\s|$)")
+SHEBANG_RE = re.compile(r"^#!\s*/(?:usr/bin/env\s+(?:-S\s+)?|(?:usr/)?bin/)(?:ba)?sh(?:\s|$)")
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 # grep options that consume the following argument (or trailing chars in a short bundle).
@@ -44,7 +44,7 @@ GREP_LONG_ARG_OPTS = frozenset({
 
 def is_shell_script(path: Path) -> bool:
     name = path.name
-    if name.endswith(".sh") or name.endswith(".sh.jinja"):
+    if name.endswith((".sh", ".sh.jinja", ".bash", ".bash.jinja")):
         return True
     try:
         with path.open("rb") as fh:
@@ -149,12 +149,18 @@ def tokenize_shell(text: str) -> list[tuple[int, str, str]]:
     word_chars: list[str] = []
     word_line = 1
     pending_heredocs: list[tuple[str, bool]] = []
-    mode_stack: list[str] = []  # "DQ", "CMD_SUB", "PAREN"
+    mode_stack: list[str] = []  # "DQ", "CMD_SUB", "PAREN", "CASE"
 
     def flush_word() -> None:
         if word_chars:
-            tokens.append((word_line, "WORD", "".join(word_chars)))
+            word = "".join(word_chars)
+            prev_kind = tokens[-1][1] if tokens else "SEP"
+            tokens.append((word_line, "WORD", word))
             word_chars.clear()
+            if (not mode_stack or mode_stack[-1] != "DQ") and word == "case" and prev_kind in {"SEP", "PIPE", "GROUP_OPEN"}:
+                mode_stack.append("CASE")
+            elif mode_stack and mode_stack[-1] == "CASE" and word == "esac":
+                mode_stack.pop()
 
     def consume_heredocs() -> None:
         nonlocal i, line
@@ -275,6 +281,26 @@ def tokenize_shell(text: str) -> list[tuple[int, str, str]]:
         if ch == "#" and not word_chars:
             nl = text.find("\n", i)
             i = n if nl == -1 else nl
+            continue
+
+        # ANSI-C quoted string $'...' (supports \' and \\ escapes)
+        if ch == "$" and i + 1 < n and text[i + 1] == "'":
+            if not word_chars:
+                word_line = line
+            i += 2
+            while i < n and text[i] != "'":
+                if text[i] == "\\" and i + 1 < n:
+                    if text[i + 1] == "\n":
+                        line += 1
+                    word_chars.append(text[i + 1])
+                    i += 2
+                    continue
+                if text[i] == "\n":
+                    line += 1
+                word_chars.append(text[i])
+                i += 1
+            if i < n:
+                i += 1
             continue
 
         # Single-quoted string
@@ -577,16 +603,16 @@ def is_quiet_grep(raw_words: list[str]) -> bool:
 
 
 def scan_file(path: Path, root: Path) -> list[str]:
+    rel = path.relative_to(root).as_posix()
     try:
         text = path.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        return []
+    except UnicodeDecodeError as exc:
+        return [f"{rel}:1: file is not valid UTF-8 and could not be scanned ({exc})"]
     tokens = tokenize_shell(text)
     commands = segment_commands(tokens)
     if not enables_pipefail(commands):
         return []
 
-    rel = path.relative_to(root).as_posix()
     errors: list[str] = []
     for line_no, after_pipe, words in commands:
         if after_pipe and is_quiet_grep(words):
