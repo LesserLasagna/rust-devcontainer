@@ -15,7 +15,8 @@ Run from the repository root with Bash, Git, and Docker + Compose
   `tests/render.sh`, `docker build -t rust-devcontainer:dev image`,
   `tests/test-lsp-adapter.sh` (or root `justfile`).
 - **Kit self-test stages:** run the smallest stage, **one harness per Docker
-  daemon** (fixed project/volume names); `INCOMPLETE` (exit `3`) is a failure.
+  daemon** (fixed project/volume names); a gate `INCOMPLETE` (exit `3` in
+  `template/scripts/gate`) is a failure.
 
   | Command | Covers |
   | --- | --- |
@@ -39,14 +40,16 @@ Run from the repository root with Bash, Git, and Docker + Compose
 - **Sandbox and hooks:** Keep `gate` and `rust-lsp` offline
   (`network_mode: none`) and read-only, with isolated Cargo homes and `:ro`
   cache mounts. Exercise `template/.githooks/` only in disposable fixtures;
-  use `git config core.hooksPath .githooks` on this checkout.
+  for an opt-in maintainer pre-commit hook on this checkout, run
+  `git config core.hooksPath .githooks`.
 - **Protected files and releases:** Leave `.github/workflows/publish.yml`,
   `.factory/readiness-report.json`, `.factory/hooks/protect-critical-files.sh`,
   and `.factory/settings.json` untouched without explicit maintainer sign-off.
   Image (`image-v*`) and kit (`v*`) tags are separate; keep pin bumps and
   publishing out of routine PRs.
-- **Commits and review gate:** Use Conventional Commits (`fix(lsp): ...`).
-  Before merging, require `scripts/check-pr-comments --pr <number>` exit `0`.
+- **Commits and PR handoff:** Use Conventional Commits (`fix(lsp): ...`),
+  pass Markdown `gh` bodies via `--body-file` or a quoted `<<'EOF'` heredoc,
+  and require `scripts/check-pr-comments --pr <number>` exit `0` before merge.
 
 ## Context pointers
 

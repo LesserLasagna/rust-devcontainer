@@ -1,6 +1,6 @@
 # Coding Standards (PR Review Only)
 
-Read this file during **PR review** (skip during implementation; implementation
+Read this file during **PR review** (not on implementation turns; implementation
 agents follow [AGENTS.md](AGENTS.md)). It defines judgement standards beyond the
 deterministic validators run by `./scripts/run-pr-checks.sh`.
 
@@ -66,6 +66,6 @@ doc hunk against every applicable rule below. Report each violation with
   when workflows react to title or body edits (removing only labels inferred
   from the replaced title), and serialize concurrency groups across all event
   triggers that share mutable state.
-- **Safe Markdown handoff to `gh`:** Pass Markdown PR bodies, issue bodies, and
-  review replies via `--body-file` or a single-quoted stdin heredoc (`<<'EOF'`)
-  so host shells never expand backticks or `$()`.
+- **Safe Markdown handoff to `gh`:** In scripts, workflows, and PR/review
+  operations, pass Markdown bodies via `--body-file` or a single-quoted stdin
+  heredoc (`<<'EOF'`) so host shells never expand backticks or `$()`.

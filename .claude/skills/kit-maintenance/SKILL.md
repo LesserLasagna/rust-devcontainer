@@ -42,8 +42,8 @@ isolation, and disposable-fixture testing for `template/.githooks/`.
 
 ## 4. Completion criteria
 
-Report or merge only when every check for the touched surface exited `0` after
-the final edit (`INCOMPLETE`, exit `3` in `template/scripts/gate`, is a
-failure), every cited path/flag/stage matches current code, no unintended pin
-drift or protected-file edits occurred, and
-`./scripts/check-pr-comments --pr <number>` exits `0`.
+Report work complete only when every check for the touched surface exited `0`
+after the final edit (`INCOMPLETE`, exit `3` in `template/scripts/gate`, is a
+failure), every cited path, flag, and stage matches current code, and no
+unintended pin drift or protected-file edits occurred. Before merging a PR,
+also verify `./scripts/check-pr-comments --pr <number>` exits `0`.
