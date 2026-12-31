@@ -265,7 +265,16 @@ elif command -v cargo >/dev/null 2>&1; then
             avail=${ws_members[*]}
           fi
           for pkg in "${packages[@]}"; do
-            if [ "${#ws_members[@]}" -gt 0 ] && printf '%s\n' "${ws_members[@]}" | grep -qxF -- "$pkg"; then
+            found=0
+            if [ "${#ws_members[@]}" -gt 0 ]; then
+              for member in "${ws_members[@]}"; do
+                if [ "$member" = "$pkg" ]; then
+                  found=1
+                  break
+                fi
+              done
+            fi
+            if [ "$found" -eq 1 ]; then
               ok "workspace package: $pkg"
             else
               bad "workspace package '$pkg' not found (available: $avail)"

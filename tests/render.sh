@@ -2,10 +2,27 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 pin_file=$root/tools/copier/Dockerfile
+req_file=$root/tools/copier/requirements.txt
 image=$(awk '$1 == "FROM" {print $2}' "$pin_file")
 version=$(sed -n 's/^ARG COPIER_VERSION=//p' "$pin_file")
 if ! [[ "$image" =~ @sha256:[0-9a-f]{64}$ && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   printf 'render smoke: expected a pinned Python image and Copier version in tools/copier/Dockerfile\n' >&2
+  exit 1
+fi
+if [[ ! -f "$req_file" ]]; then
+  printf 'render smoke: missing hash-pinned requirements file: %s\n' "$req_file" >&2
+  exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  req_sha=$(sha256sum "$req_file" | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then
+  req_sha=$(shasum -a 256 "$req_file" | awk '{print $1}')
+else
+  printf 'render smoke: neither sha256sum nor shasum is installed\n' >&2
+  exit 1
+fi
+if ! [[ "$req_sha" =~ ^[0-9a-f]{64}$ ]]; then
+  printf 'render smoke: failed to compute SHA-256 for %s\n' "$req_file" >&2
   exit 1
 fi
 
@@ -21,7 +38,7 @@ container=(--rm --read-only --cap-drop ALL --security-opt no-new-privileges
   --tmpfs '/tmp:rw,nosuid,nodev,noexec' --user "$(id -u):$(id -g)" --env HOME=/tmp)
 
 deps_dir=$scratch/deps
-cache_stamp="$image|$version"
+cache_stamp="$image|$version|$req_sha"
 if [[ -n "${COPIER_DEPS_CACHE_DIR:-}" ]]; then
   mkdir -p -- "$COPIER_DEPS_CACHE_DIR"
   deps_dir=$(cd -- "$COPIER_DEPS_CACHE_DIR" && pwd)
@@ -36,10 +53,12 @@ if [[ ! -f "$deps_dir/.copier-cache-stamp" ]] \
     exit 1
   fi
   find "$deps_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-  # Install only binary wheels, in a container that cannot see the kit or project.
-  docker run "${container[@]}" --mount "type=bind,src=$deps_dir,dst=/deps" \
+  # Install only hash-verified binary wheels, in a container that cannot see the kit or project.
+  docker run "${container[@]}" \
+    --mount "type=bind,src=$deps_dir,dst=/deps" \
+    --mount "type=bind,src=$req_file,dst=/requirements.txt,readonly" \
     "$image" python -m pip --isolated install --disable-pip-version-check --no-cache-dir \
-    --only-binary=:all: --target /deps "copier==$version"
+    --require-hashes --only-binary=:all: --target /deps -r /requirements.txt
   printf '%s\n' "$cache_stamp" > "$deps_dir/.copier-cache-stamp"
 elif ! docker image inspect "$image" >/dev/null 2>&1; then
   # Warm wheel cache skipped the install container; pull the digest-pinned base image before --pull=never.

@@ -16,17 +16,17 @@ grep -q 'docs/supply-chain.md' "$root/README.md" || {
 
 # 1. --help
 help_out=$("$tool" --help)
-printf '%s\n' "$help_out" | grep -q -- '--dry-run'
-printf '%s\n' "$help_out" | grep -q -- '--verify'
-printf '%s\n' "$help_out" | grep -q -- '--apply'
-printf '%s\n' "$help_out" | grep -q -- '--gh-attestation'
-printf '%s\n' "$help_out" | grep -q -- '--json'
+grep -q -- '--dry-run' <<<"$help_out"
+grep -q -- '--verify' <<<"$help_out"
+grep -q -- '--apply' <<<"$help_out"
+grep -q -- '--gh-attestation' <<<"$help_out"
+grep -q -- '--json' <<<"$help_out"
 
 # 2. Default --dry-run (offline)
 dry_out=$("$tool")
-printf '%s\n' "$dry_out" | grep -q '^Mode:[[:space:]]*dry-run$'
-printf '%s\n' "$dry_out" | grep -q 'gh attestation verify oci://'
-printf '%s\n' "$dry_out" | grep -q 'docker buildx imagetools inspect'
+grep -q '^Mode:[[:space:]]*dry-run$' <<<"$dry_out"
+grep -q 'gh attestation verify oci://' <<<"$dry_out"
+grep -q 'docker buildx imagetools inspect' <<<"$dry_out"
 
 # 3. --dry-run --json and --image override
 dry_json=$("$tool" --dry-run --json)

@@ -153,8 +153,9 @@ core() {
     fail in-container-writes-real-compose-volume-stamp \
       "missing or mismatched $vol_stamp ($(cat "$vol_stamp" 2>/dev/null || printf 'absent'))"
   fi
+  # shellcheck disable=SC2016
   expect in-container-skips-warm-fetch 0 'in-container: skipping cargo fetch --locked.*--force-fetch' fetch-skip \
-    env GATE_LOCK_WAIT=42 "$good/scripts/in-container" bash -c 'env | grep -qx GATE_LOCK_WAIT=42'
+    env GATE_LOCK_WAIT=42 "$good/scripts/in-container" bash -c 'test "${GATE_LOCK_WAIT:-}" = "42"'
 
   local ci_cache="$work/ci-cache" ci_override="$work/compose.ci-cache.yaml"
   mkdir -p "$ci_cache/cargo-home" "$ci_cache/gate-target"
