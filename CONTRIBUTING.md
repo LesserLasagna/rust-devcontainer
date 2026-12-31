@@ -212,7 +212,8 @@ and `breaking` labels from the PR title and `area:*` labels from changed paths.
    `CHANGES_REQUESTED` reviews remain.
 
    For reviewing a batch of PRs from the project board, see the
-   [review workflow runbook](docs/runbooks/review-workflow.md).
+   [review workflow runbook](docs/runbooks/review-workflow.md) and the
+   review-only [CODING_STANDARDS.md](CODING_STANDARDS.md).
 4. **Squash-merge policy:** Once all required checks pass and
    `./scripts/check-pr-comments --pr <number>` succeeds, squash-merge and
    delete the feature branch (`gh pr merge <number> --squash --delete-branch`).

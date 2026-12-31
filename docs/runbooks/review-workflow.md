@@ -52,8 +52,8 @@ Preconditions: `git remote -v` shows `origin` is this repository and
 1. Run read-only lenses, at most about six per PR: breadth (one per subset),
    depth, adversarial, tests, and security when the PR touches a trust
    boundary (firewall, sandbox services, `tools.lock`, attestation, analytics).
-   Give each the diff path, the ref, the head SHA, and
-   [AGENTS.md](../../AGENTS.md). If `/lean-review` is available, it covers
+   Give each the diff path, the ref, the head SHA, [AGENTS.md](../../AGENTS.md),
+   and [CODING_STANDARDS.md](../../CODING_STANDARDS.md). If `/lean-review` is available, it covers
    this step; if not, say so, as CONTRIBUTING allows.
 2. Verify top findings yourself with `git show refs/remotes/pr/<N>:<path>`.
    Mark CONFIRMED only after re-reading the code and the failure scenario,
