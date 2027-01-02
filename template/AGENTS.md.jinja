@@ -41,9 +41,18 @@ just preflight-pkg PKG  # preflight + offline check for a specific workspace cra
   `.gate.lock` timeout after `GATE_LOCK_WAIT`, default `1800`s) is a failure.
   `just check` is not the gate.
 - **No check weakening or hidden flakes:** Never pass `--no-verify`, lower the
-  coverage floor, or add `allow` entries in `deny.toml`, `clippy.toml`, or
-  `Cargo.toml` without user agreement. Re-run timing, signal, or process tests
+  coverage floor, point `GATE_COVERAGE_IGNORE_REGEX` at reviewable code (it
+  is for genuinely untestable display/GUI entrypoints only), or add `allow`
+  entries in `deny.toml`, `clippy.toml`, or `Cargo.toml` without user
+  agreement. Re-run timing, signal, or process tests
   5–10 times; a nextest `FLAKY` result is a bug to fix.
+- **Tests that spawn processes:** give every wait a deadline (poll with a
+  timeout instead of blocking; nextest kills a test after 2 minutes in
+  `.config/nextest.toml` — never raise that to hide a hang) and bound every
+  external command (spawn, poll `try_wait`, kill — never unbounded
+  `.output()`). Create fake executables by copying (`cp`), never by writing
+  the file you then execute (`std::fs::write` flakes as `ETXTBSY` in
+  multi-threaded test binaries).
 - **Networked & optional checks:** Advisories need network: `just audit`
   (`scripts/in-container --network just audit` from the host; CI runs on
   `push` to `main`, `pull_request`, and on a weekly schedule; a network error
@@ -54,7 +63,8 @@ just preflight-pkg PKG  # preflight + offline check for a specific workspace cra
 
 - Silence a lint only with `#[expect(lint_name, reason = "why")]` on the
   smallest item (never bare `#[allow]` or crate-wide). Link every `TODO`,
-  `FIXME`, or `HACK` to an issue (`TODO(#12)`).
+  `FIXME`, or `HACK` to an issue (`TODO(#12)`). Document `# Errors` and
+  `# Panics` on public items.
 - Run `cargo add` only with user agreement; keep `Cargo.lock` committed, gate
   `--locked`, and take releases at least 7 days old.
 - Use Conventional Commits (`type(scope): subject`) with no AI attribution

@@ -546,9 +546,10 @@ if grep -qE '^clippy$|^llvm-cov:' "$step_log"; then
 fi
 
 # GATE_COVERAGE_IGNORE_REGEX: both llvm-cov report calls gain the same
-# --ignore-filename-regex argument when set; unset keeps the args unchanged.
+# --ignore-filename-regex argument when set; unset or empty keeps the args
+# unchanged (Compose x-env forwards an empty string by default).
 : >"$log_file"
-"$ws/scripts/gate" full >/dev/null
+env -u GATE_COVERAGE_IGNORE_REGEX "$ws/scripts/gate" full >/dev/null
 if grep -q 'ARGS=llvm-cov report .*--ignore-filename-regex' "$log_file"; then
   echo "FAIL: unset GATE_COVERAGE_IGNORE_REGEX must not pass --ignore-filename-regex" >&2
   cat "$log_file" >&2
@@ -564,6 +565,13 @@ grep -q 'ARGS=llvm-cov report --summary-only --fail-under-lines 90' "$log_file" 
   cat "$log_file" >&2
   exit 1
 }
+: >"$log_file"
+GATE_COVERAGE_IGNORE_REGEX='' "$ws/scripts/gate" full >/dev/null
+if grep -q 'ARGS=llvm-cov report .*--ignore-filename-regex' "$log_file"; then
+  echo "FAIL: empty GATE_COVERAGE_IGNORE_REGEX must not pass --ignore-filename-regex" >&2
+  cat "$log_file" >&2
+  exit 1
+fi
 : >"$log_file"
 GATE_COVERAGE_IGNORE_REGEX='(examples|tests?)/.*' "$ws/scripts/gate" full >/dev/null
 cov_suffix=' --ignore-filename-regex (examples|tests?)/.*'

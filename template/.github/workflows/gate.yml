@@ -5,8 +5,10 @@
 # and weekly, never failing the gate on a network error.
 #
 # Optional repository variables (Settings -> Secrets and variables -> Actions -> Variables):
-#   GATE_RUNS_ON               JSON array (or string) of runner labels for both jobs
-#                              (default: ["ubuntu-latest"]; e.g. ["self-hosted", "linux"])
+#   GATE_RUNS_ON               JSON array of runner labels for both jobs
+#                              (default: ["ubuntu-latest"]; e.g. ["self-hosted", "linux"]).
+#                              Must be valid JSON: a single label is quoted, "self-hosted",
+#                              not a bare word (fromJSON fails the workflow otherwise)
 #   GATE_COVERAGE_IGNORE_REGEX optional regex passed to cargo llvm-cov report
 #                              via --ignore-filename-regex (default unset)
 name: gate

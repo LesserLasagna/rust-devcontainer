@@ -43,6 +43,11 @@ and upgrade with `copier update`. Copier stores answers in
   - `.config/nextest.toml`
   - `.claude/settings.json`
   - `.gitignore`
+
+  Existing consumer projects that preserved their own `AGENTS.md` keep it
+  after `copier update` and receive `CODING_STANDARDS.md` as a new file (it
+  did not exist before, so nothing is skipped); their preserved `AGENTS.md`
+  does not reference it until the project adds the pointer itself.
 - **Kit-owned files:** All other files under `template/` are managed by the kit
   and updated via Copier's three-way merge during `copier update`. Local edits
   in consumer repositories are preserved as merge conflicts rather than
@@ -121,12 +126,15 @@ stable non-prefixed environment variables:
 The kit-owned `.github/workflows/gate.yml` rendered into consumer projects
 reads two optional GitHub Actions repository variables (repository Settings ->
 Secrets and variables -> Actions -> Variables), so private or self-hosted
-repositories configure CI without patching kit-owned workflow files:
+repositories configure CI without patching kit-owned workflow files. The
+labels in `GATE_RUNS_ON` apply to every workflow run, including
+`pull_request` runs from forks, so public repositories should keep
+GitHub-hosted labels:
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `GATE_RUNS_ON` | `["ubuntu-latest"]` | JSON array (or bare string) of runner labels applied to the `gate` and `advisories` jobs via `runs-on: ${{ fromJSON(vars.GATE_RUNS_ON \|\| '["ubuntu-latest"]') }}`. Set labels such as `["self-hosted", "linux"]` on repositories without GitHub-hosted runners. |
-| `GATE_COVERAGE_IGNORE_REGEX` | Unset | Forwarded to the `gate` job as the `GATE_COVERAGE_IGNORE_REGEX` environment variable so CI applies the same coverage exclusions as local gate runs. |
+| `GATE_RUNS_ON` | `["ubuntu-latest"]` | JSON array of runner labels applied to the `gate` and `advisories` jobs via `runs-on: ${{ fromJSON(vars.GATE_RUNS_ON \|\| '["ubuntu-latest"]') }}`. The value must be valid JSON or `fromJSON` fails the workflow: use `["self-hosted", "linux"]`, or a quoted string like `"self-hosted"` for a single label (never a bare unquoted word). Set it on repositories without GitHub-hosted runners; on public repositories keep GitHub-hosted labels, since these also apply to `pull_request` runs from forks. |
+| `GATE_COVERAGE_IGNORE_REGEX` | Unset | Forwarded to the `gate` job as the `GATE_COVERAGE_IGNORE_REGEX` environment variable. Set it to the same regex used for local gate runs so CI and local coverage scopes stay identical. |
 
 ### Maintainer CLI, Image-Build, and Hook Variables
 

@@ -226,9 +226,13 @@ CI job, never in the gate.
 The rendered `.github/workflows/gate.yml` runs its `gate` and `advisories` jobs
 on `["ubuntu-latest"]` by default. Private repositories on self-hosted runners
 set the GitHub Actions repository variable `GATE_RUNS_ON` (a JSON array of
-runner labels) instead of patching the kit-owned workflow; the repository
-variable `GATE_COVERAGE_IGNORE_REGEX` applies the same coverage exclusions in
-CI as local gate runs.
+runner labels; a single label is a quoted JSON string such as
+`"self-hosted"`, never a bare unquoted word, or `fromJSON` fails the
+workflow) instead of patching the kit-owned workflow. The repository variable
+`GATE_COVERAGE_IGNORE_REGEX` forwards the exclusion regex to CI; set it to
+the value used for local gate runs so both coverage scopes match. Public
+repositories should keep GitHub-hosted labels, since `GATE_RUNS_ON` also
+applies to `pull_request` runs from forks.
 
 ## Security model
 
