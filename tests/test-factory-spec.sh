@@ -70,6 +70,19 @@ def run_case(label: str, mutate, expected_substring: str) -> None:
         )
 
 
+def run_repo_case(label: str, edit, expected_substring: str) -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td) / "repo"
+        shutil.copytree(base_fixture, work)
+        edit(work)
+        errors = cfs.validate_factory(work)
+        assert errors, f"{label}: expected validation error, got none"
+        joined = "\n".join(errors)
+        assert expected_substring in joined, (
+            f"{label}: expected {expected_substring!r} in:\n{joined}"
+        )
+
+
 # 1. board.maxInFlight invalid values (0, negative, bool)
 run_case(
     "maxInFlight zero",
@@ -165,6 +178,68 @@ run_case(
     ),
     "board.concurrency.hotspotFiles must be a non-empty list",
 )
+
+# 7. Required concurrency subkeys: deleting any single one must fail
+CONCURRENCY_BLOCKS = {
+    "workspaceIsolation": "    workspaceIsolation: isolated-worktree-or-clone\n",
+    "prChecksJobsPerAgent": "    prChecksJobsPerAgent: 3\n",
+    "exclusiveDockerHarness": "    exclusiveDockerHarness: true\n",
+    "hotspotFiles": (
+        "    hotspotFiles:\n"
+        "      - README.md\n"
+        "      - scripts/run-pr-checks.sh\n"
+        "      - tests/test-checkers.sh\n"
+        "      - AGENTS.md\n"
+        "      - template/.devcontainer/compose.yaml.jinja\n"
+        "      - docs/reference.md\n"
+    ),
+}
+for req_key, block_text in CONCURRENCY_BLOCKS.items():
+    run_repo_case(
+        f"concurrency missing {req_key}",
+        lambda w, b=block_text: (w / "factory/factory.yaml").write_text(
+            (w / "factory/factory.yaml").read_text(encoding="utf-8").replace(b, "", 1),
+            encoding="utf-8",
+        ),
+        f"missing required key '{req_key}'",
+    )
+
+# 8. Dropping the whole concurrency contract while maxInFlight > 1 must fail
+run_repo_case(
+    "concurrency contract removed under maxInFlight > 1",
+    lambda w: (w / "factory/factory.yaml").write_text(
+        (w / "factory/factory.yaml").read_text(encoding="utf-8").replace(
+            "  concurrency:\n"
+            "    workspaceIsolation: isolated-worktree-or-clone\n"
+            "    prChecksJobsPerAgent: 3\n"
+            "    exclusiveDockerHarness: true\n"
+            "    hotspotFiles:\n"
+            "      - README.md\n"
+            "      - scripts/run-pr-checks.sh\n"
+            "      - tests/test-checkers.sh\n"
+            "      - AGENTS.md\n"
+            "      - template/.devcontainer/compose.yaml.jinja\n"
+            "      - docs/reference.md\n",
+            "",
+            1,
+        ),
+        encoding="utf-8",
+    ),
+    "board.maxInFlight > 1 requires a board.concurrency contract",
+)
+
+# 9. Hotspot drift: an entry missing from the prose contracts must fail
+for doc_rel in ("factory/workers/foreman/worker.md", "factory/README.md"):
+    run_repo_case(
+        f"hotspot drift in {doc_rel}",
+        lambda w, d=doc_rel: (w / d).write_text(
+            (w / d).read_text(encoding="utf-8").replace(
+                "`tests/test-checkers.sh`", "`REMOVED-HOTSPOT`"
+            ),
+            encoding="utf-8",
+        ),
+        f"is not documented in {doc_rel}",
+    )
 PY
 
 printf 'PASS: factory-spec concurrency and hotspot file-ownership validation verified\n'

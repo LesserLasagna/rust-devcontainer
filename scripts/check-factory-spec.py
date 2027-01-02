@@ -24,6 +24,12 @@ REQUIRED_TOP_KEYS = (
 VALID_WORKER_ROLES = frozenset(
     {"foreman", "triage", "spec", "implement", "review", "verify", "custom"}
 )
+REQUIRED_CONCURRENCY_KEYS = (
+    "workspaceIsolation",
+    "prChecksJobsPerAgent",
+    "exclusiveDockerHarness",
+    "hotspotFiles",
+)
 DIGEST_IMAGE_RE = re.compile(r"^\S+@sha256:[0-9a-f]{64}$")
 LINK_RE = re.compile(r"\[[^]]+\]\(([^)\s]+)\)")
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
@@ -226,7 +232,8 @@ def validate_factory(root):
 
     if not manifest_path.is_file():
         return [f"missing manifest: {manifest_path.relative_to(root).as_posix()}"]
-    if not readme_path.is_file() or not readme_path.read_text(encoding="utf-8").strip():
+    readme_text = readme_path.read_text(encoding="utf-8") if readme_path.is_file() else ""
+    if not readme_text.strip():
         errors.append("factory/README.md is missing or empty")
 
     catalog_names = {spec.name for spec in load_catalog(root / ".github" / "labels.tsv")}
@@ -281,11 +288,12 @@ def validate_factory(root):
 
     workers = {}
     foreman_workers = []
+    foreman_body = ""
     workers_dir = factory_dir / "workers"
     for worker_md in sorted(workers_dir.glob("*/worker.md")) if workers_dir.is_dir() else []:
         rel = worker_md.relative_to(root).as_posix()
         worker_name = worker_md.parent.name
-        fm, _ = parse_frontmatter_md(worker_md)
+        fm, body = parse_frontmatter_md(worker_md)
         if not fm.get("description"):
             errors.append(f"{rel}: missing non-empty description")
         role = fm.get("workerRole")
@@ -293,6 +301,7 @@ def validate_factory(root):
             errors.append(f"{rel}: invalid workerRole {role!r}")
         elif role == "foreman":
             foreman_workers.append(worker_name)
+            foreman_body = body
         if fm.get("runner") not in runners:
             errors.append(f"{rel}: unknown runner {fm.get('runner')!r}")
         workers[worker_name] = fm
@@ -385,11 +394,20 @@ def validate_factory(root):
         errors.append(
             f"factory/factory.yaml: board.maxInFlight must be a positive integer, got {max_in_flight!r}"
         )
+    elif max_in_flight > 1 and "concurrency" not in board:
+        errors.append(
+            "factory/factory.yaml: board.maxInFlight > 1 requires a board.concurrency contract"
+        )
     if "concurrency" in board:
         concurrency = board.get("concurrency")
         if not isinstance(concurrency, dict):
             errors.append("factory/factory.yaml: board.concurrency must be a mapping")
         else:
+            for req_key in REQUIRED_CONCURRENCY_KEYS:
+                if req_key not in concurrency:
+                    errors.append(
+                        f"factory/factory.yaml: board.concurrency missing required key {req_key!r}"
+                    )
             if "workspaceIsolation" in concurrency:
                 iso = concurrency.get("workspaceIsolation")
                 if not isinstance(iso, str) or not iso.strip():
@@ -418,6 +436,10 @@ def validate_factory(root):
                     )
                 else:
                     root_resolved = root.resolve()
+                    hotspot_docs = (
+                        ("factory/workers/foreman/worker.md", foreman_body),
+                        ("factory/README.md", readme_text),
+                    )
                     seen_hotspots = set()
                     for entry in hotspots:
                         if not isinstance(entry, str) or not entry.strip():
@@ -443,6 +465,13 @@ def validate_factory(root):
                             errors.append(
                                 f"factory/factory.yaml: hotspotFiles entry does not exist: {entry!r}"
                             )
+                            continue
+                        for doc_rel, doc_body in hotspot_docs:
+                            if entry not in doc_body:
+                                errors.append(
+                                    f"factory/factory.yaml: hotspotFiles entry {entry!r} "
+                                    f"is not documented in {doc_rel}"
+                                )
 
     automations_dir = factory_dir / "automations"
     auto_files = sorted(automations_dir.glob("*/automation.md")) if automations_dir.is_dir() else []

@@ -102,7 +102,8 @@ external proposal frameworks to stay aligned with the existing `spec` stage):
 - **Exclusive Docker E2E:** Only one `./tests/run.sh` harness runs at a time
   per Docker daemon (`board.concurrency.exclusiveDockerHarness: true`).
 - **Modular validator tests:** `scripts/run-pr-checks.sh` auto-discovers
-  every executable `tests/test-*.sh` script (except `tests/test-lsp-adapter.sh`).
+  every `tests/test-*.sh` script (except `tests/test-lsp-adapter.sh`;
+  `scripts/check-test-conventions.py` enforces the executable bit).
   Add new validator test suites as standalone `tests/test-<validator>.sh`
   files (for example `tests/test-factory-spec.sh`) rather than appending to
   `tests/test-checkers.sh`, eliminating contention on both files.
