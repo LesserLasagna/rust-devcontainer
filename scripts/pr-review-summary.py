@@ -25,6 +25,28 @@ SURFACES = (
 )
 
 
+# Root Markdown files that pr-labels.py classifies as docs (DOCS_EXACT); keep both in sync.
+ROOT_DOC_FILES = frozenset(
+    {
+        "README.md",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "CODING_STANDARDS.md",
+        "CONTRIBUTING.md",
+        "CODE_OF_CONDUCT.md",
+        "SECURITY.md",
+    }
+)
+
+# Files requiring explicit maintainer sign-off (see AGENTS.md "Protected files and releases").
+PROTECTED_FILES = (
+    ".github/workflows/publish.yml",
+    ".factory/readiness-report.json",
+    ".factory/hooks/protect-critical-files.sh",
+    ".factory/settings.json",
+)
+
+
 def changed_files(root, base_ref, head_ref):
     refs = [f"{base_ref}...{head_ref}", f"{base_ref}..{head_ref}"] if base_ref else [f"{head_ref}~1..{head_ref}"]
     last_error = None
@@ -41,6 +63,9 @@ def classify_surfaces(files):
     counts = {label: [] for _, label in SURFACES}
     counts["other"] = []
     for path in files:
+        if path in ROOT_DOC_FILES:
+            counts["docs/"].append(path)
+            continue
         matched = False
         for prefix, label in SURFACES:
             if path.startswith(prefix):
@@ -82,12 +107,17 @@ def run_simple_check(root, script_name):
 
 
 def render_markdown(files, surfaces, pins_ok, pins, quality, large_ok, large_msg, debt_ok, debt_msg):
-    publish_touched = ".github/workflows/publish.yml" in files
+    protected_touched = [path for path in PROTECTED_FILES if path in files]
+    if protected_touched:
+        listing = ", ".join(f"`{path}`" for path in protected_touched)
+        protected_line = f"- **Protected files touched:** {listing} (maintainer sign-off required)"
+    else:
+        protected_line = "- **Protected files touched:** none"
     lines = [
         "## Automated PR Review Summary",
         "",
         f"- **Changed files:** {len(files)}",
-        f"- **`.github/workflows/publish.yml` touched:** {'YES (requires careful release review)' if publish_touched else 'no'}",
+        protected_line,
         f"- **Rust pin alignment:** {'PASS' if pins_ok else 'MISMATCH'} ({', '.join(f'`{k}`=`{v}`' for k, v in pins.items())})",
         "",
         "### Changed Surfaces",
