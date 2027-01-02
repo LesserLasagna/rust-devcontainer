@@ -14,6 +14,7 @@ from _labels import (
     TYPE_PREFIX,
     add_common_args,
     load_catalog,
+    run_gh,
     run_gh_json,
 )
 
@@ -72,6 +73,21 @@ def audit_issue_labels(label_names, catalog_names):
         )
 
     return violations
+
+
+def triage_conflict_removals(label_names, catalog_names):
+    """Return auto-removable labels for stale triage state.
+
+    needs-triage goes stale once triage assigns exactly one catalog priority
+    (P0-P3); issues templates auto-apply it, so dropping it here keeps the
+    audit strict without failing routine triage. Genuinely conflicting
+    priorities are left for the audit to report.
+    """
+    known = [name for name in dict.fromkeys(label_names) if name in catalog_names]
+    priorities = [name for name in known if name in PRIORITY_LABELS]
+    if TRIAGE_LABEL in known and len(priorities) == 1:
+        return [TRIAGE_LABEL]
+    return []
 
 
 def load_offline_issues(raw_arg):
@@ -154,12 +170,23 @@ def parse_args(argv):
         action="store_true",
         help="Validate .github/labels.tsv structure only without auditing issues.",
     )
+    parser.add_argument(
+        "--fix-triage-conflicts",
+        action="store_true",
+        help=(
+            "Remove a stale 'needs-triage' label from the target issue before "
+            "auditing when exactly one P0-P3 priority label is present "
+            "(requires --issue N)."
+        ),
+    )
     add_common_args(parser)
     args = parser.parse_args(argv)
 
     if args.issue and args.issue_pos:
         parser.error("specify issue number either positionally or with --issue, not both")
     issue_arg = args.issue or args.issue_pos
+    if args.fix_triage_conflicts and not issue_arg:
+        parser.error("--fix-triage-conflicts requires --issue N")
 
     selected = sum(
         bool(flag)
@@ -196,10 +223,21 @@ def main(argv=None):
             ["issue", "view", number, "--json", "number,labels"],
             repo=args.target_repo,
         )
+        names = extract_label_names(data.get("labels", []))
+        for stale in triage_conflict_removals(names, catalog_names):
+            run_gh(
+                ["issue", "edit", number, "--remove-label", stale],
+                repo=args.target_repo,
+            )
+            print(
+                f"audit-labels: removed stale '{stale}' from issue #{number} "
+                "(single priority label present)"
+            )
+            names = [name for name in names if name != stale]
         issues = [
             {
                 "number": data.get("number", number),
-                "labels": extract_label_names(data.get("labels", [])),
+                "labels": names,
             }
         ]
     else:

@@ -6,7 +6,7 @@ on:
 
 permissions:
   contents: read
-  issues: read
+  issues: write
 
 concurrency:
   group: label-audit-${{ github.event.issue.number }}
@@ -28,4 +28,4 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
           TARGET_REPO: ${{ github.repository }}
-        run: scripts/audit-labels --issue "${ISSUE_NUMBER}" --repo "${TARGET_REPO}"
+        run: scripts/audit-labels --issue "${ISSUE_NUMBER}" --repo "${TARGET_REPO}" --fix-triage-conflicts

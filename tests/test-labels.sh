@@ -210,6 +210,11 @@ audit_loader.exec_module(audit_mod)
 
 catalog = {spec.name for spec in load_catalog(root / ".github" / "labels.tsv")}
 
+assert audit_mod.triage_conflict_removals(["type: bug", "area: ci", "needs-triage", "P2"], catalog) == ["needs-triage"]
+assert audit_mod.triage_conflict_removals(["type: bug", "needs-triage"], catalog) == []
+assert audit_mod.triage_conflict_removals(["type: bug", "area: ci", "needs-triage", "P0", "P1"], catalog) == []
+assert audit_mod.triage_conflict_removals(["type: bug", "area: ci", "P2"], catalog) == []
+
 for tmpl in sorted((root / ".github" / "ISSUE_TEMPLATE").glob("*.yml")):
     if tmpl.name == "config.yml":
         continue
@@ -358,6 +363,11 @@ assert_pr_labels "docs + all doc surfaces" \
   --title 'docs: update release recovery runbook' \
   --files docs/runbooks/image-release-recovery.md README.md AGENTS.md .claude/skills/kit-maintenance/SKILL.md
 
+assert_pr_labels "root CLAUDE.md -> area: docs" \
+  '["area: docs", "type: docs"]' \
+  --title 'docs: add agent context pointers to CLAUDE.md' \
+  --files CLAUDE.md
+
 assert_pr_labels "chore(security) -> type: security" \
   '["area: ci", "type: security"]' \
   --title 'chore(security): enable push protection' \
@@ -464,5 +474,58 @@ if [ "$plain_out" != $'area: ci\ntype: chore' ]; then
   printf 'FAIL [pr-labels newline output]: unexpected output:\n%s\n' "$plain_out" >&2
   exit 1
 fi
+
+# 8. Offline --fix-triage-conflicts tests with a stubbed gh binary.
+cat > "$tmp/fake-audit-gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${FAKE_GH_LOG}"
+if [[ "${1:-}" == "issue" && "${2:-}" == "view" ]]; then
+  cat "${FAKE_GH_JSON}"
+fi
+exit 0
+EOF
+chmod 0755 "$tmp/fake-audit-gh"
+
+cat > "$tmp/issue-stale-triage.json" <<'EOF'
+{"number": 55, "labels": [{"name": "type: bug"}, {"name": "area: ci"}, {"name": "needs-triage"}, {"name": "P2"}]}
+EOF
+: > "$tmp/audit-gh.log"
+out=$(GH_BIN="$tmp/fake-audit-gh" FAKE_GH_LOG="$tmp/audit-gh.log" FAKE_GH_JSON="$tmp/issue-stale-triage.json" \
+  scripts/audit-labels --labels-file "$tmp/min.tsv" --issue 55 --repo owner/repo --fix-triage-conflicts)
+grep -Fq "removed stale 'needs-triage' from issue #55" <<<"$out"
+grep -Fq 'issue edit 55 --remove-label needs-triage --repo owner/repo' "$tmp/audit-gh.log"
+grep -Fq 'audit-labels OK: 1 issue(s) conform' <<<"$out"
+
+cat > "$tmp/issue-untriaged.json" <<'EOF'
+{"number": 56, "labels": [{"name": "type: bug"}, {"name": "needs-triage"}]}
+EOF
+: > "$tmp/audit-gh.log"
+GH_BIN="$tmp/fake-audit-gh" FAKE_GH_LOG="$tmp/audit-gh.log" FAKE_GH_JSON="$tmp/issue-untriaged.json" \
+  scripts/audit-labels --labels-file "$tmp/min.tsv" --issue 56 --repo owner/repo --fix-triage-conflicts >/dev/null
+if grep -Fq 'issue edit' "$tmp/audit-gh.log"; then
+  printf 'FAIL [fix-triage untriaged issue]: unexpectedly removed a label\n' >&2
+  exit 1
+fi
+
+cat > "$tmp/issue-priority-conflict.json" <<'EOF'
+{"number": 57, "labels": [{"name": "type: bug"}, {"name": "area: ci"}, {"name": "needs-triage"}, {"name": "P0"}, {"name": "P1"}]}
+EOF
+: > "$tmp/audit-gh.log"
+expect_fail "fix-triage keeps genuine priority conflicts strict" "conflicting priority labels" \
+  env GH_BIN="$tmp/fake-audit-gh" FAKE_GH_LOG="$tmp/audit-gh.log" FAKE_GH_JSON="$tmp/issue-priority-conflict.json" \
+  scripts/audit-labels --labels-file "$tmp/min.tsv" --issue 57 --repo owner/repo --fix-triage-conflicts
+if grep -Fq 'issue edit' "$tmp/audit-gh.log"; then
+  printf 'FAIL [fix-triage conflicting priorities]: unexpectedly removed a label\n' >&2
+  exit 1
+fi
+
+expect_fail "fix-triage-conflicts requires --issue" "--fix-triage-conflicts requires --issue N" \
+  scripts/audit-labels --labels-json '["type: bug", "area: ci", "P2"]' --fix-triage-conflicts
+
+# 9. label-audit.yml wires the stale-triage auto-fix with issue label write access.
+audit_wf="$root/.github/workflows/label-audit.yml"
+grep -Fq 'issues: write' "$audit_wf"
+grep -Fq -- '--fix-triage-conflicts' "$audit_wf"
 
 printf 'labels test OK: catalog, audit-labels, sync-labels, pr-labels, and repo references verified\n'
