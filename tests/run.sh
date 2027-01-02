@@ -25,10 +25,25 @@
 # RDC_IMAGE is already set (scripts/release sets it to the published image).
 #
 # Leaves no volume behind; keeps the images, which are the build cache.
+#
+# Concurrency: safe to run several invocations at once against one Docker
+# daemon. Each run derives a unique slug (override with RDC_SELFTEST_RUN_ID,
+# matching ^[a-z0-9][a-z0-9-]{0,39}$), so compose projects, volumes, fetch
+# stamps and work dirs never collide and cleanup() tears down only this
+# run's resources. The local image tags stay shared (they are the build
+# cache and nothing removes them); the one expensive shared build, the
+# self-test image, serializes on a host-wide lock file under TMPDIR.
 set -uo pipefail
 kit=$(cd "$(dirname "$0")/.." && pwd)
 export HOST_UID=${HOST_UID:-$(id -u)} HOST_GID=${HOST_GID:-$(id -g)}
-slug=rdc-selftest
+run_id=${RDC_SELFTEST_RUN_ID:-$(date +%s)-$$}
+run_id_re='^[a-z0-9][a-z0-9-]{0,39}$'
+[[ "$run_id" =~ $run_id_re ]] || {
+  printf 'self-test: RDC_SELFTEST_RUN_ID must match %s, not %s\n' "$run_id_re" "$run_id" >&2
+  exit 2
+}
+slug=rdc-selftest-$run_id
+image_lock="${TMPDIR:-/tmp}/rdc-selftest-image.lock"
 digest_a=sha256:$(printf 'a%.0s' {1..64})
 digest_b=sha256:$(printf 'b%.0s' {1..64})
 fake_repo=ghcr.io/selftest/rust-devcontainer
@@ -43,13 +58,14 @@ fail() {
   printf '\n### FAIL %s %s\n' "$1" "${2:-}"
 }
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/rdc-selftest.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/rdc-selftest-${run_id}.XXXXXX")
 cleanup() {
   local rc=$?
   docker compose --ansi never -f "$work/good/.devcontainer/compose.yaml" \
     -f "$work/good/.devcontainer/compose.firewall.yaml" down --volumes --remove-orphans \
     >/dev/null 2>&1 || true
   docker volume rm "$slug-cargo-home" "$slug-target" "$slug-gate-target" "$slug-lsp-target" \
+    "$slug-render-default-cargo-home" "$slug-render-default-gate-target" \
     >/dev/null 2>&1 || true
   local keep=0
   case "${KEEP_WORK:-}" in
@@ -99,6 +115,20 @@ expect() {
   fi
 }
 
+# The self-test image tag is shared across runs (it is the local build
+# cache); serialize its build on a host-wide lock so parallel cold runs
+# never duplicate the work. An already-set RDC_IMAGE skips this entirely.
+build_selftest_image() {
+  if command -v flock >/dev/null 2>&1; then
+    (
+      flock 9
+      docker build -q --build-arg KIT_VERSION=0.1.0 -t "$RDC_IMAGE" "$kit/image" >/dev/null
+    ) 9>>"$image_lock"
+  else
+    docker build -q --build-arg KIT_VERSION=0.1.0 -t "$RDC_IMAGE" "$kit/image" >/dev/null
+  fi
+}
+
 setup() {
   local good=$work/good fixture=$work/kit
   # The kit as a release would publish it: a git copy, pinned and tagged.
@@ -112,7 +142,7 @@ setup() {
 
   if [ -z "${RDC_IMAGE:-}" ]; then
     export RDC_IMAGE=rust-devcontainer:selftest
-    docker build -q --build-arg KIT_VERSION=0.1.0 -t "$RDC_IMAGE" "$kit/image" >/dev/null
+    build_selftest_image
   fi
 
   mkdir -p "$good"
@@ -539,7 +569,7 @@ distribution() {
     local extra=()
     [ "$variant" = default ] || extra=(-d with_lsp=false)
     expect "render-$variant" 0 '' "render-$variant" \
-      "$fixture/scripts/install-into" --name "rdc-render-$variant" "${extra[@]}" "$dir"
+      "$fixture/scripts/install-into" --name "${slug}-render-$variant" "${extra[@]}" "$dir"
     if grep -rlE '\{\{|\{%' "$dir" --exclude-dir=.git --exclude=justfile --exclude=gate.yml >/dev/null; then
       fail "render-$variant-no-leftover-jinja" "$(grep -rlE '\{\{|\{%' "$dir" --exclude=justfile --exclude=gate.yml | head -3)"
     else
@@ -562,7 +592,8 @@ distribution() {
   fi
   expect render-default-gate 0 'gate: PASSED, every step ran' render-default-gate \
     "$work/render-default/scripts/in-container" just gate
-  docker volume rm rdc-render-default-cargo-home rdc-render-default-gate-target >/dev/null 2>&1 || true
+  docker volume rm "$slug-render-default-cargo-home" "$slug-render-default-gate-target" \
+    >/dev/null 2>&1 || true
 }
 
 stages=("$@")

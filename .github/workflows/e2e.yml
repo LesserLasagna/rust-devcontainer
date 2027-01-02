@@ -1,0 +1,63 @@
+# End-to-end Docker self-test (tests/run.sh) in CI.
+#
+# PRs that change the shipped image or template run the fast high-signal
+# stages (core, lsp, distribution, lint); the weekly schedule and manual
+# dispatch run the full suite, firewall included. The first invocation
+# builds the toolchain image locally (KIT_VERSION=0.1.0), which dominates
+# the job's runtime. Every action is pinned by commit SHA.
+name: e2e self-test
+
+on:
+  pull_request:
+    paths:
+      - image/**
+      - template/**
+      - tests/run.sh
+      - tests/sample-crate/**
+      - .github/workflows/e2e.yml
+  schedule:
+    - cron: '41 2 * * 6'
+  workflow_dispatch:
+    inputs:
+      stages:
+        description: 'Self-test stages: space-separated subset of core lsp firewall distribution lint, or all'
+        required: false
+        default: 'all'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-selftest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  selftest:
+    name: Docker self-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select self-test stages
+        id: stages
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_STAGES: ${{ inputs.stages }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            stages='core lsp distribution lint'
+          else
+            stages="${INPUT_STAGES:-all}"
+          fi
+          printf 'stages=%s\n' "$stages" >>"$GITHUB_OUTPUT"
+      - name: Run the Docker self-test
+        shell: bash
+        env:
+          STAGES: ${{ steps.stages.outputs.stages }}
+        run: |
+          read -r -a stage_args <<<"$STAGES"
+          python3 scripts/track-build-perf.py --name e2e-selftest --budget-seconds 4800 -- \
+            tests/run.sh "${stage_args[@]}"
