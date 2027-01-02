@@ -26,6 +26,7 @@ Copied once on initial `copier copy` and never overwritten by `copier update`:
 
 - `AGENTS.md`
 - `CLAUDE.md`
+- `CODING_STANDARDS.md`
 - `Cargo.lints.toml`
 - `deny.toml`
 - `_typos.toml`

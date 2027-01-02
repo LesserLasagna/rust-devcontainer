@@ -42,6 +42,7 @@ x-env: &env
   # The image actually running, for scripts/kit-drift.
   RDC_IMAGE_REF: ${RDC_IMAGE:-pinned}
   GATE_COVERAGE_MIN: ${GATE_COVERAGE_MIN:-{{ coverage_min }}}
+  GATE_COVERAGE_IGNORE_REGEX: ${GATE_COVERAGE_IGNORE_REGEX:-}
   # Optional Cargo build tuning for large multi-crate workspaces.
   RDC_CARGO_BUILD_JOBS: ${RDC_CARGO_BUILD_JOBS:-}
   RDC_CARGO_INCREMENTAL: ${RDC_CARGO_INCREMENTAL:-}

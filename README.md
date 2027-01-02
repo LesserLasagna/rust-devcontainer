@@ -109,14 +109,14 @@ If a publish fails or a released image is bad, see the
 | `image/tools.lock` | Single multi-arch binary lockfile: version, dual-arch `_SHA256_AMD64` and `_SHA256_ARM64` checksums (including static `mold`), `CARGO_MUTANTS_VERSION`, and upstream hash provenance under the seven-day release-age rule. |
 | `image/install-tools.sh` | Build-time architecture selection (`amd64`/`arm64`), `sha256sum --check`, `tar --no-same-owner` extraction of `tools.lock`, and `/usr/local/bin/rdc-mold-cc` wrapper installation. |
 | `image/rust-lsp/` | `compatibility.patch`, `observability.go` (synchronized atomic trace, Prometheus counters, JSON error reports, and opt-in JSONL analytics), and `transport_test.go` (`go test -race`) for `isaacphi/mcp-language-server` v0.1.1. |
-| `copier.yml` | Template questions, `_subdirectory: template`, and `_skip_if_exists` for the nine project-owned files (`AGENTS.md`, `CLAUDE.md`, `Cargo.lints.toml`, `deny.toml`, `_typos.toml`, `.gitleaks.toml`, `.config/nextest.toml`, `.claude/settings.json`, `.gitignore`). |
+| `copier.yml` | Template questions, `_subdirectory: template`, and `_skip_if_exists` for the ten project-owned files (`AGENTS.md`, `CLAUDE.md`, `CODING_STANDARDS.md`, `Cargo.lints.toml`, `deny.toml`, `_typos.toml`, `.gitleaks.toml`, `.config/nextest.toml`, `.claude/settings.json`, `.gitignore`). |
 | `template/.devcontainer/` | `compose.yaml` with four services (`dev`, `fetch`, `gate`, `rust-lsp`), `devcontainer.json` (rust-analyzer settings and extensions), opt-in `compose.debug.yaml` (ptrace and perf), and opt-in `compose.firewall.yaml` + `firewall/`. |
 | `template/justfile`, `scripts/gate`, `scripts/check` | `just gate` (always full-workspace) and `just check` / `just check-pkg PKG` (fast inner loop, optionally package-scoped for multi-crate workspaces), plus `fmt`, `preflight-pkg`, `audit`, `semver`, `mutants`, `hack`, `kit-status`, and `hooks` recipes. |
 | `template/scripts/preflight.sh` | Checks that the toolchain matches `rust-toolchain.toml`, that each listed component is installed, and that every tool is present. Then runs `cargo fetch --locked` (unless `PREFLIGHT_NO_FETCH=1`, which also skips host-side fetches in `scripts/in-container` including git hooks unless `--force-fetch` is passed), proves the workspace resolves offline, and runs `scripts/kit-drift`. Never installs anything. |
 | `template/scripts/in-container` | Runs a command in the hardened `gate` service from the host (read-only tree, no network) after a networked `cargo fetch --locked`. Skips the fetch when the active cache stamp matches both the `Cargo.lock` SHA-256 and the resolved image (reference and local image ID, plus volume name and `CreatedAt` for named volumes), printing a `--force-fetch` hint to stderr, or silently when `--no-fetch` or `PREFLIGHT_NO_FETCH=1` is set (affecting every host `in-container` call, including git hooks). Pass `--force-fetch` to refresh a pruned or stale cache (overrides both the stamp and `PREFLIGHT_NO_FETCH=1`); also supports `--network` and `--compose-override FILE`. Runs directly inside the devcontainer (`RUST_DEVCONTAINER=1`). |
 | `template/.githooks/` | `commit-msg` enforces Conventional Commits and rejects AI attribution. `pre-commit` runs `just check` on the staged snapshot. `pre-push` runs `just gate` on each pushed tip. `scripts/install-hooks` refuses to replace an existing hooks setup. |
 | `template/scripts/rust-lsp`, `.mcp.json`, `.claude/settings.json` | The agent's offline, read-only rust-analyzer over MCP. `edit_file` and `rename_symbol` are denied. `scripts/check-rust-lsp SYMBOL FILE` is the end-to-end smoke test. |
-| `template/AGENTS.md.jinja`, `CLAUDE.md` | Agent rules covering preflight, the gate, lint policy, LSP use, pitfalls in tests that spawn processes, workspace DX env vars, and parallel worktrees. |
+| `template/AGENTS.md.jinja`, `CLAUDE.md`, `CODING_STANDARDS.md` | Agent rules covering preflight, the gate, lint policy, LSP use, workspace DX env vars, and parallel worktrees; `CODING_STANDARDS.md` holds the PR-review-only judgement standards. |
 | `template/*.toml`, `.editorconfig`, … | rustfmt (stable options only), clippy, deny (`x86_64` and `aarch64` targets), nextest, typos, taplo, gitleaks, hadolint. `Cargo.lints.toml` is a snippet to paste into `Cargo.toml`. |
 | `examples/claude-stop-hook/` | An optional Claude Code Stop hook that runs `just check` before the agent may stop. Not installed anywhere by default. |
 | `tools/copier/Dockerfile`, `tools/copier/requirements.txt` | Hash-pinned Copier (`9.19.1`) and its transitive Python wheel closure (`--require-hashes --only-binary=:all:`) on a digest-pinned Python image, used by `install-into` and the self-test. |
@@ -210,7 +210,7 @@ compilation, tests, docs, and coverage):
 10. `clippy` (`--workspace --all-targets --all-features --locked -- -D warnings`)
 11. `nextest` under `llvm-cov`, plus doc tests
 12. `cargo doc` with `-D warnings`
-13. `coverage` (the line-coverage floor, `GATE_COVERAGE_MIN`)
+13. `coverage` (the line-coverage floor, `GATE_COVERAGE_MIN`; an optional `GATE_COVERAGE_IGNORE_REGEX` excludes matched paths, for example GUI entrypoints that cannot run headless, from both `cargo llvm-cov report` calls)
 
 Exit codes:
 
@@ -222,6 +222,17 @@ Exit codes:
 RustSec advisories need the network, so they run in `just audit`
 (`scripts/in-container --network just audit` from the host) and in a separate
 CI job, never in the gate.
+
+The rendered `.github/workflows/gate.yml` runs its `gate` and `advisories` jobs
+on `["ubuntu-latest"]` by default. Private repositories on self-hosted runners
+set the GitHub Actions repository variable `GATE_RUNS_ON` (a JSON array of
+runner labels; a single label is a quoted JSON string such as
+`"self-hosted"`, never a bare unquoted word, or `fromJSON` fails the
+workflow) instead of patching the kit-owned workflow. The repository variable
+`GATE_COVERAGE_IGNORE_REGEX` forwards the exclusion regex to CI; set it to
+the value used for local gate runs so both coverage scopes match. Public
+repositories should keep GitHub-hosted labels, since `GATE_RUNS_ON` also
+applies to `pull_request` runs from forks.
 
 ## Security model
 

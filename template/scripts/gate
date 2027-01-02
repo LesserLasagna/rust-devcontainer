@@ -19,6 +19,9 @@
 #
 # Environment:
 #   GATE_COVERAGE_MIN      line-coverage floor in percent (default 90)
+#   GATE_COVERAGE_IGNORE_REGEX
+#                          optional regex passed to cargo llvm-cov report via
+#                          --ignore-filename-regex (default unset)
 #   GATE_KEEP_GOING=1      run every step even after a failure
 #   GATE_LOCK_WAIT         seconds to wait for $target/.gate.lock before
 #                          exiting 3 (INCOMPLETE) (default 1800)
@@ -349,8 +352,17 @@ tests_covered() {
 }
 
 coverage() {
-  cargo llvm-cov report --lcov --output-path "$reports/lcov.info" || return
-  cargo llvm-cov report --summary-only --fail-under-lines "$coverage_min" | tee "$reports/coverage.txt"
+  local cov_args=()
+  if [ -n "${GATE_COVERAGE_IGNORE_REGEX:-}" ]; then
+    cov_args+=(--ignore-filename-regex "$GATE_COVERAGE_IGNORE_REGEX")
+  fi
+  if [ "${#cov_args[@]}" -gt 0 ]; then
+    cargo llvm-cov report --lcov --output-path "$reports/lcov.info" "${cov_args[@]}" || return
+    cargo llvm-cov report --summary-only --fail-under-lines "$coverage_min" "${cov_args[@]}" | tee "$reports/coverage.txt"
+  else
+    cargo llvm-cov report --lcov --output-path "$reports/lcov.info" || return
+    cargo llvm-cov report --summary-only --fail-under-lines "$coverage_min" | tee "$reports/coverage.txt"
+  fi
 }
 
 gitleaks_args=(dir . --redact --no-banner --exit-code 1)
