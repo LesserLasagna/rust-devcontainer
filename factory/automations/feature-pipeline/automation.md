@@ -12,8 +12,9 @@ blueprint:
 
 When an open issue receives `feature-pipeline` in `LesserLasagna/rust-devcontainer`:
 
-1. Confirm `scripts/audit-labels --issue <number>` passes and no other issue is
-   actively in flight (`board.maxInFlight: 1`).
+1. Confirm `scripts/audit-labels --issue <number>` passes, fewer than
+   `board.maxInFlight` (`3`) issues are actively in flight, and no other
+   in-flight issue reserves overlapping `board.concurrency.hotspotFiles`.
 2. Advance through `stage:triage -> stage:spec -> stage:implement -> stage:score
    -> stage:handoff -> stage:done` (or `stage:blocked` on an unresolved blocker).
 3. Require passing PR checks (`scripts/run-pr-checks.sh`, `tests/render.sh`,

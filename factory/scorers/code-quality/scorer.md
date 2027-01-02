@@ -21,10 +21,12 @@ samplingRate: 100
 
 Evaluate the branch diff read-only as a maintainer of `rust-devcontainer`:
 1. Scope is minimal and respects `image/` vs `template/` vs maintainer boundaries.
-2. `scripts/run-pr-checks.sh` passes cleanly: ShellCheck (`-x`), `AGENTS.md`
-   links/commands, file-size limits, `docs/reference.md` parity, zero unlinked
-   debt markers, zero code duplicates, test naming conventions, image
-   dependency/quality checks, label tests, and `check-factory-spec.py`.
+2. `scripts/run-pr-checks.sh` passes cleanly: ShellCheck (`-x`),
+   `check-shell-patterns.py`, `AGENTS.md` and doc link/command checks,
+   file-size limits, `docs/reference.md` parity, zero unlinked debt markers,
+   zero code duplicates, test naming conventions, image dependency/quality
+   checks, label tests, and `check-factory-spec.py`, while adhering to
+   [`CODING_STANDARDS.md`](../../../CODING_STANDARDS.md).
 3. `tests/lint-workflows.sh` and `tests/lint-dockerfiles.sh` pass with zero
    warnings; GitHub Actions remain SHA-pinned with minimal permissions and base
    images remain digest-pinned.

@@ -36,9 +36,11 @@ blueprint:
           when: Always before advancing any work item from spec to implement.
           prompt: >-
             Verify the specification respects repository boundaries (image/ vs
-            template/ vs config/ vs scripts/ vs tests/), preserves offline read-only gate
-            and rust-lsp invariants, avoids unrequested publish.yml or tag
-            changes, and names exact verification commands.
+            template/ vs config/ vs scripts/ vs tests/), reserves disjoint
+            file ownership for any board.concurrency.hotspotFiles entries,
+            preserves offline read-only gate and rust-lsp invariants, avoids
+            unrequested publish.yml or tag changes, and names exact
+            verification commands.
           outputs: "'approved' when scope and guardrails are clear, or 'revise' with blocking questions."
       to:
         - stage: spec
@@ -103,8 +105,19 @@ blueprint:
 
 board:
   triggerLabel: feature-pipeline
-  maxInFlight: 1
+  maxInFlight: 3
   prDefaultState: ready
+  concurrency:
+    workspaceIsolation: isolated-worktree-or-clone
+    prChecksJobsPerAgent: 3
+    exclusiveDockerHarness: true
+    hotspotFiles:
+      - README.md
+      - scripts/run-pr-checks.sh
+      - tests/test-checkers.sh
+      - AGENTS.md
+      - template/.devcontainer/compose.yaml.jinja
+      - docs/reference.md
   stages:
     triage: stage:triage
     spec: stage:spec

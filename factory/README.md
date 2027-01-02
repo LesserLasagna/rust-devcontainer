@@ -31,7 +31,8 @@ python3 scripts/check-factory-spec.py
 ```
 
 `scripts/run-pr-checks.sh` runs this check in parallel alongside chunked
-ShellCheck, `AGENTS.md` and file-size checks, `docs/reference.md` freshness,
+ShellCheck, `scripts/check-shell-patterns.py`, `AGENTS.md` and Markdown
+link/command checks, file-size checks, `docs/reference.md` freshness,
 debt-marker, duplicate, test-convention, feature-flag
 (`scripts/check-feature-flags.py`), and image dependency/quality checks,
 deterministic wiki build tests (`scripts/test-build-wiki`), and all offline
@@ -82,6 +83,32 @@ Standing repository guardrails apply to every worker and automation:
   rollout channels (`canary`, `beta`, `stable`) in `config/rollout-channels.json`
   via `scripts/promote-channel`, and keep GitHub Project #5 status synchronized
   via `scripts/sync-project-board`.
+
+## Concurrency and File Ownership
+
+`factory/factory.yaml` allows up to `board.maxInFlight: 3` concurrent issues
+under a lightweight per-task file-ownership contract (chosen over heavier
+external proposal frameworks to stay aligned with the existing `spec` stage):
+
+- **Workspace & CPU hygiene:** Each concurrent worker uses its own isolated
+  clone or worktree and bounds parallel local checks with
+  `PR_CHECKS_JOBS=3 ./scripts/run-pr-checks.sh`.
+- **Hotspot reservation:** `board.concurrency.hotspotFiles` lists shared
+  merge-conflict hotspots (`README.md`, `scripts/run-pr-checks.sh`,
+  `tests/test-checkers.sh`, `AGENTS.md`,
+  `template/.devcontainer/compose.yaml.jinja`, and generated
+  `docs/reference.md`). At most one in-flight task may reserve any hotspot
+  file at a time; overlapping hotspot edits serialize.
+- **Exclusive Docker E2E:** Only one `./tests/run.sh` harness runs at a time
+  per Docker daemon (`board.concurrency.exclusiveDockerHarness: true`).
+- **Modular validator tests:** `scripts/run-pr-checks.sh` auto-discovers
+  every `tests/test-*.sh` script (except `tests/test-lsp-adapter.sh`;
+  `scripts/check-test-conventions.py` enforces the executable bit).
+  Add new validator test suites as standalone `tests/test-<validator>.sh`
+  files (for example `tests/test-factory-spec.sh`) rather than appending to
+  `tests/test-checkers.sh`, eliminating contention on both files.
+- **Review bar:** Reviewers evaluate diffs against
+  [`CODING_STANDARDS.md`](../CODING_STANDARDS.md) alongside automated checks.
 
 ## Consumer Copier Template Scope (`with_factory`)
 

@@ -50,6 +50,14 @@ Run from the repository root with Bash, Git, and Docker + Compose
 - **Commits and PR handoff:** Use Conventional Commits (`fix(lsp): ...`),
   pass Markdown `gh` bodies via `--body-file` or a quoted `<<'EOF'` heredoc,
   and require `scripts/check-pr-comments --pr <number>` exit `0` before merge.
+- **Multi-agent concurrency:** Up to `board.maxInFlight: 3` tasks may run in
+  parallel in isolated clones/worktrees using bounded
+  `PR_CHECKS_JOBS=3 ./scripts/run-pr-checks.sh`. Reserve disjoint ownership on
+  hotspots (`README.md`, `scripts/run-pr-checks.sh`, `tests/test-checkers.sh`,
+  `AGENTS.md`, `template/.devcontainer/compose.yaml.jinja`, `docs/reference.md`),
+  serialize overlapping hotspot edits and Docker E2E runs (`tests/run.sh`), and
+  put new validator suites in standalone `tests/test-*.sh` files (auto-discovered
+  by `scripts/run-pr-checks.sh`) instead of extending `tests/test-checkers.sh`.
 
 ## Context pointers
 

@@ -4,8 +4,10 @@ Implement the approved specification cleanly on a dedicated feature branch from
 current `origin/main`.
 
 ## Procedure
-1. Make minimal, idiomatic edits matching repository conventions in
-   [`AGENTS.md`](../../AGENTS.md).
+1. Work inside an isolated clone or worktree, make minimal, idiomatic edits
+   matching [`AGENTS.md`](../../AGENTS.md), and touch only files within the
+   approved ownership scope (use bounded `PR_CHECKS_JOBS=3` when sharing a
+   host and run `./tests/run.sh` exclusively per Docker daemon).
 2. Keep `docs/reference.md` synchronized (`python3 scripts/generate-docs.py`)
    whenever `copier.yml`, Dockerfiles, `image/tools.lock`, `pr-checks.yml`, or
    `tests/run.sh` changes.
