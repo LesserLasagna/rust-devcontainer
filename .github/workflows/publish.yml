@@ -137,6 +137,8 @@ jobs:
     needs: [build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment:
+      name: release
     permissions:
       contents: read
       packages: write
