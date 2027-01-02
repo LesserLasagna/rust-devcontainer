@@ -158,6 +158,12 @@ for variant, project_name, slug, extra_args, with_lsp, with_firewall in VARIANTS
     require(not leftover, variant, f"leftover Jinja markers in: {', '.join(leftover[:5])}")
 
     agents_text = read(project, variant, "AGENTS.md")
+    agents_line_count = len(agents_text.splitlines())
+    require(agents_line_count <= 100, variant,
+            f"rendered AGENTS.md is {agents_line_count} lines; budget is 100")
+    require((project / "CODING_STANDARDS.md").is_file(), variant, "missing CODING_STANDARDS.md")
+    require("CODING_STANDARDS.md" in agents_text, variant,
+            "AGENTS.md should point PR review at CODING_STANDARDS.md")
     if with_lsp:
         require((project / ".mcp.json").is_file(), variant, "missing .mcp.json")
         require((project / "scripts/rust-lsp").is_file(), variant, "missing scripts/rust-lsp")

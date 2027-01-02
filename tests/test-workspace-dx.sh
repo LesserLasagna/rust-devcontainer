@@ -108,6 +108,11 @@ for expected in (
     "name: ${RDC_LSP_TARGET_VOLUME:-demo-ws-lsp-target}",
 ):
     assert expected in volumes_block, f"volumes: missing {expected!r}"
+
+xenv_block = extract_block(r"^x-env:")
+assert re.search(r"^\s+GATE_COVERAGE_IGNORE_REGEX:\s+\$\{GATE_COVERAGE_IGNORE_REGEX:-\}\s*$", xenv_block, re.M), (
+    "x-env must forward GATE_COVERAGE_IGNORE_REGEX with an empty default"
+)
 PY
 
 # 3. Exercise multi-crate virtual workspace fixture without Docker
@@ -539,6 +544,45 @@ if grep -qE '^clippy$|^llvm-cov:' "$step_log"; then
   cat "$step_log" >&2
   exit 1
 fi
+
+# GATE_COVERAGE_IGNORE_REGEX: both llvm-cov report calls gain the same
+# --ignore-filename-regex argument when set; unset keeps the args unchanged.
+: >"$log_file"
+"$ws/scripts/gate" full >/dev/null
+if grep -q 'ARGS=llvm-cov report .*--ignore-filename-regex' "$log_file"; then
+  echo "FAIL: unset GATE_COVERAGE_IGNORE_REGEX must not pass --ignore-filename-regex" >&2
+  cat "$log_file" >&2
+  exit 1
+fi
+grep -q 'ARGS=llvm-cov report --lcov --output-path' "$log_file" || {
+  echo "FAIL: lcov coverage report call missing without ignore regex" >&2
+  cat "$log_file" >&2
+  exit 1
+}
+grep -q 'ARGS=llvm-cov report --summary-only --fail-under-lines 90' "$log_file" || {
+  echo "FAIL: summary coverage report call missing without ignore regex" >&2
+  cat "$log_file" >&2
+  exit 1
+}
+: >"$log_file"
+GATE_COVERAGE_IGNORE_REGEX='(examples|tests?)/.*' "$ws/scripts/gate" full >/dev/null
+cov_suffix=' --ignore-filename-regex (examples|tests?)/.*'
+lcov_line=$(grep -m1 'ARGS=llvm-cov report --lcov' "$log_file" || true)
+summary_line=$(grep -m1 'ARGS=llvm-cov report --summary-only' "$log_file" || true)
+case "$lcov_line" in
+  *"$cov_suffix") ;;
+  *)
+    echo "FAIL: lcov report missing consistent --ignore-filename-regex: $lcov_line" >&2
+    exit 1
+    ;;
+esac
+case "$summary_line" in
+  *"$cov_suffix") ;;
+  *)
+    echo "FAIL: summary report missing consistent --ignore-filename-regex: $summary_line" >&2
+    exit 1
+    ;;
+esac
 
 # 3k. preflight.sh parses multiline & single-quoted components and fails on empty/malformed declarations
 cat >"$ws/rust-toolchain.toml" <<'TOML'
@@ -1136,6 +1180,13 @@ assert re.search(r"gate:\s*\n\s+volumes:[\s\S]*?target:\s*/cache/cargo\s*\n\s+re
     "gate.yml CI override must preserve /cache/cargo read_only: true on gate"
 )
 assert 'GATE_SNAPSHOT: "1"' in gate_yml and "KIT_DRIFT: strict" in gate_yml
+expected_runs_on = "runs-on: ${{ fromJSON(vars.GATE_RUNS_ON || '[\"ubuntu-latest\"]') }}"
+assert gate_yml.count(expected_runs_on) == 2, (
+    "gate.yml must configure runs-on for both the gate and advisories jobs via vars.GATE_RUNS_ON"
+)
+assert "GATE_COVERAGE_IGNORE_REGEX: ${{ vars.GATE_COVERAGE_IGNORE_REGEX }}" in gate_yml, (
+    "gate.yml must forward vars.GATE_COVERAGE_IGNORE_REGEX to the gate job"
+)
 # Verify every actions/cache restore-keys entry is a literal prefix of its step's key
 cache_blocks = re.findall(
     r"uses:\s*actions/cache@[0-9a-f]{40}[^\n]*\n\s+with:\n([\s\S]*?)(?=\n\s+-\s|\Z)",
@@ -1258,6 +1309,11 @@ assert gate_env_m is not None, "compose.yaml.jinja gate service missing environm
 assert re.search(r"^\s+GATE_LOCK_WAIT:\s+\$\{GATE_LOCK_WAIT:-1800\}\s*$", gate_env_m.group(1), re.M), (
     "compose.yaml.jinja gate service must forward GATE_LOCK_WAIT: ${GATE_LOCK_WAIT:-1800}"
 )
+xenv_raw_m = re.search(r"^x-env: &env\n([\s\S]*?)(?=^\S|\Z)", compose_raw, re.M)
+assert xenv_raw_m is not None, "compose.yaml.jinja missing x-env block"
+assert re.search(r"^\s+GATE_COVERAGE_IGNORE_REGEX:\s+\$\{GATE_COVERAGE_IGNORE_REGEX:-\}\s*$", xenv_raw_m.group(1), re.M), (
+    "compose.yaml.jinja x-env must forward GATE_COVERAGE_IGNORE_REGEX with an empty default"
+)
 
 # AGENTS.md.jinja rendering with with_lsp=true/false and custom coverage_min
 agents_raw = (root / "template/AGENTS.md.jinja").read_text(encoding="utf-8")
@@ -1265,6 +1321,7 @@ assert "default 90" not in agents_raw, "AGENTS.md.jinja must not hardcode defaul
 assert "{{ coverage_min }}" in agents_raw
 assert "RDC_CARGO_INCREMENTAL" in agents_raw
 assert "`push` to `main`, `pull_request`, and on a weekly schedule" in agents_raw
+assert "CODING_STANDARDS.md" in agents_raw, "AGENTS.md.jinja must point PR review at CODING_STANDARDS.md"
 
 
 def render_agents(with_lsp: bool, coverage_min: int) -> str:
@@ -1287,6 +1344,11 @@ assert "default 75" in rendered_nolsp
 assert "RDC_LSP_TARGET_VOLUME" not in rendered_nolsp
 assert "Code intelligence (LSP)" not in rendered_nolsp
 assert "{{" not in rendered_nolsp and "{%" not in rendered_nolsp
+for label, rendered in (("with_lsp=true", rendered_lsp), ("with_lsp=false", rendered_nolsp)):
+    rendered_lines = len(rendered.splitlines())
+    assert rendered_lines <= 100, (
+        f"rendered AGENTS.md ({label}) exceeds the 100-line budget: {rendered_lines} lines"
+    )
 
 # Guard against literal Jinja-like delimiters in non-.jinja template files
 # (matching tests/render.sh and tests/run.sh leftover-Jinja scanners).

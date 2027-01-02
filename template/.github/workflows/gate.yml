@@ -3,6 +3,12 @@
 # network after `cargo fetch`. KIT_DRIFT=strict: CI refuses kit pins that
 # disagree. Advisories need the network, so they run in a job of their own
 # and weekly, never failing the gate on a network error.
+#
+# Optional repository variables (Settings -> Secrets and variables -> Actions -> Variables):
+#   GATE_RUNS_ON               JSON array (or string) of runner labels for both jobs
+#                              (default: ["ubuntu-latest"]; e.g. ["self-hosted", "linux"])
+#   GATE_COVERAGE_IGNORE_REGEX optional regex passed to cargo llvm-cov report
+#                              via --ignore-filename-regex (default unset)
 name: gate
 
 on:
@@ -25,7 +31,7 @@ concurrency:
 jobs:
   gate:
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.GATE_RUNS_ON || '["ubuntu-latest"]') }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,6 +59,7 @@ jobs:
       - name: Gate
         env:
           GATE_SNAPSHOT: "1"
+          GATE_COVERAGE_IGNORE_REGEX: ${{ vars.GATE_COVERAGE_IGNORE_REGEX }}
           KIT_DRIFT: strict
           CACHE_ROOT: ${{ runner.temp }}/rdc-ci-cache
           CACHE_OVERRIDE: ${{ runner.temp }}/compose.ci-cache.yaml
@@ -79,7 +86,7 @@ jobs:
             bash -euo pipefail -c 'scripts/kit-drift && just gate'
 
   advisories:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.GATE_RUNS_ON || '["ubuntu-latest"]') }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
