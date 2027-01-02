@@ -38,6 +38,10 @@ ROOT_DOC_FILES = frozenset(
     }
 )
 
+# Deliberate divergence from pr-labels.py: only the root docs set is mirrored
+# into the docs/ surface here. copier.yml, justfile, and .claude/ still fall
+# through to "other" (pinned by tests/test-pr-summary.sh).
+
 # Files requiring explicit maintainer sign-off (see AGENTS.md "Protected files and releases").
 PROTECTED_FILES = (
     ".github/workflows/publish.yml",

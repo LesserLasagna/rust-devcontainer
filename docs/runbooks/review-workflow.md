@@ -113,6 +113,10 @@ python3 scripts/audit-labels --issue <number>
   priority (`P0` to `P3`, or `needs-triage`), one `type: ...`, and an
   `area: image|template|firewall|lsp|ci|docs|factory` label. Never create
   labels in the web UI.
+- `label-audit.yml` auto-drops a stale `needs-triage` once an issue carries
+  exactly one `P0` to `P3` label. For immediate cleanup on an issue whose
+  label audit has not re-run yet, use
+  `python3 scripts/audit-labels --issue <number> --fix-triage-conflicts`.
 - Do not add `feature-pipeline`; that dispatches the factory.
 - If the issue is missing from the board, preview with
   `scripts/sync-project-board --issue <number>` (dry run; `--apply` writes).
