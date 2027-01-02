@@ -380,6 +380,69 @@ def validate_factory(root):
 
     board = manifest.get("board") if isinstance(manifest.get("board"), dict) else {}
     trigger_label = board.get("triggerLabel")
+    max_in_flight = board.get("maxInFlight")
+    if isinstance(max_in_flight, bool) or not isinstance(max_in_flight, int) or max_in_flight < 1:
+        errors.append(
+            f"factory/factory.yaml: board.maxInFlight must be a positive integer, got {max_in_flight!r}"
+        )
+    if "concurrency" in board:
+        concurrency = board.get("concurrency")
+        if not isinstance(concurrency, dict):
+            errors.append("factory/factory.yaml: board.concurrency must be a mapping")
+        else:
+            if "workspaceIsolation" in concurrency:
+                iso = concurrency.get("workspaceIsolation")
+                if not isinstance(iso, str) or not iso.strip():
+                    errors.append(
+                        "factory/factory.yaml: board.concurrency.workspaceIsolation must be a non-empty string"
+                    )
+            if "prChecksJobsPerAgent" in concurrency:
+                jobs_limit = concurrency.get("prChecksJobsPerAgent")
+                if isinstance(jobs_limit, bool) or not isinstance(jobs_limit, int) or jobs_limit < 1:
+                    errors.append(
+                        "factory/factory.yaml: board.concurrency.prChecksJobsPerAgent "
+                        f"must be a positive integer, got {jobs_limit!r}"
+                    )
+            if "exclusiveDockerHarness" in concurrency:
+                exclusive = concurrency.get("exclusiveDockerHarness")
+                if not isinstance(exclusive, bool):
+                    errors.append(
+                        "factory/factory.yaml: board.concurrency.exclusiveDockerHarness "
+                        f"must be a boolean, got {exclusive!r}"
+                    )
+            if "hotspotFiles" in concurrency:
+                hotspots = concurrency.get("hotspotFiles")
+                if not isinstance(hotspots, list) or not hotspots:
+                    errors.append(
+                        "factory/factory.yaml: board.concurrency.hotspotFiles must be a non-empty list"
+                    )
+                else:
+                    root_resolved = root.resolve()
+                    seen_hotspots = set()
+                    for entry in hotspots:
+                        if not isinstance(entry, str) or not entry.strip():
+                            errors.append(
+                                f"factory/factory.yaml: invalid hotspotFiles entry {entry!r}"
+                            )
+                            continue
+                        rel_path = Path(entry)
+                        if rel_path.is_absolute() or ".." in rel_path.parts:
+                            errors.append(
+                                f"factory/factory.yaml: hotspotFiles entry {entry!r} "
+                                "must be a repo-relative file path"
+                            )
+                            continue
+                        if entry in seen_hotspots:
+                            errors.append(
+                                f"factory/factory.yaml: duplicate hotspotFiles entry {entry!r}"
+                            )
+                            continue
+                        seen_hotspots.add(entry)
+                        target = (root_resolved / rel_path).resolve()
+                        if not target.is_relative_to(root_resolved) or not target.is_file():
+                            errors.append(
+                                f"factory/factory.yaml: hotspotFiles entry does not exist: {entry!r}"
+                            )
 
     automations_dir = factory_dir / "automations"
     auto_files = sorted(automations_dir.glob("*/automation.md")) if automations_dir.is_dir() else []
