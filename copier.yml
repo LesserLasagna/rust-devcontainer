@@ -18,6 +18,7 @@ _answers_file: .copier-answers.yml
 _skip_if_exists:
   - AGENTS.md
   - CLAUDE.md
+  - CODING_STANDARDS.md
   - Cargo.lints.toml
   - deny.toml
   - _typos.toml

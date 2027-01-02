@@ -69,6 +69,9 @@ for key in copier_keys:
 for entry in skip_if_exists:
     if f"`{entry}`" not in contract:
         errors.append(f"docs/contract.md: missing copier.yml _skip_if_exists entry `{entry}`")
+for ci_var in ("GATE_COVERAGE_IGNORE_REGEX", "GATE_RUNS_ON"):
+    if f"`{ci_var}`" not in contract:
+        errors.append(f"docs/contract.md: missing CI configuration variable `{ci_var}`")
 
 # 2. Exhaustive RDC_* environment variables across template/, image/, scripts/, and .factory/
 rdc_re = re.compile(r"(?<![A-Za-z0-9_])RDC_[A-Z0-9_]*[A-Z0-9](?![A-Za-z0-9_])")

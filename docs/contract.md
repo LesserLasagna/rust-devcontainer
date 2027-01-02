@@ -35,6 +35,7 @@ and upgrade with `copier update`. Copier stores answers in
   `copier copy` and never overwritten by `copier update`:
   - `AGENTS.md`
   - `CLAUDE.md`
+  - `CODING_STANDARDS.md`
   - `Cargo.lints.toml`
   - `deny.toml`
   - `_typos.toml`
@@ -42,6 +43,11 @@ and upgrade with `copier update`. Copier stores answers in
   - `.config/nextest.toml`
   - `.claude/settings.json`
   - `.gitignore`
+
+  Existing consumer projects that preserved their own `AGENTS.md` keep it
+  after `copier update` and receive `CODING_STANDARDS.md` as a new file (it
+  did not exist before, so nothing is skipped); their preserved `AGENTS.md`
+  does not reference it until the project adds the pointer itself.
 - **Kit-owned files:** All other files under `template/` are managed by the kit
   and updated via Copier's three-way merge during `copier update`. Local edits
   in consumer repositories are preserved as merge conflicts rather than
@@ -106,6 +112,7 @@ stable non-prefixed environment variables:
 | Variable | Scope | Default | Stability | Description |
 | --- | --- | --- | --- | --- |
 | `GATE_COVERAGE_MIN` | Compose (`x-env`), `template/justfile`, `scripts/gate` | `{{ coverage_min }}` in Compose (`90` default in `copier.yml` / `justfile` / `scripts/gate`) | Stable | Line-coverage percentage floor enforced by `just gate`. |
+| `GATE_COVERAGE_IGNORE_REGEX` | Compose (`x-env`), `scripts/gate`, `template/.github/workflows/gate.yml` (from the `GATE_COVERAGE_IGNORE_REGEX` repository variable) | Unset | Stable | Optional regex passed to both `cargo llvm-cov report` invocations via `--ignore-filename-regex`, excluding matched source paths (for example display/GUI-bound entrypoints that cannot run headless) from the lcov report and the line-coverage floor. Unset or empty keeps coverage over every workspace file. |
 | `GATE_KEEP_GOING` | Compose (`gate`), `scripts/gate` | `0` | Stable | Set to `1` to run every gate step even after an earlier step fails. |
 | `GATE_LOCK_WAIT` | Compose (`gate`), `scripts/gate` | `1800` | Stable | Non-negative number of seconds (whole or decimal) `scripts/gate` waits on `$target/.gate.lock` when another gate run holds the lock before printing an error and exiting `3` (`INCOMPLETE`; invalid values exit `2`). |
 | `GATE_SNAPSHOT` | Compose (`gate`), `scripts/gate`, hooks/CI | `0` | Stable | Set to `1` when checking an exported tree (hooks, CI): cleans/rebuilds local workspace crates (`clean-local`), defaults `CARGO_INCREMENTAL=0`, and defaults `CARGO_PROFILE_DEV_DEBUG=line-tables-only` when unset. |
@@ -113,6 +120,21 @@ stable non-prefixed environment variables:
 | `PREFLIGHT_NO_FETCH` | `scripts/preflight.sh`, `scripts/in-container` | Unset (`0`) | Stable | Set to `1` to skip `cargo fetch --locked` in `scripts/preflight.sh` and for every host `scripts/in-container` invocation (including git hooks via `.githooks/lib.sh`) unless `--force-fetch` is passed, while still running offline metadata resolution. |
 | `HOST_UID`, `HOST_GID` | Compose (`fetch`, `gate`, `rust-lsp`), `scripts/in-container`, `scripts/rust-lsp`, `image/Dockerfile` build args | `$(id -u)` / `$(id -g)` via `scripts/in-container` and `scripts/rust-lsp`; `1000`, `1000` in bare Compose / `image/Dockerfile` builds | Stable | Numeric host UID/GID used by tool services (and build-time `dev` user creation, where `0` is rejected). |
 | `RUST_DEVCONTAINER` | `image/Dockerfile` (`ENV`), `scripts/in-container` | `1` inside the image; unset on host | Stable | Sentinel indicating execution inside the dev container so `scripts/in-container` runs commands directly instead of invoking Compose. |
+
+### GitHub Actions Runner and Coverage Variables (Repository Settings)
+
+The kit-owned `.github/workflows/gate.yml` rendered into consumer projects
+reads two optional GitHub Actions repository variables (repository Settings ->
+Secrets and variables -> Actions -> Variables), so private or self-hosted
+repositories configure CI without patching kit-owned workflow files. The
+labels in `GATE_RUNS_ON` apply to every workflow run, including
+`pull_request` runs from forks, so public repositories should keep
+GitHub-hosted labels:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `GATE_RUNS_ON` | `["ubuntu-latest"]` | JSON array of runner labels applied to the `gate` and `advisories` jobs via `runs-on: ${{ fromJSON(vars.GATE_RUNS_ON \|\| '["ubuntu-latest"]') }}`. The value must be valid JSON or `fromJSON` fails the workflow: use `["self-hosted", "linux"]`, or a quoted string like `"self-hosted"` for a single label (never a bare unquoted word). Set it on repositories without GitHub-hosted runners; on public repositories keep GitHub-hosted labels, since these also apply to `pull_request` runs from forks. |
+| `GATE_COVERAGE_IGNORE_REGEX` | Unset | Forwarded to the `gate` job as the `GATE_COVERAGE_IGNORE_REGEX` environment variable. Set it to the same regex used for local gate runs so CI and local coverage scopes stay identical. |
 
 ### Maintainer CLI, Image-Build, and Hook Variables
 
