@@ -2,6 +2,8 @@ name: PR checks
 
 on:
   pull_request:
+  push:
+    branches: [main]
 
 concurrency:
   group: pr-checks-${{ github.ref }}
